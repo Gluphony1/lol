@@ -18,3 +18,21 @@
 @media(min-width:600px){.content{padding-inline:28px}.now-card{grid-template-columns:155px minmax(0,1fr);padding:19px}.hero-art{width:155px;height:155px}.hero-copy h2{font-size:30px}.tracks.album-grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:24px 15px}.album-grid .track-play{opacity:1}.taste-summary{grid-column:auto;align-self:stretch;border-top:0;border-left:1px solid #ffffff12}.now-card{grid-template-columns:155px minmax(220px,1fr) minmax(120px,.45fr)}.taste-summary{grid-template-columns:1fr}.taste-summary div{display:flex;flex-direction:column;justify-content:center;padding:7px 14px;border-right:0;border-bottom:1px solid #ffffff12}.taste-summary div:last-child{border:0}}
 @media(max-height:750px){.sheet-art{width:min(56vw,280px);height:min(56vw,280px);margin:10px auto 17px}.sheet-timeline{margin-top:14px}.sheet-controls{margin:7px 0 11px}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+
+/* Shared visual language from the GitHub web design. */
+:root{--bg:#08090a;--surface:#111315;--surface-2:#171624;--line:#ffffff17;--text:#f7f8f3;--muted:#92989a;--accent:#d7ff3f;--accent-strong:#d7ff3f}
+.app{background:radial-gradient(circle at 88% 0,#22d3ee1d,transparent 29%),radial-gradient(circle at 8% 35%,#8b5cf612,transparent 30%),var(--bg)}
+.app-bar{background:#0d0c16ed}
+.brand-mark{border-radius:50%;color:#08090a;background:#d7ff3f;transform:none;box-shadow:0 0 22px #d7ff3f33}
+.connection{color:#c9c5d2;background:#ffffff08}.connection i{background:#22d3ee;box-shadow:0 0 12px #22d3ee99}
+.overline{color:#8ee7fb}.page-heading h1{color:#faf9ff}
+.search{background:#141719}.search:focus-within{border-color:#d7ff3f88;box-shadow:0 0 0 3px #d7ff3f12}.search button{color:#08090a;background:#d7ff3f}.search button:active{background:#e4ff7b}
+.quick-searches button:active,.library-tabs button.active{border-color:#d7ff3f66;color:#e8ff91;background:#d7ff3f16}
+.now-card{border-color:#7ce8ff32;background:radial-gradient(circle at 95% 10%,#22d3ee1a,transparent 34%),linear-gradient(120deg,#131719,#0c1113 58%,#06151b);box-shadow:0 20px 48px #0007}
+.hero-copy h2,.taste-summary strong,.list-heading h2{color:#faf9ff}.hero-copy p{color:#aeb9bb}.hero-play,.album-grid .track-play,.sheet-controls .main-play{color:#08090a;background:#d7ff3f}.hero-like.liked,.track-like.liked{border-color:#d7ff3f77;color:#d7ff3f}
+.taste-summary{border-color:#ffffff16}.taste-summary div{border-color:#ffffff16}.taste-summary span{color:#9992a5}
+.list-heading button{color:#e9e5ef;background:#ffffff09}.art{color:#d8b4fe;background:#221c32}.track-copy strong{color:#f7f4fb}.track-copy small{color:#9d97a7}
+.mini-player{border-color:#7ce8ff44;background:#102126f2;box-shadow:0 14px 42px #000a}.mini-copy small{color:#aeb9bb}.mini-play{color:#08090a;background:#d7ff3f}.mini-progress{background:linear-gradient(90deg,#d7ff3f,#22d3ee,#8b5cf6)}
+.bottom-nav{background:#0d0c16f7}.bottom-nav button.active{color:#d7ff3f}
+.player-sheet{background:radial-gradient(circle at 85% 5%,#22d3ee24,transparent 28%),linear-gradient(165deg,#102d38 0,#111820 40%,#08090a 78%)}
+.sheet-top span{color:#b9d9df}.sheet-info h2{color:#faf8ff}.sheet-info p{color:#aeb9bb}.sheet-timeline input{accent-color:#d7ff3f}.sheet-controls button.active{color:#d7ff3f}.lyrics-toggle small{color:#8ee7fb}.lyrics-panel{color:#b5cbd0a8}.lyrics-panel p.active{color:#fff}

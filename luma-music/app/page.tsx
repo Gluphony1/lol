@@ -147,7 +147,7 @@ const tracks: Track[] = [
 ];
 
 const LOCAL_AUDIO_API = "http://127.0.0.1:8765";
-const resultColors = ["#ed765d", "#d89b65", "#edaa6f", "#d97368", "#c78c78", "#df8360"];
+const resultColors = ["#ff5ca8", "#60a5fa", "#a78bfa", "#fb7185", "#818cf8", "#22d3ee"];
 
 const durationLabel = (seconds: number) => `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
 const mapApiTracks = (items: ApiTrack[]) => items.map((track, index): Track => ({
@@ -176,7 +176,7 @@ const normalizeSavedTrack = (track: Track): Track => {
     artist = parts[0].trim();
     title = parts[1].trim();
   }
-  const color = ["#d7ff3f", "#64e4b3", "#38d9a9", "#8b5cf6"].includes(track.color.toLowerCase()) ? "#ed765d" : track.color;
+  const color = ["#d7ff3f", "#64e4b3", "#38d9a9"].includes(track.color.toLowerCase()) ? "#8b5cf6" : track.color;
   return { ...track, title: title || track.title, artist: artist || track.artist, color };
 };
 
