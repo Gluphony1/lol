@@ -28,6 +28,14 @@ function time(seconds) {
 function setMessage(value) { $("message").textContent = value; }
 function isLocal(track) { return track?.source === "device" || track?.videoId?.startsWith("local:"); }
 function isLiked(track) { return state.liked.some((item) => item.videoId === track.videoId); }
+function topArtist() {
+  const counts = new Map();
+  state.recent.forEach((track) => {
+    const artist = track?.artist && track.artist !== "<unknown>" ? track.artist : "";
+    if (artist) counts.set(artist, (counts.get(artist) || 0) + 1);
+  });
+  return [...counts].sort((left, right) => right[1] - left[1])[0]?.[0] || "—";
+}
 function toggleLike(track) {
   state.liked = isLiked(track)
     ? state.liked.filter((item) => item.videoId !== track.videoId)
@@ -72,6 +80,7 @@ function filteredItems() {
 function renderTracks() {
   const list = $("tracks");
   list.replaceChildren();
+  list.classList.toggle("album-grid", state.view === "online");
   const items = filteredItems();
   if (!items.length && !$("message").textContent) {
     setMessage(state.view === "device"
@@ -80,9 +89,15 @@ function renderTracks() {
   }
   items.forEach((track, index) => {
     const row = document.createElement("div");
-    row.className = "track";
+    row.className = `track${state.current?.videoId === track.videoId ? " selected" : ""}`;
     row.style.setProperty("--i", index);
     row.append(artElement(track, "track-art"));
+    if (state.view === "online") {
+      const play = document.createElement("span");
+      play.className = "track-play";
+      play.textContent = state.current?.videoId === track.videoId && state.playing ? "Ⅱ" : "▶";
+      row.append(play);
+    }
     const copy = document.createElement("div");
     copy.className = "track-copy";
     const title = document.createElement("strong");
@@ -112,12 +127,12 @@ function setView(view) {
   $("quick-searches").hidden = view !== "online";
   $("library-tabs").hidden = view !== "library";
   $("refresh").hidden = view === "library";
-  $("page-label").textContent = view === "online" ? "EN LÍNEA" : view === "device" ? "SIN CONEXIÓN" : "TU BIBLIOTECA";
-  $("page-title").textContent = view === "online" ? "Escuchar" : view === "device" ? "En el teléfono" : "Tu música";
+  $("page-label").textContent = view === "online" ? "LUMA / MÚSICA" : view === "device" ? "SIN CONEXIÓN" : "TU COLECCIÓN";
+  $("page-title").textContent = view === "online" ? "Pon algo bueno." : view === "device" ? "En el teléfono" : "Tu biblioteca";
   $("page-description").textContent = view === "online"
-    ? "Busca canciones y empieza a escuchar."
+    ? "Tu música empieza aquí. Elige una canción y dale play."
     : view === "device" ? "Reproduce los archivos de audio guardados aquí." : "Tus favoritas y lo que has escuchado.";
-  $("search-input").placeholder = view === "online" ? "Canción o artista" : "Buscar en esta sección";
+  $("search-input").placeholder = view === "online" ? "Busca canciones o artistas" : "Buscar en esta sección";
   $("list-label").textContent = view === "device" ? "ARCHIVOS LOCALES" : view === "library" ? "GUARDADAS" : "DESCUBRIR";
   $("list-title").textContent = view === "device" ? "Tus canciones" : view === "library"
     ? state.shelf === "liked" ? "Favoritas" : "Recientes" : "Canciones para ti";
@@ -137,6 +152,12 @@ async function searchOnline(query) {
     if (request !== state.request) return;
     if (!response.ok) throw new Error(payload.error || "No se pudo buscar");
     state.online = Array.isArray(payload.tracks) ? payload.tracks : [];
+    if (!state.current && state.online.length) {
+      state.current = state.online[0];
+      state.queue = [...state.online];
+      state.duration = state.current.durationSeconds || 0;
+      renderPlayer();
+    }
     setMessage(state.online.length ? "" : "No se encontraron canciones. Prueba otro nombre.");
     renderTracks();
   } catch (error) {
@@ -154,16 +175,28 @@ function discover() {
 function renderPlayer() {
   const track = state.current;
   $("mini-player").hidden = !track;
+  $("now-card").hidden = !track;
+  $("stat-liked").textContent = String(state.liked.length);
+  $("stat-recent").textContent = String(state.recent.length);
+  $("stat-artist").textContent = topArtist();
   if (!track) return;
   setArt($("mini-art"), track);
   setArt($("sheet-art"), track);
+  setArt($("hero-art"), track);
   $("mini-title").textContent = $("sheet-title").textContent = track.title;
   $("mini-artist").textContent = $("sheet-artist").textContent = track.artist && track.artist !== "<unknown>" ? track.artist : "Artista desconocido";
+  $("hero-title").textContent = track.title;
+  $("hero-artist").textContent = track.artist && track.artist !== "<unknown>" ? track.artist : "Artista desconocido";
   $("sheet-album").textContent = isLocal(track) ? "ARCHIVO LOCAL" : track.album || "EN LÍNEA";
   $("sheet-source").textContent = isLocal(track) ? "EN EL TELÉFONO" : "EN LÍNEA";
   $("sheet-like").textContent = isLiked(track) ? "♥" : "♡";
   $("sheet-like").style.color = isLiked(track) ? "#f1785d" : "";
+  $("hero-like").textContent = isLiked(track) ? "♥" : "♡";
+  $("hero-like").classList.toggle("liked", isLiked(track));
+  $("hero-like").setAttribute("aria-label", isLiked(track) ? "Quitar de favoritas" : "Añadir a favoritas");
   $("play").textContent = $("mini-play").textContent = state.playing ? "Ⅱ" : "▶";
+  $("hero-play").querySelector("span").textContent = state.playing ? "Ⅱ" : "▶";
+  $("hero-play").querySelector("b").textContent = state.playing ? "Pausar" : "Escuchar";
   $("play").setAttribute("aria-label", state.playing ? "Pausar" : "Reproducir");
   $("mini-play").setAttribute("aria-label", state.playing ? "Pausar" : "Reproducir");
   $("duration").textContent = time(state.duration || track.durationSeconds);
@@ -184,6 +217,7 @@ async function playTrack(track, queue = sourceItems()) {
   state.recent = [track, ...state.recent.filter((item) => item.videoId !== track.videoId)].slice(0, 100);
   saveLibrary();
   renderPlayer();
+  renderTracks();
   setMessage("");
   if (isLocal(track)) {
     audio.pause();
@@ -211,6 +245,8 @@ function togglePlayback() {
   if (!state.current) return;
   if (isLocal(state.current)) {
     if (native) state.playing ? native.pause() : native.resume();
+  } else if (!audio.getAttribute("src")) {
+    void playTrack(state.current, state.queue.length ? state.queue : sourceItems());
   } else if (audio.paused) {
     audio.play().catch(() => setMessage("No se pudo reanudar la canción."));
   } else audio.pause();
@@ -318,6 +354,8 @@ $("refresh").onclick = () => {
 $("mini-open").onclick = () => { $("player-sheet").classList.add("open"); $("player-sheet").setAttribute("aria-hidden", "false"); };
 $("sheet-close").onclick = () => { $("player-sheet").classList.remove("open"); $("player-sheet").setAttribute("aria-hidden", "true"); };
 $("mini-play").onclick = togglePlayback;
+$("hero-play").onclick = togglePlayback;
+$("hero-like").onclick = () => state.current && toggleLike(state.current);
 $("play").onclick = togglePlayback;
 $("previous").onclick = () => stepTrack(-1);
 $("next").onclick = () => stepTrack(1);
