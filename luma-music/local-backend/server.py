@@ -586,18 +586,28 @@ def resolve_audio(video_id: str) -> dict[str, Any]:
         if not formats:
             raise RuntimeError("No playable audio format was found")
 
-        selected = max(
-            formats,
-            key=lambda item: (
-                float(item.get("abr") or 0),
-                float(item.get("tbr") or 0),
-            ),
-        )
+        def playback_score(item: dict[str, Any]) -> tuple[int, int, int, float, float]:
+            """Prefer clean AAC audio which Android decodes consistently in hardware."""
+            format_note = str(item.get("format_note") or "").lower()
+            format_id = str(item.get("format_id") or "").lower()
+            codec = str(item.get("acodec") or "").lower()
+            mime = str(item.get("mime_type") or "").lower()
+            extension = str(item.get("ext") or "").lower()
+            is_drc = "drc" in format_note or "drc" in format_id
+            is_aac = codec.startswith("mp4a") or extension == "m4a" or "audio/mp4" in mime
+            abr = float(item.get("abr") or 0)
+            stable_bitrate = 1 if 96 <= abr <= 192 else 0
+            return (0 if is_drc else 1, 1 if is_aac else 0, stable_bitrate, abr, float(item.get("tbr") or 0))
+
+        selected = max(formats, key=playback_score)
         resolved = {
             "url": selected["url"],
             "headers": selected.get("http_headers") or info.get("http_headers") or {},
             "contentType": selected.get("mime_type")
             or ("audio/mp4" if selected.get("ext") == "m4a" else "audio/webm"),
+            "formatId": selected.get("format_id"),
+            "codec": selected.get("acodec"),
+            "bitrate": selected.get("abr") or selected.get("tbr"),
         }
         resolved_url = urllib.parse.urlparse(str(resolved["url"]))
         if resolved_url.scheme not in {"http", "https"} or not resolved_url.hostname:

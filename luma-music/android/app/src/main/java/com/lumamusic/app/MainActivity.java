@@ -204,6 +204,7 @@ public final class MainActivity extends Activity {
             localTrackId = trackId;
             Uri uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
             localPlayer = new MediaPlayer();
+            localPlayer.setVolume(0.82f, 0.82f);
             localPlayer.setDataSource(this, uri);
             localPlayer.setOnPreparedListener(player -> {
                 player.start();

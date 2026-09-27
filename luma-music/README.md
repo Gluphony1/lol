@@ -15,22 +15,25 @@ También puedes ejecutar `npm run local` y abrir `http://127.0.0.1:8787` manualm
 
 El servicio de audio solo escucha en `127.0.0.1:8765`. Los favoritos y las listas se guardan en el navegador local. La web requiere Internet para buscar y reproducir música en línea.
 
-## Android
+## Android con Flutter
 
-El código Android está en [android](android/). Usa Chaquopy para incluir Python y `yt-dlp` en el APK. La interfaz móvil se sirve desde el mismo servidor local de la app, por lo que las solicitudes no salen hacia una PC ni un servidor propio.
+La aplicación Android principal está en [flutter_app](flutter_app/). Es una interfaz Flutter nativa y usa Chaquopy para mantener Python y `yt-dlp` dentro del APK. No necesita que la computadora esté encendida.
 
-La versión 0.3.1 comparte la identidad visual oscura del diseño del repositorio: acentos violeta, rosa y cian, portada del tema actual, estadísticas de escucha, cuadrícula de álbumes, reproductor inferior y vista completa con letra. La app tiene tres secciones: **Inicio** para buscar canciones en línea, **En el teléfono** para reproducir archivos locales y **Tu biblioteca** para favoritas y recientes. Al abrir **En el teléfono**, concede permiso para leer audio. Luma detecta los archivos indexados por Android y los reproduce con el reproductor nativo. Puedes buscar dentro de la biblioteca local, avanzar, retroceder y mover la posición de reproducción. Si copias nuevos archivos al teléfono, toca el botón de actualizar. Los archivos locales no necesitan Internet; la música en línea sí.
+La versión 0.4.0 combina la estructura de una aplicación de streaming moderna con la identidad visual de la web de Luma: fondo negro, verde lima, cian y detalles violetas. Incluye **Inicio**, **Explorar** y **Biblioteca**, búsqueda en línea, favoritos, recientes, música guardada en el teléfono, mini reproductor, reproductor completo, letras, avance, retroceso, posición, aleatorio y repetición.
 
-Requisitos para compilar: Android Studio con SDK 36, JDK 17 o posterior, Python 3.11 y conexión a Internet para descargar las dependencias de Gradle. En Windows, el entorno `.venv` creado arriba se detecta automáticamente. Configura `ANDROID_HOME` o crea `android/local.properties` con `sdk.dir=RUTA/AL/SDK`.
+El audio en línea se reproduce con `just_audio` y ExoPlayer. El servicio prefiere AAC sin DRC y la salida de la aplicación comienza al 82 % para reducir distorsión o saturación en altavoces pequeños.
+
+Requisitos para compilar: Flutter estable, Android SDK 35 o posterior, JDK 17 o posterior, Python 3.11 y conexión a Internet durante la primera compilación.
 
 ```powershell
-cd android
-.\gradlew.bat :app:assembleDebug
+cd flutter_app
+flutter pub get
+flutter build apk --debug
 ```
 
-El APK de prueba queda en `android/app/build/outputs/apk/debug/app-debug.apk`. Puedes instalarlo con Android Studio o con `adb install -r android/app/build/outputs/apk/debug/app-debug.apk` desde la raíz del proyecto. Esta compilación es de **depuración**; para distribuirla hay que firmar una variante de lanzamiento.
+El APK de prueba queda en `flutter_app/build/app/outputs/flutter-apk/app-debug.apk`. Puedes instalarlo con `adb install -r flutter_app/build/app/outputs/flutter-apk/app-debug.apk`. Esta compilación es de **depuración**; para distribuirla hay que firmar una variante de lanzamiento.
 
-Android requiere API 24 o posterior. La reproducción en línea usa el WebView y la reproducción de archivos del teléfono usa `MediaPlayer`. Esta versión está preparada para uso en primer plano; aún no incluye un servicio de reproducción en segundo plano con controles en la pantalla de bloqueo. La búsqueda y la reproducción en línea dependen de que el sitio de origen permita el acceso desde `yt-dlp`; algunos contenidos pueden requerir autenticación o componentes adicionales. Escucha o descarga solo contenido que tengas derecho a usar y respeta las condiciones del servicio de origen.
+Android requiere API 24 o posterior. La versión anterior basada en WebView permanece en [android](android/) como referencia. La aplicación Flutter está preparada para uso en primer plano; aún no incluye un servicio persistente de reproducción en segundo plano con controles en la pantalla de bloqueo. La búsqueda y la reproducción en línea dependen de que el sitio de origen permita el acceso desde `yt-dlp`; algunos contenidos pueden requerir autenticación o componentes adicionales. Escucha o descarga solo contenido que tengas derecho a usar y respeta las condiciones del servicio de origen.
 
 ## Desarrollo
 

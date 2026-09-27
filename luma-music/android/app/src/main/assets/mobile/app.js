@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
 const audio = $("audio");
+audio.volume = 0.82;
 const native = window.LumaDevice || null;
 const state = {
   view: "online", shelf: "liked", online: [], device: [],
