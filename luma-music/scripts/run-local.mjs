@@ -8,6 +8,16 @@ const runFramework = path.join(root, "scripts", "run-framework.mjs");
 const python = process.platform === "win32"
   ? path.join(root, ".venv", "Scripts", "python.exe")
   : path.join(root, ".venv", "bin", "python");
+const openBrowserWhenReady = process.argv.includes("--open-browser");
+const appUrl = "http://127.0.0.1:8787/";
+
+const openBrowser = () => {
+  if (!openBrowserWhenReady) return;
+  const command = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+  const browser = spawn(command, [appUrl], { detached: true, stdio: "ignore" });
+  browser.on("error", (error) => console.error("Could not open the browser:", error.message));
+  browser.unref();
+};
 
 const responds = async (url) => {
   try {
@@ -30,7 +40,7 @@ const [webRunning, audioRunning] = await Promise.all([
 
 if (webRunning && audioRunning) {
   console.log("Luma is already running at http://127.0.0.1:8787");
-  console.log("Use the original terminal and press Ctrl+C when you want to stop it.");
+  openBrowser();
   process.exit(0);
 }
 
@@ -112,3 +122,21 @@ for (const child of processes) {
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+
+if (openBrowserWhenReady) {
+  void (async () => {
+    for (let attempt = 0; attempt < 60 && !closing; attempt += 1) {
+      const [webReady, audioReady] = await Promise.all([
+        responds(appUrl),
+        responds("http://127.0.0.1:8765/health"),
+      ]);
+      if (webReady && audioReady) {
+        console.log(`Luma is ready at ${appUrl}`);
+        openBrowser();
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    if (!closing) console.error(`Luma did not become ready. Check the errors above or open ${appUrl} manually.`);
+  })();
+}

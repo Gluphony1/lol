@@ -3,8 +3,8 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   applicationName: "Luma",
-  title: "Luma — Find your frequency",
-  description: "Discover original artists, albums, and late-night soundscapes with Luma.",
+  title: "Luma — tu música, a tu ritmo",
+  description: "Busca música en línea, guarda tus favoritas y crea listas para escuchar a tu ritmo.",
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
@@ -23,7 +23,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark">
+    <html lang="es" className="dark">
       <body className="antialiased">{children}</body>
     </html>
   );

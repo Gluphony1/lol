@@ -147,7 +147,7 @@ const tracks: Track[] = [
 ];
 
 const LOCAL_AUDIO_API = "http://127.0.0.1:8765";
-const resultColors = ["#ff5ca8", "#60a5fa", "#a78bfa", "#fb7185", "#818cf8", "#22d3ee"];
+const resultColors = ["#ed765d", "#d89b65", "#edaa6f", "#d97368", "#c78c78", "#df8360"];
 
 const durationLabel = (seconds: number) => `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
 const mapApiTracks = (items: ApiTrack[]) => items.map((track, index): Track => ({
@@ -176,14 +176,14 @@ const normalizeSavedTrack = (track: Track): Track => {
     artist = parts[0].trim();
     title = parts[1].trim();
   }
-  const color = ["#d7ff3f", "#64e4b3", "#38d9a9"].includes(track.color.toLowerCase()) ? "#8b5cf6" : track.color;
+  const color = ["#d7ff3f", "#64e4b3", "#38d9a9", "#8b5cf6"].includes(track.color.toLowerCase()) ? "#ed765d" : track.color;
   return { ...track, title: title || track.title, artist: artist || track.artist, color };
 };
 
 const navItems = [
-  { label: "Home", icon: Home },
-  { label: "Discover", icon: Compass },
-  { label: "Library", icon: Library },
+  { label: "Home", text: "Inicio", icon: Home },
+  { label: "Discover", text: "Explorar", icon: Compass },
+  { label: "Library", text: "Tu biblioteca", icon: Library },
 ];
 
 export default function HomePage() {
@@ -243,7 +243,7 @@ export default function HomePage() {
   const upNextRef = useRef<Track[]>([]);
   const selectTrackRef = useRef<(track: Track) => void>(() => undefined);
   const playingRef = useRef(false);
-  const viewerName = profileName || viewer?.displayName || "Luma listener";
+  const viewerName = profileName || viewer?.displayName || "Tu perfil";
   const viewerInitials = viewerName.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase() || "LU";
   const [fallbackMinutes, fallbackSeconds] = current.duration.split(":").map(Number);
   const timelineDuration = durationSeconds || fallbackMinutes * 60 + fallbackSeconds;
@@ -805,30 +805,30 @@ export default function HomePage() {
     <TooltipProvider>
       <div className="app-shell" style={{ "--track-accent": current.color } as React.CSSProperties}>
         <aside className="sidebar">
-          <div className="brand" aria-label="Luma home">
+          <div className="brand" aria-label="Luma inicio">
             <span className="brand-mark"><i /><i /><i /></span>
             <span>LUMA</span>
           </div>
 
-          <nav className="primary-nav" aria-label="Main navigation">
-            {navItems.map(({ label, icon: Icon }) => (
+          <nav className="primary-nav" aria-label="Navegación principal">
+            {navItems.map(({ label, text, icon: Icon }) => (
               <button key={label} className={activeNav === label ? "nav-item active" : "nav-item"} onClick={() => navigate(label)}>
                 <Icon size={19} strokeWidth={activeNav === label ? 2.4 : 1.8} />
-                <span>{label}</span>
+                <span>{text}</span>
               </button>
             ))}
           </nav>
 
           <div className="library-block">
-            <div className="side-label"><span>Your collection</span><button onClick={() => setPlaylistOpen(true)} aria-label="Create playlist"><Plus size={15} /></button></div>
-            <button className="collection-item" onClick={openLikedSongs}><span className="liked-tile"><Heart size={15} fill="currentColor" /></span><span>Liked songs<small>{likedTracks.length} tracks</small></span></button>
-            <button className="collection-item" onClick={() => navigate("Discover")}><span className="mix-tile"><Sparkles size={15} /></span><span>Made for you<small>{recommendations.length || "Daily"} picks</small></span></button>
-            {playlists.map((playlist) => <button className="collection-item" key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile"><ListMusic size={15} /></span><span>{playlist.name}<small>{playlist.tracks.length} tracks</small></span></button>)}
+            <div className="side-label"><span>Tu colección</span><button onClick={() => setPlaylistOpen(true)} aria-label="Crear lista"><Plus size={15} /></button></div>
+            <button className="collection-item" onClick={openLikedSongs}><span className="liked-tile"><Heart size={15} fill="currentColor" /></span><span>Favoritas<small>{likedTracks.length} canciones</small></span></button>
+            <button className="collection-item" onClick={() => navigate("Discover")}><span className="mix-tile"><Sparkles size={15} /></span><span>Para escuchar<small>{recommendations.length} sugerencias</small></span></button>
+            {playlists.map((playlist) => <button className="collection-item" key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile"><ListMusic size={15} /></span><span>{playlist.name}<small>{playlist.tracks.length} canciones</small></span></button>)}
           </div>
 
-          <button className="sidebar-footer" onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Open profile">
+          <button className="sidebar-footer" onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Abrir perfil">
             <div className="profile-avatar">{viewerInitials}</div>
-            <div><strong>{viewerName}</strong><span>{viewer?.email || "Local profile"}</span></div>
+            <div><strong>{viewerName}</strong><span>{viewer?.email || "Perfil en este equipo"}</span></div>
             <ChevronRight size={16} />
           </button>
         </aside>
@@ -838,29 +838,29 @@ export default function HomePage() {
             <div className="history-controls"><button aria-label="Go back" onClick={() => window.history.back()}><ChevronLeft /></button><button aria-label="Go forward" onClick={() => window.history.forward()}><ChevronRight /></button></div>
             <label className="search-box">
               <Search size={18} />
-              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search songs, artists or albums" aria-label="Search music" />
+              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Busca canciones o artistas" aria-label="Buscar música" />
               <kbd>⌘ K</kbd>
             </label>
             <div className="top-actions">
-              <Button className="upgrade-button" onClick={handleInstall}><Download /> Install app</Button>
+              <Button className="upgrade-button" onClick={handleInstall}><Download /> Instalar</Button>
               <Popover>
-                <PopoverTrigger asChild><button className="icon-button notification-button" aria-label="Notifications"><Bell size={18} />{!notificationsRead && <i />}</button></PopoverTrigger>
+                <PopoverTrigger asChild><button className="icon-button notification-button" aria-label="Avisos"><Bell size={18} />{!notificationsRead && <i />}</button></PopoverTrigger>
                 <PopoverContent align="end" className="notification-panel">
-                  <div className="notification-heading"><strong>Notifications</strong><button onClick={() => setNotificationsRead(true)}>Mark as read</button></div>
+                  <div className="notification-heading"><strong>Avisos</strong><button onClick={() => setNotificationsRead(true)}>Marcar como leídos</button></div>
                   {!notificationsRead ? <>
-                    <div className="notification-item"><span className="notification-icon"><Sparkles size={16} /></span><div><strong>Your mix is ready</strong><p>{recommendations.length} songs based on your recent listening.</p></div></div>
-                    <div className="notification-item"><span className="notification-icon"><Heart size={16} /></span><div><strong>Library updated</strong><p>{likedTracks.length} liked {likedTracks.length === 1 ? "song" : "songs"} · {playlists.length} {playlists.length === 1 ? "playlist" : "playlists"}.</p></div></div>
-                  </> : <p className="notifications-empty">You&apos;re all caught up.</p>}
+                    <div className="notification-item"><span className="notification-icon"><Sparkles size={16} /></span><div><strong>Música para ti</strong><p>{recommendations.length} canciones según lo que escuchas.</p></div></div>
+                    <div className="notification-item"><span className="notification-icon"><Heart size={16} /></span><div><strong>Tu biblioteca</strong><p>{likedTracks.length} favoritas · {playlists.length} listas.</p></div></div>
+                  </> : <p className="notifications-empty">Todo al día.</p>}
                 </PopoverContent>
               </Popover>
-              <button className="mini-avatar" onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Open profile">{viewerInitials}</button>
+              <button className="mini-avatar" onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Abrir perfil">{viewerInitials}</button>
             </div>
           </header>
 
           <div className="scroll-area">
             <section className="intro-row">
-              <div><p className="eyebrow">Your music</p><h1>{query ? "Songs" : activeNav === "Library" ? selectedPlaylist?.name || "Your library" : activeNav === "Discover" ? "Made for you" : detailOpen ? current.title : `Welcome, ${viewerName.split(" ")[0]}.`}</h1></div>
-              <p>{query ? searching ? "Finding songs and official music releases…" : `${results.length} music results` : activeNav === "Library" ? selectedPlaylist ? `${selectedPlaylist.tracks.length} songs in this playlist.` : "Likes and playlists, together." : activeNav === "Discover" ? "Recommendations shaped by what you play and like." : detailOpen ? `Now playing · ${current.artist}` : "Play something and Luma will learn your taste."}</p>
+              <div><p className="eyebrow">LUMA / MÚSICA</p><h1>{query ? "Resultados" : activeNav === "Library" ? selectedPlaylist?.name || "Tu biblioteca" : activeNav === "Discover" ? "Explorar" : detailOpen ? current.title : "Pon algo bueno."}</h1></div>
+              <p>{query ? searching ? "Buscando canciones…" : `${results.length} canciones` : activeNav === "Library" ? selectedPlaylist ? `${selectedPlaylist.tracks.length} canciones en esta lista.` : "Tus favoritas y listas, juntas." : activeNav === "Discover" ? "Música inspirada en lo que escuchas." : detailOpen ? `Sonando · ${current.artist}` : "Tu música empieza aquí. Elige una canción y dale play."}</p>
             </section>
 
             {query && (searchArtists.length > 0 || searchAlbums.length > 0) && (
@@ -874,21 +874,21 @@ export default function HomePage() {
             )}
 
             {!query && activeNav === "Home" && (
-              <section className="home-focus" aria-label="Continue listening">
+              <section className="home-focus" aria-label="Seguir escuchando">
                 <Image src={current.cover} alt={`${current.title} cover`} width={280} height={280} priority unoptimized />
                 <div className="home-focus-copy">
-                  <span className="feature-label"><Sparkles size={14} /> Continue listening</span>
+                  <span className="feature-label">EN TU REPRODUCTOR</span>
                   <h2>{current.title}</h2>
                   <p>{current.artist}</p>
                   <div className="hero-actions">
-                    <Button className="hero-play" onClick={togglePlayback}>{playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />} {playing ? "Pause" : "Play"}</Button>
+                    <Button className="hero-play" onClick={togglePlayback}>{playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />} {playing ? "Pausar" : "Escuchar"}</Button>
                     <button className={liked.includes(current.id) ? "round-secondary liked" : "round-secondary"} aria-label="Like current song" onClick={() => toggleLike(current.id)}><Heart size={19} fill={liked.includes(current.id) ? "currentColor" : "none"} /></button>
                   </div>
                 </div>
                 <div className="taste-summary">
-                  <div><strong>{likedTracks.length}</strong><span>Liked songs</span></div>
-                  <div><strong>{listeningHistory.length}</strong><span>Recently played</span></div>
-                  <div><strong>{topArtist}</strong><span>Top artist</span></div>
+                  <div><strong>{likedTracks.length}</strong><span>Favoritas</span></div>
+                  <div><strong>{listeningHistory.length}</strong><span>Escuchadas</span></div>
+                  <div><strong>{topArtist}</strong><span>Artista frecuente</span></div>
                 </div>
               </section>
             )}
@@ -896,42 +896,42 @@ export default function HomePage() {
             {!query && activeNav === "Home" && detailOpen && (
               <section className="song-experience" aria-label={`Lyrics and suggestions for ${current.title}`}>
                 <article className="lyrics-card">
-                  <div className="lyrics-heading"><div><p className="eyebrow">Lyrics</p><h2>Sing along</h2></div><button type="button" className={lyricsFollowEnabled ? "lyrics-live active" : "lyrics-live"} aria-pressed={lyricsFollowEnabled} aria-label={lyricsFollowEnabled ? "Live lyrics follow enabled" : "Resume live lyrics follow"} onClick={() => { setLyricsFollowEnabled(true); centerActiveLyric("smooth"); }}><Mic2 size={15} /><span>Live{lyricsLanguage ? ` · ${lyricsLanguage.toUpperCase()}` : ""}</span></button></div>
+                  <div className="lyrics-heading"><div><p className="eyebrow">LETRA</p><h2>Sigue la canción</h2></div><button type="button" className={lyricsFollowEnabled ? "lyrics-live active" : "lyrics-live"} aria-pressed={lyricsFollowEnabled} aria-label={lyricsFollowEnabled ? "Seguimiento de letra activado" : "Reanudar seguimiento de letra"} onClick={() => { setLyricsFollowEnabled(true); centerActiveLyric("smooth"); }}><Mic2 size={15} /><span>En vivo{lyricsLanguage ? ` · ${lyricsLanguage.toUpperCase()}` : ""}</span></button></div>
                   <div ref={lyricsScrollRef} className="lyrics-scroll" aria-live="polite" tabIndex={0} onWheel={() => setLyricsFollowEnabled(false)} onTouchMove={() => setLyricsFollowEnabled(false)} onPointerDown={(event) => { if (event.target === event.currentTarget) setLyricsFollowEnabled(false); }} onKeyDown={(event) => { if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key)) setLyricsFollowEnabled(false); }}>
-                    {lyricsLoading && <div className="lyrics-empty">Loading lyrics…</div>}
-                    {!lyricsLoading && lyrics.length === 0 && <div className="lyrics-empty"><Mic2 /><strong>Lyrics aren&apos;t available for this release.</strong><span>Try another version of the song.</span></div>}
+                    {lyricsLoading && <div className="lyrics-empty">Cargando letra…</div>}
+                    {!lyricsLoading && lyrics.length === 0 && <div className="lyrics-empty"><Mic2 /><strong>No hay letra para esta versión.</strong><span>Prueba con otra versión de la canción.</span></div>}
                     {!lyricsLoading && lyrics.map((line, index) => <button ref={(element) => { lyricLineRefs.current[index] = element; }} key={`${line.start}-${index}`} className={index === activeLyricIndex ? "lyric-line active" : "lyric-line"} onClick={() => { if (typeof line.start !== "number") return; if (audioRef.current) audioRef.current.currentTime = line.start; setProgress(line.start); }}>{line.text}</button>)}
                   </div>
                 </article>
                 <aside className="suggestions-card">
-                  <div className="lyrics-heading"><div><p className="eyebrow">Up next</p><h2>You might also like</h2></div><Sparkles size={18} /></div>
+                  <div className="lyrics-heading"><div><p className="eyebrow">DESPUÉS</p><h2>Sigue escuchando</h2></div><Sparkles size={18} /></div>
                   <div className="suggestion-list">
                     {trackSuggestions.map((track, index) => <button key={track.videoId} className="suggestion-row" onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => { autoplayPlayedRef.current.add(track.videoId); selectTrack(track); }}><span>{String(index + 1).padStart(2, "0")}</span><Image src={track.cover} alt="" width={48} height={48} unoptimized /><span><strong>{track.title}</strong><small>{track.artist}</small></span><Play size={15} fill="currentColor" /></button>)}
-                    {suggestionsLoading && <div className="suggestion-loading">Adding more suggestions…</div>}
-                    {!suggestionsLoading && trackSuggestions.length === 0 && <div className="suggestion-loading">Play another song to refresh suggestions.</div>}
+                    {suggestionsLoading && <div className="suggestion-loading">Preparando sugerencias…</div>}
+                    {!suggestionsLoading && trackSuggestions.length === 0 && <div className="suggestion-loading">Reproduce otra canción para ver sugerencias.</div>}
                   </div>
                 </aside>
               </section>
             )}
 
             {!query && activeNav === "Discover" && (
-              <div className="taste-strip"><Sparkles size={17} /><span>Recommendations tuned from</span>{tasteSeeds.map((artist) => <button key={artist} onClick={() => setQuery(artist)}>{artist}</button>)}</div>
+              <div className="taste-strip"><Sparkles size={17} /><span>Inspirado en</span>{tasteSeeds.map((artist) => <button key={artist} onClick={() => setQuery(artist)}>{artist}</button>)}</div>
             )}
 
             {!query && activeNav === "Library" && (
               <div className="library-shelf">
-                <button className={!selectedPlaylist ? "library-summary active" : "library-summary"} onClick={openLikedSongs}><span className="liked-tile"><Heart size={20} fill="currentColor" /></span><div><strong>Liked songs</strong><p>{likedTracks.length} saved {likedTracks.length === 1 ? "song" : "songs"}</p></div></button>
-                {playlists.map((playlist) => <button className={selectedPlaylistId === playlist.id ? "library-summary active" : "library-summary"} key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile"><ListMusic size={20} /></span><div><strong>{playlist.name}</strong><p>{playlist.tracks.length} {playlist.tracks.length === 1 ? "song" : "songs"}</p></div></button>)}
-                <button className="library-summary create-playlist" onClick={() => setPlaylistOpen(true)}><span className="playlist-tile"><Plus size={20} /></span><div><strong>New playlist</strong><p>Build your own mix</p></div></button>
+                <button className={!selectedPlaylist ? "library-summary active" : "library-summary"} onClick={openLikedSongs}><span className="liked-tile"><Heart size={20} fill="currentColor" /></span><div><strong>Favoritas</strong><p>{likedTracks.length} canciones guardadas</p></div></button>
+                {playlists.map((playlist) => <button className={selectedPlaylistId === playlist.id ? "library-summary active" : "library-summary"} key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile"><ListMusic size={20} /></span><div><strong>{playlist.name}</strong><p>{playlist.tracks.length} canciones</p></div></button>)}
+                <button className="library-summary create-playlist" onClick={() => setPlaylistOpen(true)}><span className="playlist-tile"><Plus size={20} /></span><div><strong>Nueva lista</strong><p>Reúne tus canciones</p></div></button>
               </div>
             )}
 
             <section className="section-block">
-              <div className="section-heading"><div><p className="eyebrow">{query ? "Music only" : activeNav === "Library" ? "Inside this collection" : recommendations.length ? "Based on your listening" : "Start your profile"}</p><h2>{query ? "Songs" : activeNav === "Library" ? selectedPlaylist?.name || "Liked songs" : activeNav === "Discover" ? "Your daily mix" : "Picked for you"}</h2></div>{!query && activeNav === "Home" && <button onClick={() => navigate("Discover")}>View all <ChevronRight size={16} /></button>}</div>
+              <div className="section-heading"><div><p className="eyebrow">{query ? "BÚSQUEDA" : activeNav === "Library" ? "TU COLECCIÓN" : recommendations.length ? "SEGÚN LO QUE ESCUCHAS" : "EMPIEZA A ESCUCHAR"}</p><h2>{query ? "Canciones" : activeNav === "Library" ? selectedPlaylist?.name || "Favoritas" : activeNav === "Discover" ? "Para descubrir" : "Suena bien ahora"}</h2></div>{!query && activeNav === "Home" && <button onClick={() => navigate("Discover")}>Ver más <ChevronRight size={16} /></button>}</div>
               <div className="album-grid">
                 {results.slice(0, query || activeNav !== "Home" ? 18 : 6).map((track) => (
                   <article className={current.videoId === track.videoId ? "album-card selected" : "album-card"} key={track.id}>
-                    <button className="cover-button" onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => selectTrack(track)} aria-label={`Play ${track.title} by ${track.artist}`}>
+                    <button className="cover-button" onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => selectTrack(track)} aria-label={`Reproducir ${track.title} de ${track.artist}`}>
                       <Image src={track.cover} alt="" width={360} height={360} unoptimized />
                       <span className="card-play">{current.videoId === track.videoId && playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />}</span>
                       <span className="card-index">♪</span>
@@ -939,18 +939,18 @@ export default function HomePage() {
                     <div className="card-meta">
                       <div><h3>{track.title}</h3><p>{track.artist}</p>{track.reason && <small className="recommendation-reason">{track.reason}</small>}</div>
                       <div className="card-actions">
-                        <button className={liked.includes(track.id) ? "liked" : ""} onClick={() => toggleLike(track.id)} aria-label={liked.includes(track.id) ? "Remove from liked songs" : "Add to liked songs"}><Heart size={17} fill={liked.includes(track.id) ? "currentColor" : "none"} /></button>
+                        <button className={liked.includes(track.id) ? "liked" : ""} onClick={() => toggleLike(track.id)} aria-label={liked.includes(track.id) ? "Quitar de favoritas" : "Añadir a favoritas"}><Heart size={17} fill={liked.includes(track.id) ? "currentColor" : "none"} /></button>
                         <Popover>
-                          <PopoverTrigger asChild><button aria-label={`More options for ${track.title}`}><MoreHorizontal size={17} /></button></PopoverTrigger>
+                          <PopoverTrigger asChild><button aria-label={`Más opciones para ${track.title}`}><MoreHorizontal size={17} /></button></PopoverTrigger>
                           <PopoverContent align="end" className="playlist-menu track-menu">
-                            <strong>Play and save</strong>
-                            <button onClick={() => playNext(track)}><span>Play next</span><small>Next</small></button>
-                            <button onClick={() => addToQueue(track)}><span>Add to queue</span><small>{upNext.some((item) => item.videoId === track.videoId) ? "Queued" : "Last"}</small></button>
+                            <strong>Reproducir y guardar</strong>
+                            <button onClick={() => playNext(track)}><span>Reproducir después</span><small>Siguiente</small></button>
+                            <button onClick={() => addToQueue(track)}><span>Añadir a la cola</span><small>{upNext.some((item) => item.videoId === track.videoId) ? "En cola" : "Al final"}</small></button>
                             <div className="menu-divider" />
-                            <strong>Save to playlist</strong>
-                            {playlists.map((playlist) => { const included = playlist.tracks.some((item) => item.videoId === track.videoId); return <button key={playlist.id} onClick={() => togglePlaylistTrack(playlist.id, track)}><span>{playlist.name}</span><small>{included ? "Added" : `${playlist.tracks.length} songs`}</small></button>; })}
-                            {playlists.length === 0 && <p>Create your first playlist to save this song.</p>}
-                            <Button size="sm" onClick={() => setPlaylistOpen(true)}><Plus /> New playlist</Button>
+                            <strong>Guardar en una lista</strong>
+                            {playlists.map((playlist) => { const included = playlist.tracks.some((item) => item.videoId === track.videoId); return <button key={playlist.id} onClick={() => togglePlaylistTrack(playlist.id, track)}><span>{playlist.name}</span><small>{included ? "Guardada" : `${playlist.tracks.length} canciones`}</small></button>; })}
+                            {playlists.length === 0 && <p>Crea tu primera lista para guardar esta canción.</p>}
+                            <Button size="sm" onClick={() => setPlaylistOpen(true)}><Plus /> Nueva lista</Button>
                           </PopoverContent>
                         </Popover>
                       </div>
@@ -958,8 +958,8 @@ export default function HomePage() {
                   </article>
                 ))}
               </div>
-              {searching && <div className="empty-state"><Search /><h3>Finding songs…</h3><p>Filtering out interviews, reactions and unrelated videos.</p></div>}
-              {!searching && results.length === 0 && <div className="empty-state">{activeNav === "Library" && !query ? <Heart /> : <Search />}<h3>{searchError ? "Local audio service unavailable" : activeNav === "Library" && !query ? selectedPlaylist ? "This playlist is empty" : "Your liked songs are empty" : "No songs found"}</h3><p>{searchError || (activeNav === "Library" && !query ? selectedPlaylist ? "Use the playlist button on any song to add it here." : "Like a song and it will appear here." : "Try another song or artist.")}</p><Button onClick={() => activeNav === "Library" && !query ? navigate("Discover") : setQuery("")}>{activeNav === "Library" && !query ? "Discover music" : "Clear search"}</Button></div>}
+              {searching && <div className="empty-state"><Search /><h3>Buscando canciones…</h3><p>Preparando los resultados de música.</p></div>}
+              {!searching && results.length === 0 && <div className="empty-state">{activeNav === "Library" && !query ? <Heart /> : <Search />}<h3>{searchError ? "El servicio de audio no responde" : activeNav === "Library" && !query ? selectedPlaylist ? "Esta lista está vacía" : "Aún no tienes favoritas" : "No encontramos canciones"}</h3><p>{searchError || (activeNav === "Library" && !query ? selectedPlaylist ? "Usa el botón de lista en cualquier canción para añadirla." : "Marca una canción con el corazón y aparecerá aquí." : "Prueba con otra canción o artista.")}</p><Button onClick={() => activeNav === "Library" && !query ? navigate("Discover") : setQuery("")}>{activeNav === "Library" && !query ? "Explorar música" : "Borrar búsqueda"}</Button></div>}
             </section>
 
             {!query && activeNav !== "Library" && (
@@ -979,7 +979,7 @@ export default function HomePage() {
 
             {!query && activeNav === "Home" && (
               <section className="section-block track-section">
-                <div className="section-heading"><div><p className="eyebrow">Recently played</p><h2>Back in rotation</h2></div></div>
+                <div className="section-heading"><div><p className="eyebrow">RECIENTES</p><h2>Vuelve a escucharlas</h2></div></div>
                 <div className="track-list">
                   {recentTracks.slice(0, 4).map((track, index) => (
                     <button className="track-row" key={track.id} onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => selectTrack(track)}>
@@ -1011,7 +1011,7 @@ export default function HomePage() {
         <footer className="player">
           <div className="now-playing">
             <button className="player-track-open" onClick={() => { setDetailOpen(true); navigate("Home"); }} aria-label={`Open ${current.title}`}><Image src={current.cover} alt={`${current.title} thumbnail`} width={58} height={58} unoptimized /></button>
-            <button className="player-track-copy" onClick={() => { setDetailOpen(true); navigate("Home"); }}><strong>{current.title}</strong><span>{current.artist}</span>{playerRecovery && <small>Retrying the same recording…</small>}{playerError && <small>This recording is temporarily unavailable</small>}</button>
+            <button className="player-track-copy" onClick={() => { setDetailOpen(true); navigate("Home"); }}><strong>{current.title}</strong><span>{current.artist}</span>{playerRecovery && <small>Reintentando la misma grabación…</small>}{playerError && <small>Esta grabación no está disponible temporalmente</small>}</button>
             <button className={liked.includes(current.id) ? "liked" : ""} onClick={() => toggleLike(current.id)} aria-label="Like current track"><Heart size={18} fill={liked.includes(current.id) ? "currentColor" : "none"} /></button>
             <button className="queue-open-short" onClick={() => setQueueOpen(true)} aria-label={`Open queue with ${upNext.length} songs`}><ListMusic size={18} />{upNext.length > 0 && <i>{upNext.length}</i>}</button>
           </div>
@@ -1027,11 +1027,11 @@ export default function HomePage() {
             <div className="timeline"><span>{formatTime(progress)}</span><Slider value={[Math.min(progress, timelineDuration)]} max={timelineDuration} onValueChange={(value) => setProgress(value[0])} onValueCommit={(value) => { if (audioRef.current) audioRef.current.currentTime = value[0]; }} aria-label="Track progress" /><span>{formatTime(timelineDuration)}</span></div>
           </div>
 
-          <div className="player-extras"><span className={backendReady ? "service-dot online" : "service-dot"} title={backendReady ? "Audio ready" : "Audio offline"} /><Volume2 size={18} /><Slider value={[volume]} onValueChange={(value) => setVolume(value[0])} aria-label="Volume" /><button className="queue-pill" onClick={() => setQueueOpen(true)}><ListMusic size={15} /> Queue{upNext.length > 0 && <b>{upNext.length}</b>}</button></div>
+          <div className="player-extras"><span className={backendReady ? "service-dot online" : "service-dot"} title={backendReady ? "Audio listo" : "Audio sin conexión"} /><Volume2 size={18} /><Slider value={[volume]} onValueChange={(value) => setVolume(value[0])} aria-label="Volumen" /><button className="queue-pill" onClick={() => setQueueOpen(true)}><ListMusic size={15} /> Cola{upNext.length > 0 && <b>{upNext.length}</b>}</button></div>
         </footer>
 
-        <nav className="mobile-nav" aria-label="Mobile navigation">
-          {navItems.map(({ label, icon: Icon }) => <button key={label} onClick={() => navigate(label)} className={activeNav === label ? "active" : ""}><Icon size={20} /><span>{label}</span></button>)}
+        <nav className="mobile-nav" aria-label="Navegación móvil">
+          {navItems.map(({ label, text, icon: Icon }) => <button key={label} onClick={() => navigate(label)} className={activeNav === label ? "active" : ""}><Icon size={20} /><span>{text}</span></button>)}
         </nav>
         <Sheet open={queueOpen} onOpenChange={setQueueOpen}>
           <SheetContent className="queue-sheet" side="right">
@@ -1065,22 +1065,22 @@ export default function HomePage() {
             <DialogHeader>
               <div className="profile-dialog-avatar">{viewerInitials}</div>
               <DialogTitle>{viewerName}</DialogTitle>
-              <DialogDescription>{viewer?.email || "Local profile saved on this device"}</DialogDescription>
+              <DialogDescription>{viewer?.email || "Perfil guardado en este equipo"}</DialogDescription>
             </DialogHeader>
-            <label className="profile-name-field"><span>Display name</span><input value={profileDraft} maxLength={60} onChange={(event) => setProfileDraft(event.target.value)} placeholder="Your name" /></label>
-            <div className="profile-stats"><div><strong>{likedTracks.length}</strong><span>Liked</span></div><div><strong>{listeningHistory.length}</strong><span>Played</span></div><div><strong>{topArtist}</strong><span>Top artist</span></div></div>
-            <div className="profile-status"><span className={backendReady ? "service-dot online" : "service-dot"} />{backendReady ? "Local audio service connected" : "Local audio service offline"}</div>
-            <div className="profile-actions"><Button onClick={() => { setProfileName(profileDraft.trim().slice(0, 60)); setProfileOpen(false); }}>Save profile</Button><Button variant="secondary" onClick={() => { navigate("Library"); setProfileOpen(false); }}>Open library</Button>{viewer && <a href="/signout-with-chatgpt?return_to=/" target="_top">Sign out</a>}</div>
+            <label className="profile-name-field"><span>Nombre</span><input value={profileDraft} maxLength={60} onChange={(event) => setProfileDraft(event.target.value)} placeholder="Tu nombre" /></label>
+            <div className="profile-stats"><div><strong>{likedTracks.length}</strong><span>Favoritas</span></div><div><strong>{listeningHistory.length}</strong><span>Escuchadas</span></div><div><strong>{topArtist}</strong><span>Artista frecuente</span></div></div>
+            <div className="profile-status"><span className={backendReady ? "service-dot online" : "service-dot"} />{backendReady ? "Servicio de audio conectado" : "Servicio de audio sin conexión"}</div>
+            <div className="profile-actions"><Button onClick={() => { setProfileName(profileDraft.trim().slice(0, 60)); setProfileOpen(false); }}>Guardar</Button><Button variant="secondary" onClick={() => { navigate("Library"); setProfileOpen(false); }}>Abrir biblioteca</Button>{viewer && <a href="/signout-with-chatgpt?return_to=/" target="_top">Cerrar sesión</a>}</div>
           </DialogContent>
         </Dialog>
         <Dialog open={playlistOpen} onOpenChange={setPlaylistOpen}>
           <DialogContent className="playlist-dialog">
-            <DialogHeader><div className="playlist-dialog-icon"><ListMusic /></div><DialogTitle>Create a playlist</DialogTitle><DialogDescription>Give your mix a name. You can add any song from its menu.</DialogDescription></DialogHeader>
-            <label className="profile-name-field"><span>Playlist name</span><input value={playlistName} maxLength={60} onChange={(event) => setPlaylistName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") createPlaylist(); }} placeholder="Late night drive" autoFocus /></label>
-            <div className="profile-actions"><Button variant="secondary" onClick={() => setPlaylistOpen(false)}>Cancel</Button><Button onClick={createPlaylist} disabled={!playlistName.trim()}><Plus /> Create playlist</Button></div>
+            <DialogHeader><div className="playlist-dialog-icon"><ListMusic /></div><DialogTitle>Nueva lista</DialogTitle><DialogDescription>Ponle un nombre y añade canciones desde su menú.</DialogDescription></DialogHeader>
+            <label className="profile-name-field"><span>Nombre de la lista</span><input value={playlistName} maxLength={60} onChange={(event) => setPlaylistName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") createPlaylist(); }} placeholder="Para el camino" autoFocus /></label>
+            <div className="profile-actions"><Button variant="secondary" onClick={() => setPlaylistOpen(false)}>Cancelar</Button><Button onClick={createPlaylist} disabled={!playlistName.trim()}><Plus /> Crear lista</Button></div>
           </DialogContent>
         </Dialog>
-        {installHint && <div className="install-hint" role="status">On Android, open your browser menu and choose <strong>Add to Home screen</strong>.</div>}
+        {installHint && <div className="install-hint" role="status">En Android, abre el menú del navegador y elige <strong>Añadir a pantalla de inicio</strong>.</div>}
       </div>
     </TooltipProvider>
   );

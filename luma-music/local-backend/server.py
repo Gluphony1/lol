@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import mimetypes
+from pathlib import Path
 import re
 import sys
 import threading
@@ -23,6 +25,7 @@ ALLOWED_ORIGINS = {
     "http://127.0.0.1:5173",
     "http://localhost:8787",
     "http://127.0.0.1:8787",
+    "https://luma-listen.freddycraft1.chatgpt.site",
 }
 RESOLVE_TTL_SECONDS = 20 * 60
 SEARCH_LIMIT = 18
@@ -143,10 +146,15 @@ def clean_title(raw_title: str) -> tuple[str, str | None]:
     return clean_display_text(title), None
 
 
-def track_identity(raw_title: str, channel: str) -> tuple[str, str]:
+def track_identity(raw_title: str, channel: str, search_query: str = "") -> tuple[str, str]:
     title, title_artist = clean_title(raw_title)
     channel_artist = clean_artist(channel)
     if title_artist:
+        query_words = [word for word in re.findall(r"[\wáéíóúüñ]+", search_query.casefold()) if len(word) > 2]
+        if query_words and all(word in title_artist.casefold() for word in query_words) and not all(
+            word in title.casefold() for word in query_words
+        ):
+            return title, clean_artist(channel, title_artist)
         normalized_title = re.sub(r"\W+", "", title).casefold()
         normalized_channel = re.sub(r"\W+", "", channel_artist).casefold()
         if normalized_title and normalized_channel and (
@@ -330,6 +338,7 @@ def search_youtube_fallback(
         title, artist = track_identity(
             str(entry.get("title") or "Untitled"),
             str(entry.get("channel") or entry.get("uploader") or "YouTube Music"),
+            query,
         )
         identity = (title.casefold(), artist.casefold())
         if identity in seen:
@@ -754,6 +763,7 @@ class LumaHandler(BaseHTTPRequestHandler):
         if origin in ALLOWED_ORIGINS:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
         self.send_header(
@@ -945,6 +955,31 @@ class LumaServer(ThreadingHTTPServer):
         if isinstance(sys.exception(), (ConnectionResetError, BrokenPipeError)):
             return
         super().handle_error(request, client_address)
+
+
+def start_embedded(static_dir: str) -> int:
+    """Start the shared API and Android UI on a private, ephemeral loopback port."""
+    root = Path(static_dir).resolve(strict=True)
+    allowed = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}
+
+    class EmbeddedHandler(LumaHandler):
+        def do_GET(self) -> None:
+            path = urllib.parse.urlparse(self.path).path
+            filename = allowed.get(path)
+            if filename is None:
+                return super().do_GET()
+            body = (root / filename).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", mimetypes.guess_type(filename)[0] or "application/octet-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = LumaServer((HOST, 0), EmbeddedHandler)
+    threading.Thread(target=server.serve_forever, name="luma-android-server", daemon=True).start()
+    return int(server.server_port)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,43 @@
+plugins {
+    id 'com.android.application'
+    id 'com.chaquo.python'
+}
+
+android {
+    namespace 'com.lumamusic.app'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'com.lumamusic.app'
+        minSdk 24
+        targetSdk 35
+        versionCode 2
+        versionName '0.2.0'
+        ndk {
+            abiFilters 'arm64-v8a', 'x86_64'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.11'
+        def localPython = file('../../.venv/Scripts/python.exe')
+        if (localPython.exists()) {
+            buildPython(localPython.absolutePath)
+        }
+        pip {
+            install('-r', '../../local-backend/requirements.txt')
+        }
+    }
+    sourceSets {
+        getByName('main') {
+            srcDir('../../local-backend')
+        }
+    }
+}
