@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'package:audio_session/audio_session.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
@@ -134,6 +135,7 @@ class _LumaHomeState extends State<LumaHome> {
   bool _shuffle = false;
   bool _repeat = false;
   bool _playerOpen = false;
+  double _volume = .58;
   Track? _current;
   List<Track> _online = [];
   List<Track> _queue = [];
@@ -149,8 +151,10 @@ class _LumaHomeState extends State<LumaHome> {
     _boot();
   }
 
-  void _configurePlayer() {
-    _player.setVolume(.82);
+  Future<void> _configurePlayer() async {
+    final session = await AudioSession.instance;
+    await session.configure(const AudioSessionConfiguration.music());
+    await _player.setVolume(_volume);
     _player.playerStateStream.listen((state) {
       if (!mounted) return;
       if (state.processingState == ProcessingState.completed) {
@@ -212,6 +216,10 @@ class _LumaHomeState extends State<LumaHome> {
 
     _liked = read('luma-flutter-liked');
     _recent = read('luma-flutter-recent');
+    _volume = (prefs.getDouble('luma-flutter-volume') ?? .58)
+        .clamp(0.0, 1.0)
+        .toDouble();
+    await _player.setVolume(_volume);
     if (mounted) setState(() {});
   }
 
@@ -225,6 +233,14 @@ class _LumaHomeState extends State<LumaHome> {
       'luma-flutter-recent',
       jsonEncode(_recent.map((item) => item.toJson()).toList()),
     );
+  }
+
+  Future<void> _setVolume(double value) async {
+    final safeValue = value.clamp(0.0, 1.0).toDouble();
+    setState(() => _volume = safeValue);
+    await _player.setVolume(safeValue);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('luma-flutter-volume', safeValue);
   }
 
   Future<void> _searchOnline(String query) async {
@@ -314,7 +330,7 @@ class _LumaHomeState extends State<LumaHome> {
           ? track.uri
           : '$_baseUrl/stream?id=${Uri.encodeQueryComponent(track.id)}';
       await _player.setAudioSource(AudioSource.uri(Uri.parse(uri)));
-      await _player.setVolume(.82);
+      await _player.setVolume(_volume);
       _player.play();
       if (mounted) setState(() => _message = '');
     } catch (_) {
@@ -426,7 +442,19 @@ class _LumaHomeState extends State<LumaHome> {
         child: SafeArea(
           bottom: false,
           child: AnimatedSwitcher(
-            duration: const Duration(milliseconds: 260),
+            duration: const Duration(milliseconds: 380),
+            switchInCurve: Curves.easeOutCubic,
+            switchOutCurve: Curves.easeInCubic,
+            transitionBuilder: (child, animation) => FadeTransition(
+              opacity: animation,
+              child: SlideTransition(
+                position: Tween<Offset>(
+                  begin: const Offset(.045, 0),
+                  end: Offset.zero,
+                ).animate(animation),
+                child: child,
+              ),
+            ),
             child: _navIndex == 0
                 ? _homeView()
                 : _navIndex == 1
@@ -499,7 +527,7 @@ class _LumaHomeState extends State<LumaHome> {
             if (_loading)
               const _LoadingRows()
             else
-              ..._online.take(8).map((track) => _trackTile(track, _online)),
+              ..._animatedTrackTiles(_online.take(8).toList()),
             if (_message.isNotEmpty) _messageBox(),
           ]),
         ),
@@ -694,56 +722,59 @@ class _LumaHomeState extends State<LumaHome> {
             separatorBuilder: (_, _) => const SizedBox(width: 13),
             itemBuilder: (_, index) {
               final track = tracks[index];
-              return SizedBox(
-                width: 132,
-                child: GestureDetector(
-                  onTap: () => _play(track, tracks),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Stack(
-                        children: [
-                          _cover(track, 132, radius: 17),
-                          Positioned(
-                            right: 7,
-                            bottom: 7,
-                            child: Container(
-                              width: 35,
-                              height: 35,
-                              decoration: const BoxDecoration(
-                                color: LumaColors.lime,
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Icon(
-                                Icons.play_arrow_rounded,
-                                color: Colors.black,
-                                size: 22,
+              return _StaggerReveal(
+                index: index,
+                child: SizedBox(
+                  width: 132,
+                  child: _PressScale(
+                    onTap: () => _play(track, tracks),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Stack(
+                          children: [
+                            _cover(track, 132, radius: 17),
+                            Positioned(
+                              right: 7,
+                              bottom: 7,
+                              child: Container(
+                                width: 35,
+                                height: 35,
+                                decoration: const BoxDecoration(
+                                  color: LumaColors.lime,
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.play_arrow_rounded,
+                                  color: Colors.black,
+                                  size: 22,
+                                ),
                               ),
                             ),
+                          ],
+                        ),
+                        const SizedBox(height: 9),
+                        Text(
+                          track.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
                           ),
-                        ],
-                      ),
-                      const SizedBox(height: 9),
-                      Text(
-                        track.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
                         ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        track.artist,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: LumaColors.muted,
-                          fontSize: 11,
+                        const SizedBox(height: 2),
+                        Text(
+                          track.artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: LumaColors.muted,
+                            fontSize: 11,
+                          ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               );
@@ -800,7 +831,7 @@ class _LumaHomeState extends State<LumaHome> {
             if (_loading)
               const _LoadingRows()
             else
-              ..._online.map((track) => _trackTile(track, _online)),
+              ..._animatedTrackTiles(_online),
             if (_message.isNotEmpty) _messageBox(),
           ]),
         ),
@@ -924,9 +955,7 @@ class _LumaHomeState extends State<LumaHome> {
             if (_loading)
               const _LoadingRows()
             else
-              ..._visibleTracks.map(
-                (track) => _trackTile(track, _visibleTracks),
-              ),
+              ..._animatedTrackTiles(_visibleTracks),
             if (!_loading && _visibleTracks.isEmpty) _emptyLibrary(),
             if (_message.isNotEmpty) _messageBox(),
           ]),
@@ -934,6 +963,15 @@ class _LumaHomeState extends State<LumaHome> {
       ),
     ],
   );
+
+  Iterable<Widget> _animatedTrackTiles(List<Track> tracks) sync* {
+    for (var index = 0; index < tracks.length; index++) {
+      yield _StaggerReveal(
+        index: index,
+        child: _trackTile(tracks[index], tracks),
+      );
+    }
+  }
 
   Widget _trackTile(Track track, List<Track> queue) => ListTile(
     contentPadding: const EdgeInsets.symmetric(vertical: 5),
@@ -1208,6 +1246,8 @@ class _LumaHomeState extends State<LumaHome> {
         },
         lyrics: () => _lyrics,
         loadLyrics: _loadLyrics,
+        volume: () => _volume,
+        onVolume: _setVolume,
       ),
     );
     _playerOpen = false;
@@ -1227,6 +1267,8 @@ class _NowPlaying extends StatefulWidget {
   final VoidCallback onRepeat;
   final List<Map<String, dynamic>> Function() lyrics;
   final Future<void> Function() loadLyrics;
+  final double Function() volume;
+  final ValueChanged<double> onVolume;
 
   const _NowPlaying({
     required this.player,
@@ -1241,6 +1283,8 @@ class _NowPlaying extends StatefulWidget {
     required this.onRepeat,
     required this.lyrics,
     required this.loadLyrics,
+    required this.volume,
+    required this.onVolume,
   });
 
   @override
@@ -1457,11 +1501,17 @@ class _NowPlayingState extends State<_NowPlaying> {
                             foregroundColor: Colors.black,
                             fixedSize: const Size(66, 66),
                           ),
-                          icon: Icon(
-                            widget.player.playing
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                            size: 36,
+                          icon: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 220),
+                            transitionBuilder: (child, animation) =>
+                                ScaleTransition(scale: animation, child: child),
+                            child: Icon(
+                              widget.player.playing
+                                  ? Icons.pause_rounded
+                                  : Icons.play_arrow_rounded,
+                              key: ValueKey(widget.player.playing),
+                              size: 36,
+                            ),
                           ),
                         ),
                         IconButton(
@@ -1483,7 +1533,44 @@ class _NowPlayingState extends State<_NowPlaying> {
                       ],
                     ),
                   ),
-                  const SizedBox(height: 13),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Icon(
+                        widget.volume() == 0
+                            ? Icons.volume_off_rounded
+                            : Icons.volume_down_rounded,
+                        size: 20,
+                        color: LumaColors.muted,
+                      ),
+                      Expanded(
+                        child: Slider(
+                          value: widget.volume(),
+                          min: 0,
+                          max: 1,
+                          onChanged: (value) {
+                            widget.onVolume(value);
+                            refresh(() {});
+                          },
+                          activeColor: LumaColors.cyan,
+                          inactiveColor: Colors.white24,
+                        ),
+                      ),
+                      SizedBox(
+                        width: 42,
+                        child: Text(
+                          '${(widget.volume() * 100).round()}%',
+                          textAlign: TextAlign.end,
+                          style: const TextStyle(
+                            color: LumaColors.muted,
+                            fontSize: 11,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
                   if (!track.isLocal)
                     ExpansionTile(
                       onExpansionChanged: (open) {
@@ -1549,6 +1636,80 @@ class _NowPlayingState extends State<_NowPlaying> {
       },
     );
   }
+}
+
+class _StaggerReveal extends StatefulWidget {
+  final int index;
+  final Widget child;
+
+  const _StaggerReveal({required this.index, required this.child});
+
+  @override
+  State<_StaggerReveal> createState() => _StaggerRevealState();
+}
+
+class _StaggerRevealState extends State<_StaggerReveal> {
+  Timer? _timer;
+  bool _visible = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer(Duration(milliseconds: min(widget.index, 7) * 42), () {
+      if (mounted) setState(() => _visible = true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context)) return widget.child;
+    return AnimatedSlide(
+      offset: _visible ? Offset.zero : const Offset(0, .09),
+      duration: const Duration(milliseconds: 390),
+      curve: Curves.easeOutCubic,
+      child: AnimatedOpacity(
+        opacity: _visible ? 1 : 0,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOut,
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+class _PressScale extends StatefulWidget {
+  final VoidCallback onTap;
+  final Widget child;
+
+  const _PressScale({required this.onTap, required this.child});
+
+  @override
+  State<_PressScale> createState() => _PressScaleState();
+}
+
+class _PressScaleState extends State<_PressScale> {
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    behavior: HitTestBehavior.opaque,
+    onTap: widget.onTap,
+    onTapDown: (_) => setState(() => _pressed = true),
+    onTapCancel: () => setState(() => _pressed = false),
+    onTapUp: (_) => setState(() => _pressed = false),
+    child: AnimatedScale(
+      scale: _pressed ? .965 : 1,
+      duration: const Duration(milliseconds: 140),
+      curve: Curves.easeOutCubic,
+      child: widget.child,
+    ),
+  );
 }
 
 class _LumaMark extends StatelessWidget {

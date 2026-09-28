@@ -609,6 +609,11 @@ def resolve_audio(video_id: str) -> dict[str, Any]:
             "codec": selected.get("acodec"),
             "bitrate": selected.get("abr") or selected.get("tbr"),
         }
+        print(
+            "[luma-audio] selected "
+            f"format={resolved['formatId']} codec={resolved['codec']} "
+            f"bitrate={resolved['bitrate']} content={resolved['contentType']}"
+        )
         resolved_url = urllib.parse.urlparse(str(resolved["url"]))
         if resolved_url.scheme not in {"http", "https"} or not resolved_url.hostname:
             raise RuntimeError("The audio source returned an invalid URL")

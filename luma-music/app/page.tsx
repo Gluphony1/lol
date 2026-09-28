@@ -29,6 +29,7 @@ import {
   Trash2,
   UserRound,
   Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 
@@ -243,6 +244,7 @@ export default function HomePage() {
   const upNextRef = useRef<Track[]>([]);
   const selectTrackRef = useRef<(track: Track) => void>(() => undefined);
   const playingRef = useRef(false);
+  const previousVolumeRef = useRef(68);
   const viewerName = profileName || viewer?.displayName || "Tu perfil";
   const viewerInitials = viewerName.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase() || "LU";
   const [fallbackMinutes, fallbackSeconds] = current.duration.split(":").map(Number);
@@ -417,6 +419,16 @@ export default function HomePage() {
     else void audio.play().catch(() => setPlayerError(true));
   }, [selectTrack]);
 
+  const toggleMute = useCallback(() => {
+    setVolume((value) => {
+      if (value > 0) {
+        previousVolumeRef.current = value;
+        return 0;
+      }
+      return previousVolumeRef.current || 58;
+    });
+  }, []);
+
   const recoverPlayback = useCallback(async () => {
     const failed = currentRef.current;
     const audio = audioRef.current;
@@ -578,9 +590,14 @@ export default function HomePage() {
         event.preventDefault();
         document.querySelector<HTMLInputElement>(".search-box input")?.focus();
       }
-      if (event.code === "Space" && document.activeElement?.tagName !== "INPUT") {
+      const editing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "") || (document.activeElement as HTMLElement | null)?.isContentEditable;
+      if (event.code === "Space" && !editing) {
         event.preventDefault();
         togglePlayback();
+      }
+      if (event.key.toLowerCase() === "m" && !editing && !event.metaKey && !event.ctrlKey) {
+        event.preventDefault();
+        toggleMute();
       }
     };
     window.addEventListener("beforeinstallprompt", captureInstall);
@@ -590,11 +607,12 @@ export default function HomePage() {
       window.removeEventListener("beforeinstallprompt", captureInstall);
       window.removeEventListener("keydown", focusSearch);
     };
-  }, [togglePlayback]);
+  }, [toggleMute, togglePlayback]);
 
   useEffect(() => {
     const audio = audioRef.current;
     if (audio) audio.volume = volume / 100;
+    if (volume > 0) previousVolumeRef.current = volume;
   }, [volume]);
 
   useEffect(() => {
@@ -1027,7 +1045,7 @@ export default function HomePage() {
             <div className="timeline"><span>{formatTime(progress)}</span><Slider value={[Math.min(progress, timelineDuration)]} max={timelineDuration} onValueChange={(value) => setProgress(value[0])} onValueCommit={(value) => { if (audioRef.current) audioRef.current.currentTime = value[0]; }} aria-label="Track progress" /><span>{formatTime(timelineDuration)}</span></div>
           </div>
 
-          <div className="player-extras"><span className={backendReady ? "service-dot online" : "service-dot"} title={backendReady ? "Audio listo" : "Audio sin conexión"} /><Volume2 size={18} /><Slider value={[volume]} onValueChange={(value) => setVolume(value[0])} aria-label="Volumen" /><button className="queue-pill" onClick={() => setQueueOpen(true)}><ListMusic size={15} /> Cola{upNext.length > 0 && <b>{upNext.length}</b>}</button></div>
+          <div className="player-extras"><span className={backendReady ? "service-dot online" : "service-dot"} title={backendReady ? "Audio listo" : "Audio sin conexión"} /><button className="volume-toggle" onClick={toggleMute} aria-label={volume > 0 ? "Silenciar" : "Restaurar volumen"} title="Silenciar (M)">{volume > 0 ? <Volume2 size={18} /> : <VolumeX size={18} />}</button><Slider value={[volume]} onValueChange={(value) => setVolume(value[0])} aria-label="Volumen" /><span className="volume-value">{Math.round(volume)}%</span><button className="queue-pill" onClick={() => setQueueOpen(true)}><ListMusic size={15} /> Cola{upNext.length > 0 && <b>{upNext.length}</b>}</button></div>
         </footer>
 
         <nav className="mobile-nav" aria-label="Navegación móvil">
