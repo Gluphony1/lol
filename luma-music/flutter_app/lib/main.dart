@@ -1332,7 +1332,7 @@ class _NowPlayingState extends State<_NowPlaying> {
                 final coverSize = min(
                   MediaQuery.sizeOf(context).width - 44,
                   compact ? constraints.maxHeight * .40 : 390,
-                );
+                ).toDouble();
                 return SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(22, 8, 22, 22),
                   child: Column(
