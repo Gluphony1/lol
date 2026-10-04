@@ -3,23 +3,25 @@
 import Image from "next/image";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Album,
   ArrowDown,
   ArrowUp,
   Bell,
+  Clock3,
   ChevronLeft,
   ChevronRight,
   Compass,
   Disc3,
   Download,
   Heart,
-  Home,
-  Library,
+  FileAudio,
   ListMusic,
   Mic2,
   MoreHorizontal,
   Pause,
   Play,
   Plus,
+  Radio,
   Repeat2,
   Search,
   Shuffle,
@@ -66,11 +68,13 @@ type Track = {
   title: string;
   artist: string;
   album: string;
+  albumId?: string;
   cover: string;
   color: string;
   duration: string;
   videoId: string;
   reason?: string;
+  localUrl?: string;
 };
 
 type ListeningRecord = {
@@ -97,6 +101,7 @@ type ApiTrack = {
   title: string;
   artist: string;
   album: string;
+  albumId?: string;
   cover: string;
   durationSeconds: number;
   reason?: string | null;
@@ -108,6 +113,11 @@ type SearchEntity = {
   title: string;
   artist: string;
   cover: string;
+};
+
+type AlbumRelease = SearchEntity & {
+  year?: string;
+  tracks: Track[];
 };
 
 type CatalogSection = {
@@ -149,14 +159,35 @@ const tracks: Track[] = [
 
 const LOCAL_AUDIO_API = "http://127.0.0.1:8765";
 const resultColors = ["#ff5ca8", "#60a5fa", "#a78bfa", "#fb7185", "#818cf8", "#22d3ee"];
+const artworkUrl = (cover: string) => {
+  if (!cover.startsWith("https://")) return cover;
+  try {
+    const hostname = new URL(cover).hostname;
+    if (["yt3.googleusercontent.com", "lh3.googleusercontent.com", "i.ytimg.com"].includes(hostname)) {
+      return `${LOCAL_AUDIO_API}/artwork?url=${encodeURIComponent(cover)}`;
+    }
+  } catch {
+    return "/icon-192.png";
+  }
+  return cover;
+};
 
 const durationLabel = (seconds: number) => `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
+const discoveryScore = (value: string, salt: string) => {
+  let hash = 2166136261;
+  for (const character of `${salt}|${value}`) {
+    hash ^= character.charCodeAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+};
 const mapApiTracks = (items: ApiTrack[]) => items.map((track, index): Track => ({
   id: track.videoId,
   videoId: track.videoId,
   title: track.title,
   artist: track.artist,
   album: track.album,
+  albumId: track.albumId,
   cover: track.cover,
   color: resultColors[index % resultColors.length],
   duration: durationLabel(track.durationSeconds || 0),
@@ -182,13 +213,21 @@ const normalizeSavedTrack = (track: Track): Track => {
 };
 
 const navItems = [
-  { label: "Home", text: "Inicio", icon: Home },
-  { label: "Discover", text: "Explorar", icon: Compass },
-  { label: "Library", text: "Tu biblioteca", icon: Library },
+  { label: "Browse", icon: Compass },
+  { label: "Songs", icon: ListMusic },
+  { label: "Albums", icon: Album },
+  { label: "Artists", icon: UserRound },
+  { label: "Radio", icon: Radio },
+];
+
+const myMusicItems = [
+  { label: "Recently Played", icon: Clock3 },
+  { label: "Favorite Songs", icon: Heart },
+  { label: "Local Files", icon: FileAudio },
 ];
 
 export default function HomePage() {
-  const [activeNav, setActiveNav] = useState("Home");
+  const [activeNav, setActiveNav] = useState("Browse");
   const [query, setQuery] = useState("");
   const [current, setCurrent] = useState<Track>(tracks[0]);
   const [playing, setPlaying] = useState(false);
@@ -218,22 +257,32 @@ export default function HomePage() {
   const [queueOpen, setQueueOpen] = useState(false);
   const [shuffleEnabled, setShuffleEnabled] = useState(false);
   const [repeatEnabled, setRepeatEnabled] = useState(false);
-  const [backendReady, setBackendReady] = useState(false);
+  const [backendReady, setBackendReady] = useState<boolean | null>(null);
+  const [providerError, setProviderError] = useState(false);
+  const [audioRetry, setAudioRetry] = useState(0);
   const [playerError, setPlayerError] = useState(false);
   const [durationSeconds, setDurationSeconds] = useState(0);
   const [viewer, setViewer] = useState<Viewer | null>(null);
   const [remoteResults, setRemoteResults] = useState<Track[]>([]);
   const [searchArtists, setSearchArtists] = useState<SearchEntity[]>([]);
   const [searchAlbums, setSearchAlbums] = useState<SearchEntity[]>([]);
+  const [selectedArtist, setSelectedArtist] = useState<string | null>(null);
+  const [selectedAlbum, setSelectedAlbum] = useState<SearchEntity | null>(null);
+  const [albumRelease, setAlbumRelease] = useState<AlbumRelease | null>(null);
+  const [albumLoading, setAlbumLoading] = useState(false);
   const [recommendations, setRecommendations] = useState<Track[]>([]);
+  const [moreRecommendationsLoading, setMoreRecommendationsLoading] = useState(false);
+  const [localFiles, setLocalFiles] = useState<Track[]>([]);
   const [catalogSections, setCatalogSections] = useState<CatalogSection[]>([]);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [discoverySalt, setDiscoverySalt] = useState("initial");
   const [listeningHistory, setListeningHistory] = useState<ListeningRecord[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [playerRecovery, setPlayerRecovery] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
+  const pickedCarouselRef = useRef<HTMLDivElement | null>(null);
   const lyricLineRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const currentRef = useRef<Track>(current);
   const queueRef = useRef<Track[]>(tracks);
@@ -241,27 +290,32 @@ export default function HomePage() {
   const warmedTracksRef = useRef<Set<string>>(new Set());
   const recoveryAttemptedRef = useRef<Set<string>>(new Set());
   const autoplayPlayedRef = useRef<Set<string>>(new Set());
+  const suggestionCacheRef = useRef<Map<string, Track[]>>(new Map());
   const upNextRef = useRef<Track[]>([]);
   const selectTrackRef = useRef<(track: Track) => void>(() => undefined);
   const playingRef = useRef(false);
   const previousVolumeRef = useRef(68);
-  const viewerName = profileName || viewer?.displayName || "Tu perfil";
+  const viewerName = profileName || viewer?.displayName || "Luma listener";
   const viewerInitials = viewerName.split(/\s+/).map((part) => part[0]).join("").slice(0, 2).toUpperCase() || "LU";
   const [fallbackMinutes, fallbackSeconds] = current.duration.split(":").map(Number);
   const timelineDuration = durationSeconds || fallbackMinutes * 60 + fallbackSeconds;
   const catalog = useMemo(() => {
     const unique = new Map<string, Track>();
-    for (const track of [...tracks, ...savedLikedTracks, ...playlists.flatMap((playlist) => playlist.tracks), ...listeningHistory.map((item) => item.track), ...recommendations, ...remoteResults, ...trackSuggestions, ...catalogSections.flatMap((section) => section.tracks), current]) {
+    for (const track of [...tracks, ...localFiles, ...savedLikedTracks, ...playlists.flatMap((playlist) => playlist.tracks), ...listeningHistory.map((item) => item.track), ...recommendations, ...remoteResults, ...trackSuggestions, ...catalogSections.flatMap((section) => section.tracks), current]) {
       unique.set(track.videoId, track);
     }
     return [...unique.values()];
-  }, [catalogSections, current, listeningHistory, playlists, recommendations, remoteResults, savedLikedTracks, trackSuggestions]);
+  }, [catalogSections, current, listeningHistory, localFiles, playlists, recommendations, remoteResults, savedLikedTracks, trackSuggestions]);
   const likedTracks = useMemo(() => catalog.filter((track) => liked.includes(track.id)), [catalog, liked]);
   const selectedPlaylist = useMemo(() => playlists.find((playlist) => playlist.id === selectedPlaylistId) || null, [playlists, selectedPlaylistId]);
   const libraryTracks = useMemo(() => selectedPlaylist ? selectedPlaylist.tracks : likedTracks, [likedTracks, selectedPlaylist]);
   const tasteSeeds = useMemo(() => {
     const artistScores = new Map<string, number>();
-    const add = (artist: string, score: number) => artistScores.set(artist, (artistScores.get(artist) || 0) + score);
+    const add = (artist: string, score: number) => {
+      const cleanArtist = artist.trim();
+      if (!cleanArtist || cleanArtist.length > 48) return;
+      artistScores.set(cleanArtist, (artistScores.get(cleanArtist) || 0) + score);
+    };
     for (const [index, item] of listeningHistory.entries()) {
       const recency = Math.max(0, 4 - index * 0.35);
       add(item.track.artist, item.plays * 3 + recency);
@@ -286,11 +340,55 @@ export default function HomePage() {
   const results = useMemo(() => {
     const term = query.trim();
     if (term) return remoteResults;
-    if (activeNav === "Library") return libraryTracks;
-    return recommendations.length ? recommendations : tracks;
-  }, [activeNav, libraryTracks, query, recommendations, remoteResults]);
+    if (activeNav === "Favorite Songs" || activeNav === "Library") return libraryTracks;
+    if (activeNav === "Recently Played") return listeningHistory.map((item) => item.track);
+    if (activeNav === "Local Files") return localFiles;
+    if (recommendations.length) return recommendations;
+    const catalogTracks = catalogSections.flatMap((section) => section.tracks);
+    return catalogTracks.length ? catalogTracks : tracks;
+  }, [activeNav, catalogSections, libraryTracks, listeningHistory, localFiles, query, recommendations, remoteResults]);
   const recentTracks = listeningHistory.length ? listeningHistory.map((item) => item.track) : tracks;
   const topArtist = tasteSeeds[0] || current.artist;
+  const albumGroups = useMemo(() => {
+    const unique = new Map<string, Track>();
+    const candidates = [
+      ...recommendations,
+      ...listeningHistory.map((item) => item.track),
+      ...catalogSections.flatMap((section) => section.tracks),
+    ];
+    for (const track of candidates) {
+      if (!track.albumId || !track.album || track.album === "Single") continue;
+      const key = `${track.album || track.title}|${track.artist}`.toLowerCase();
+      if (!unique.has(key)) unique.set(key, track);
+    }
+    return [...unique.values()].sort((left, right) => (
+      discoveryScore(left.albumId || left.id, discoverySalt) - discoveryScore(right.albumId || right.id, discoverySalt)
+    ));
+  }, [catalogSections, discoverySalt, listeningHistory, recommendations]);
+  const popularArtists = useMemo(() => {
+    const unique = new Map<string, Track>();
+    for (const track of [...recentTracks, ...recommendations, ...catalogSections.flatMap((section) => section.tracks)]) {
+      const key = track.artist.trim().toLowerCase();
+      if (key && track.artist.length <= 48 && track.artist.toLowerCase() !== track.title.toLowerCase() && !unique.has(key)) unique.set(key, track);
+    }
+    return [...unique.values()].slice(0, 12);
+  }, [catalogSections, recentTracks, recommendations]);
+  const radioStations = useMemo(() => {
+    const unique = new Map<string, Track>();
+    const candidates = [
+      ...tasteSeedTracks,
+      ...listeningHistory.map((item) => item.track),
+      current,
+      ...recommendations,
+    ];
+    for (const track of candidates) {
+      const key = track.artist.trim().toLowerCase();
+      if (key && track.artist.length <= 48 && !unique.has(key)) unique.set(key, track);
+    }
+    return [...unique.values()]
+      .sort((left, right) => discoveryScore(left.artist, discoverySalt) - discoveryScore(right.artist, discoverySalt))
+      .slice(0, 8);
+  }, [current, discoverySalt, listeningHistory, recommendations, tasteSeedTracks]);
   const autoplayTracks = useMemo(() => {
     const queuedIds = new Set([current.videoId, ...upNext.map((track) => track.videoId)]);
     const unique = new Map<string, Track>();
@@ -302,7 +400,8 @@ export default function HomePage() {
   const activeLyricIndex = useMemo(() => {
     let active = -1;
     for (let index = 0; index < lyrics.length; index += 1) {
-      if (typeof lyrics[index].start === "number" && lyrics[index].start <= progress + 0.25) active = index;
+      const start = lyrics[index].start;
+      if (typeof start === "number" && start <= progress + 0.25) active = index;
       else break;
     }
     return active;
@@ -333,7 +432,7 @@ export default function HomePage() {
     setPlayerRecovery(false);
     setLyricsFollowEnabled(true);
     setDetailOpen(true);
-    setActiveNav("Home");
+    setActiveNav("Browse");
     setQuery("");
     setListeningHistory((items) => {
       const existing = items.find((item) => item.track.videoId === track.videoId);
@@ -343,7 +442,7 @@ export default function HomePage() {
       return next.sort((a, b) => b.lastPlayed - a.lastPlayed).slice(0, 60);
     });
     if (!audio) return;
-    audio.src = `${LOCAL_AUDIO_API}/stream?id=${encodeURIComponent(track.videoId)}`;
+    audio.src = track.localUrl || `${LOCAL_AUDIO_API}/stream?id=${encodeURIComponent(track.videoId)}`;
     audio.load();
     void audio.play().catch(() => setPlayerError(true));
   }, []);
@@ -429,12 +528,26 @@ export default function HomePage() {
     });
   }, []);
 
+  const checkAudioService = useCallback(async () => {
+    try {
+      const response = await fetch(`${LOCAL_AUDIO_API}/health`, { cache: "no-store" });
+      setBackendReady(response.ok);
+    } catch {
+      setBackendReady(false);
+    }
+  }, []);
+
   const recoverPlayback = useCallback(async () => {
     const failed = currentRef.current;
     const audio = audioRef.current;
     const resumeAt = audio?.currentTime || 0;
     playingRef.current = false;
     setPlaying(false);
+    if (failed.localUrl) {
+      setPlayerRecovery(false);
+      setPlayerError(true);
+      return;
+    }
     if (recoveryAttemptedRef.current.has(failed.videoId)) {
       setPlayerRecovery(false);
       setPlayerError(true);
@@ -473,6 +586,7 @@ export default function HomePage() {
   };
 
   const warmTrack = useCallback((track: Track) => {
+    if (track.localUrl) return;
     if (warmedTracksRef.current.has(track.videoId)) return;
     warmedTracksRef.current.add(track.videoId);
     void fetch(`${LOCAL_AUDIO_API}/prepare?id=${encodeURIComponent(track.videoId)}`)
@@ -515,8 +629,97 @@ export default function HomePage() {
 
   const navigate = (destination: string) => {
     setQuery("");
+    setSelectedArtist(null);
+    setSelectedAlbum(null);
+    setAlbumRelease(null);
     setActiveNav(destination);
-    if (destination === "Library") setSelectedPlaylistId(null);
+    if (destination === "Albums" || destination === "Radio") setDiscoverySalt(crypto.randomUUID());
+    if (destination === "Library" || destination === "Favorite Songs") setSelectedPlaylistId(null);
+  };
+
+  const openArtist = (artist: string) => {
+    setSelectedArtist(artist);
+    setSelectedAlbum(null);
+    setAlbumRelease(null);
+    setActiveNav("Artists");
+    setQuery(artist);
+  };
+
+  const openAlbum = (album: SearchEntity) => {
+    setSelectedAlbum(album);
+    setSelectedArtist(null);
+    setAlbumRelease(null);
+    setActiveNav("Albums");
+    setQuery(`${album.title} ${album.artist}`.trim());
+  };
+
+  const loadMoreRecommendations = async () => {
+    if (moreRecommendationsLoading || !backendReady) return;
+    setMoreRecommendationsLoading(true);
+    const seed = tasteSeeds.length ? tasteSeeds.join("|") : current.artist;
+    const seedIds = tasteSeedTracks.map((track) => track.videoId).join(",") || current.videoId;
+    const excluded = [...new Set([current.videoId, ...recommendations.map((track) => track.videoId)])].slice(-100).join(",");
+    try {
+      const response = await fetch(`${LOCAL_AUDIO_API}/recommend?seed=${encodeURIComponent(seed)}&seedId=${encodeURIComponent(seedIds)}&exclude=${encodeURIComponent(excluded)}`);
+      const payload = await response.json() as { tracks?: ApiTrack[] };
+      if (!response.ok) throw new Error("Recommendations unavailable");
+      const incoming = mapApiTracks(payload.tracks || []);
+      setRecommendations((previous) => [...previous, ...incoming].filter((track, index, items) => items.findIndex((item) => item.videoId === track.videoId) === index).slice(0, 120));
+    } catch {
+      // Keep the current carousel intact when the local service is briefly unavailable.
+    } finally {
+      setMoreRecommendationsLoading(false);
+    }
+  };
+
+  const scrollPicked = (direction: -1 | 1) => {
+    const carousel = pickedCarouselRef.current;
+    if (!carousel) return;
+    carousel.scrollBy({ left: direction * Math.max(320, carousel.clientWidth * 0.82), behavior: "smooth" });
+    if (direction > 0 && carousel.scrollWidth - carousel.scrollLeft - carousel.clientWidth < carousel.clientWidth * 1.5) {
+      void loadMoreRecommendations();
+    }
+  };
+
+  const startRadio = async (seedTrack: Track) => {
+    setShuffleEnabled(true);
+    try {
+      const response = await fetch(`${LOCAL_AUDIO_API}/recommend?seed=${encodeURIComponent(seedTrack.artist)}&seedId=${encodeURIComponent(seedTrack.videoId)}&exclude=${encodeURIComponent(seedTrack.videoId)}`);
+      const payload = await response.json() as { tracks?: ApiTrack[] };
+      if (response.ok) {
+        const stationTracks = mapApiTracks(payload.tracks || []).filter((track) => track.videoId !== seedTrack.videoId);
+        commitUpNext(stationTracks);
+        stationTracks.slice(0, 4).forEach(warmTrack);
+      }
+    } catch {
+      // Start the seed even if the station cannot be expanded immediately.
+    }
+    selectTrack(seedTrack);
+  };
+
+  const playShuffle = () => {
+    const pool = results.length ? results : catalog;
+    if (!pool.length) return;
+    setShuffleEnabled(true);
+    selectTrack(pool[Math.floor(Math.random() * pool.length)]);
+  };
+
+  const importLocalFiles = (files: FileList | null) => {
+    if (!files) return;
+    const imported = Array.from(files).filter((file) => file.type.startsWith("audio/")).map((file, index): Track => ({
+      id: `local-${file.name}-${file.lastModified}`,
+      videoId: `local-${file.name}-${file.lastModified}`,
+      title: file.name.replace(/\.[^.]+$/, ""),
+      artist: "Local file",
+      album: "On this device",
+      cover: "/icon-192.png",
+      color: resultColors[index % resultColors.length],
+      duration: "0:00",
+      localUrl: URL.createObjectURL(file),
+    }));
+    setLocalFiles((previous) => [...previous, ...imported].filter((track, index, items) => items.findIndex((item) => item.id === track.id) === index));
+    setActiveNav("Local Files");
+    setQuery("");
   };
 
   const formatTime = durationLabel;
@@ -530,7 +733,7 @@ export default function HomePage() {
     queueMicrotask(() => {
       if (!mounted) return;
       try {
-        const saved = JSON.parse(localStorage.getItem("luma-profile") || "null") as { liked?: string[]; likedTracks?: Track[]; current?: Track; volume?: number; listeningHistory?: ListeningRecord[]; playlists?: Playlist[]; profileName?: string; notificationsRead?: boolean; upNext?: Track[]; suggestions?: Track[] } | null;
+        const saved = JSON.parse(localStorage.getItem("luma-profile") || "null") as { liked?: string[]; likedTracks?: Track[]; current?: Track; volume?: number; listeningHistory?: ListeningRecord[]; playlists?: Playlist[]; profileName?: string; notificationsRead?: boolean; upNext?: Track[] } | null;
         if (saved?.liked?.every((id) => typeof id === "string")) setLiked(saved.liked);
         if (Array.isArray(saved?.likedTracks)) setSavedLikedTracks(saved.likedTracks.map(normalizeSavedTrack));
         if (saved?.current && typeof saved.current.videoId === "string" && typeof saved.current.title === "string") {
@@ -555,13 +758,6 @@ export default function HomePage() {
           upNextRef.current = restoredQueue;
           setUpNext(restoredQueue);
         }
-        if (Array.isArray(saved?.suggestions)) {
-          setTrackSuggestions(saved.suggestions
-            .filter((track) => track?.videoId && track?.title)
-            .map(normalizeSavedTrack)
-            .filter((track, index, items) => items.findIndex((item) => item.videoId === track.videoId) === index)
-            .slice(0, 120));
-        }
         if (Array.isArray(saved?.listeningHistory)) {
           setListeningHistory(saved.listeningHistory
             .filter((item) => item?.track?.videoId && Number.isFinite(item.plays))
@@ -577,20 +773,19 @@ export default function HomePage() {
       .then((response) => response.ok ? response.json() as Promise<{ user: Viewer | null }> : null)
       .then((payload) => setViewer(payload?.user ?? null))
       .catch(() => setViewer(null));
-    void fetch(`${LOCAL_AUDIO_API}/health`)
-      .then((response) => setBackendReady(response.ok))
-      .catch(() => setBackendReady(false));
-    if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js");
+    queueMicrotask(() => void checkAudioService());
+    const audioStatusTimer = window.setInterval(() => void checkAudioService(), 15000);
+    if ("serviceWorker" in navigator) void navigator.serviceWorker.register("/sw.js?v=10", { updateViaCache: "none" });
     const captureInstall = (event: Event) => {
       event.preventDefault();
       setInstallPrompt(event as InstallPromptEvent);
     };
     const focusSearch = (event: KeyboardEvent) => {
+      const editing = document.activeElement instanceof HTMLElement && (document.activeElement.isContentEditable || ["INPUT", "TEXTAREA"].includes(document.activeElement.tagName));
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         document.querySelector<HTMLInputElement>(".search-box input")?.focus();
       }
-      const editing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "") || (document.activeElement as HTMLElement | null)?.isContentEditable;
       if (event.code === "Space" && !editing) {
         event.preventDefault();
         togglePlayback();
@@ -604,10 +799,11 @@ export default function HomePage() {
     window.addEventListener("keydown", focusSearch);
     return () => {
       mounted = false;
+      window.clearInterval(audioStatusTimer);
       window.removeEventListener("beforeinstallprompt", captureInstall);
       window.removeEventListener("keydown", focusSearch);
     };
-  }, [toggleMute, togglePlayback]);
+  }, [checkAudioService, toggleMute, togglePlayback]);
 
   useEffect(() => {
     const audio = audioRef.current;
@@ -637,6 +833,7 @@ export default function HomePage() {
           setSearchArtists(Array.isArray(payload.artists) ? payload.artists : []);
           setSearchAlbums(Array.isArray(payload.albums) ? payload.albums : []);
           setBackendReady(true);
+          setProviderError(false);
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted) return;
@@ -644,7 +841,7 @@ export default function HomePage() {
           setSearchArtists([]);
           setSearchAlbums([]);
           setSearchError(error instanceof Error ? error.message : "Search failed.");
-          setBackendReady(false);
+          setProviderError(true);
         })
         .finally(() => {
           if (!controller.signal.aborted) setSearching(false);
@@ -654,7 +851,7 @@ export default function HomePage() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [audioRetry, query]);
 
   useEffect(() => {
     if (!profileReady || !backendReady || catalogSections.length) return;
@@ -664,31 +861,57 @@ export default function HomePage() {
       .then(async (response) => {
         const payload = await response.json() as { sections?: Array<{ id: string; title: string; subtitle: string; tracks?: ApiTrack[] }> };
         if (!response.ok) throw new Error("Catalog unavailable");
-        setCatalogSections((payload.sections || []).map((section) => ({
+        const sections = (payload.sections || []).map((section) => ({
           id: section.id,
           title: section.title,
           subtitle: section.subtitle,
           tracks: mapApiTracks(section.tracks || []),
-        })).filter((section) => section.tracks.length > 0));
+        })).filter((section) => section.tracks.length > 0);
+        setCatalogSections(sections);
+        setProviderError(sections.length === 0);
       })
       .catch(() => {
-        if (!controller.signal.aborted) setCatalogSections([]);
+        if (!controller.signal.aborted) {
+          setCatalogSections([]);
+          setProviderError(true);
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setCatalogLoading(false);
       });
     return () => controller.abort();
-  }, [backendReady, catalogSections.length, profileReady]);
+  }, [audioRetry, backendReady, catalogSections.length, profileReady]);
+
+  useEffect(() => {
+    if (!selectedAlbum?.id || !backendReady) return;
+    const controller = new AbortController();
+    queueMicrotask(() => setAlbumLoading(true));
+    void fetch(`${LOCAL_AUDIO_API}/album?id=${encodeURIComponent(selectedAlbum.id)}`, { signal: controller.signal })
+      .then(async (response) => {
+        const payload = await response.json() as Omit<AlbumRelease, "tracks"> & { tracks?: ApiTrack[] };
+        if (!response.ok) throw new Error("Album unavailable");
+        setAlbumRelease({ ...payload, type: "album", tracks: mapApiTracks(payload.tracks || []) });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setAlbumRelease(null);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setAlbumLoading(false);
+      });
+    return () => controller.abort();
+  }, [backendReady, selectedAlbum]);
 
   useEffect(() => {
     if (!detailOpen || !backendReady) return;
     const lyricsController = new AbortController();
     const suggestionsController = new AbortController();
+    const cachedSuggestions = suggestionCacheRef.current.get(current.videoId) || [];
     queueMicrotask(() => {
       if (lyricsController.signal.aborted || suggestionsController.signal.aborted) return;
       setLyricsLoading(true);
       setSuggestionsLoading(true);
       setLyrics([]);
+      setTrackSuggestions(cachedSuggestions);
     });
 
     const lyricParams = new URLSearchParams({ id: current.videoId, title: current.title, artist: current.artist, duration: String(Math.round(timelineDuration || 0)) });
@@ -710,10 +933,12 @@ export default function HomePage() {
       .then(async (response) => {
         const payload = await response.json() as { tracks?: ApiTrack[]; error?: string };
         if (!response.ok) throw new Error(payload.error || "Suggestions unavailable.");
-        const mapped = mapApiTracks(payload.tracks || []).filter((track) => track.videoId !== current.videoId).slice(0, 8);
-        setTrackSuggestions((previous) => [...previous, ...mapped]
+        const mapped = mapApiTracks(payload.tracks || []).filter((track) => track.videoId !== current.videoId);
+        const contextual = [...cachedSuggestions, ...mapped]
           .filter((track, index, items) => items.findIndex((item) => item.videoId === track.videoId) === index)
-          .slice(0, 120));
+          .slice(0, 60);
+        suggestionCacheRef.current.set(current.videoId, contextual);
+        setTrackSuggestions(contextual);
         mapped.slice(0, 3).forEach(warmTrack);
       })
       .catch(() => undefined)
@@ -772,8 +997,10 @@ export default function HomePage() {
   useEffect(() => {
     if (!profileReady) return;
     currentRef.current = current;
-    localStorage.setItem("luma-profile", JSON.stringify({ liked, likedTracks, current, volume, listeningHistory, playlists, profileName, notificationsRead, upNext, suggestions: trackSuggestions }));
-  }, [current, liked, likedTracks, listeningHistory, notificationsRead, playlists, profileName, profileReady, trackSuggestions, upNext, volume]);
+    const persistentCurrent = current.localUrl ? tracks[0] : current;
+    const persistentHistory = listeningHistory.filter((item) => !item.track.localUrl);
+    localStorage.setItem("luma-profile", JSON.stringify({ liked, likedTracks: likedTracks.filter((track) => !track.localUrl), current: persistentCurrent, volume, listeningHistory: persistentHistory, playlists: playlists.map((playlist) => ({ ...playlist, tracks: playlist.tracks.filter((track) => !track.localUrl) })), profileName, notificationsRead, upNext: upNext.filter((track) => !track.localUrl) }));
+  }, [current, liked, likedTracks, listeningHistory, notificationsRead, playlists, profileName, profileReady, upNext, volume]);
 
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
@@ -781,7 +1008,7 @@ export default function HomePage() {
       title: current.title,
       artist: current.artist,
       album: current.album,
-      artwork: [{ src: current.cover, sizes: "480x360", type: "image/jpeg" }],
+      artwork: [{ src: artworkUrl(current.cover), sizes: "512x512", type: "image/jpeg" }],
     });
     navigator.mediaSession.playbackState = playing ? "playing" : "paused";
     navigator.mediaSession.setActionHandler("play", () => void audioRef.current?.play());
@@ -823,152 +1050,233 @@ export default function HomePage() {
     <TooltipProvider>
       <div className="app-shell" style={{ "--track-accent": current.color } as React.CSSProperties}>
         <aside className="sidebar">
-          <div className="brand" aria-label="Luma inicio">
+          <div className="brand" aria-label="Luma home">
             <span className="brand-mark"><i /><i /><i /></span>
             <span>LUMA</span>
           </div>
 
-          <nav className="primary-nav" aria-label="Navegación principal">
-            {navItems.map(({ label, text, icon: Icon }) => (
+          <nav className="primary-nav" aria-label="Main navigation">
+            {navItems.map(({ label, icon: Icon }) => (
               <button key={label} className={activeNav === label ? "nav-item active" : "nav-item"} onClick={() => navigate(label)}>
                 <Icon size={19} strokeWidth={activeNav === label ? 2.4 : 1.8} />
-                <span>{text}</span>
+                <span>{label}</span>
               </button>
             ))}
           </nav>
 
           <div className="library-block">
-            <div className="side-label"><span>Tu colección</span><button onClick={() => setPlaylistOpen(true)} aria-label="Crear lista"><Plus size={15} /></button></div>
-            <button className="collection-item" onClick={openLikedSongs}><span className="liked-tile"><Heart size={15} fill="currentColor" /></span><span>Favoritas<small>{likedTracks.length} canciones</small></span></button>
-            <button className="collection-item" onClick={() => navigate("Discover")}><span className="mix-tile"><Sparkles size={15} /></span><span>Para escuchar<small>{recommendations.length} sugerencias</small></span></button>
-            {playlists.map((playlist) => <button className="collection-item" key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile"><ListMusic size={15} /></span><span>{playlist.name}<small>{playlist.tracks.length} canciones</small></span></button>)}
+            <div className="side-label"><span>My music</span><button onClick={() => setPlaylistOpen(true)} aria-label="Create playlist"><Plus size={15} /></button></div>
+            <nav className="secondary-nav" aria-label="My music">
+              {myMusicItems.map(({ label, icon: Icon }) => <button key={label} className={activeNav === label ? "side-link active" : "side-link"} onClick={() => navigate(label)}><Icon size={17} /><span>{label}</span>{label === "Favorite Songs" && <small>{likedTracks.length}</small>}</button>)}
+            </nav>
+            <div className="side-label playlist-label"><span>Playlists</span></div>
+            {playlists.map((playlist) => <button className="collection-item" key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile"><ListMusic size={15} /></span><span>{playlist.name}<small>{playlist.tracks.length} tracks</small></span></button>)}
           </div>
 
-          <button className="sidebar-footer" onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Abrir perfil">
+          <button className="sidebar-footer" onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Open profile">
             <div className="profile-avatar">{viewerInitials}</div>
-            <div><strong>{viewerName}</strong><span>{viewer?.email || "Perfil en este equipo"}</span></div>
+            <div><strong>{viewerName}</strong><span>{viewer?.email || "Local profile"}</span></div>
             <ChevronRight size={16} />
           </button>
         </aside>
 
         <main className="content">
           <header className="topbar">
-            <div className="history-controls"><button aria-label="Go back" onClick={() => window.history.back()}><ChevronLeft /></button><button aria-label="Go forward" onClick={() => window.history.forward()}><ChevronRight /></button></div>
             <label className="search-box">
               <Search size={18} />
-              <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Busca canciones o artistas" aria-label="Buscar música" />
-              <kbd>⌘ K</kbd>
+              <input value={query} onChange={(event) => { setSelectedArtist(null); setSelectedAlbum(null); setAlbumRelease(null); setQuery(event.target.value); }} placeholder="Search songs, artists or albums" aria-label="Search music" />
+              <kbd title="Focus search with Ctrl+K">Ctrl K</kbd>
             </label>
+            <nav className="browse-tabs" aria-label="Browse shortcuts">
+              <button onClick={() => navigate("Albums")}>New Releases</button>
+              <button onClick={() => navigate("Browse")}>New Feed</button>
+              <button onClick={playShuffle}><Shuffle size={14} /> Shuffle Play</button>
+            </nav>
             <div className="top-actions">
-              <Button className="upgrade-button" onClick={handleInstall}><Download /> Instalar</Button>
+              <Button className="upgrade-button" onClick={handleInstall}><Download /> Install app</Button>
               <Popover>
-                <PopoverTrigger asChild><button className="icon-button notification-button" aria-label="Avisos"><Bell size={18} />{!notificationsRead && <i />}</button></PopoverTrigger>
+                <PopoverTrigger asChild><button className="icon-button notification-button" aria-label="Notifications"><Bell size={18} />{!notificationsRead && <i />}</button></PopoverTrigger>
                 <PopoverContent align="end" className="notification-panel">
-                  <div className="notification-heading"><strong>Avisos</strong><button onClick={() => setNotificationsRead(true)}>Marcar como leídos</button></div>
+                  <div className="notification-heading"><strong>Notifications</strong><button onClick={() => setNotificationsRead(true)}>Mark as read</button></div>
                   {!notificationsRead ? <>
-                    <div className="notification-item"><span className="notification-icon"><Sparkles size={16} /></span><div><strong>Música para ti</strong><p>{recommendations.length} canciones según lo que escuchas.</p></div></div>
-                    <div className="notification-item"><span className="notification-icon"><Heart size={16} /></span><div><strong>Tu biblioteca</strong><p>{likedTracks.length} favoritas · {playlists.length} listas.</p></div></div>
-                  </> : <p className="notifications-empty">Todo al día.</p>}
+                    <div className="notification-item"><span className="notification-icon"><Sparkles size={16} /></span><div><strong>Your mix is ready</strong><p>{recommendations.length} songs based on your recent listening.</p></div></div>
+                    <div className="notification-item"><span className="notification-icon"><Heart size={16} /></span><div><strong>Library updated</strong><p>{likedTracks.length} liked {likedTracks.length === 1 ? "song" : "songs"} · {playlists.length} {playlists.length === 1 ? "playlist" : "playlists"}.</p></div></div>
+                  </> : <p className="notifications-empty">You&apos;re all caught up.</p>}
                 </PopoverContent>
               </Popover>
-              <button className="mini-avatar" onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Abrir perfil">{viewerInitials}</button>
+              <button className="mini-avatar" onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Open profile">{viewerInitials}</button>
             </div>
           </header>
 
           <div className="scroll-area">
+            {(backendReady === false || providerError || searchError || playerError) && (
+              <div className="audio-notice" role="status">
+                <span className="service-dot" />
+                <div><strong>{playerError && !providerError ? "This song could not play" : "Online audio unavailable"}</strong><p>{backendReady === false ? "The local audio service is not connected. Start Luma locally to search and listen." : providerError || searchError ? "The music provider is not responding. Check your internet connection and try again." : "Try another version of this song or search again."}</p></div>
+                <button onClick={() => { setSearchError(null); setPlayerError(false); setProviderError(false); setAudioRetry((value) => value + 1); void checkAudioService(); }}>Try again</button>
+              </div>
+            )}
             <section className="intro-row">
-              <div><p className="eyebrow">LUMA / MÚSICA</p><h1>{query ? "Resultados" : activeNav === "Library" ? selectedPlaylist?.name || "Tu biblioteca" : activeNav === "Discover" ? "Explorar" : detailOpen ? current.title : "Pon algo bueno."}</h1></div>
-              <p>{query ? searching ? "Buscando canciones…" : `${results.length} canciones` : activeNav === "Library" ? selectedPlaylist ? `${selectedPlaylist.tracks.length} canciones en esta lista.` : "Tus favoritas y listas, juntas." : activeNav === "Discover" ? "Música inspirada en lo que escuchas." : detailOpen ? `Sonando · ${current.artist}` : "Tu música empieza aquí. Elige una canción y dale play."}</p>
+              <div><p className="eyebrow">Luma music <span className="web-version">WEB · 04 OCT</span></p><h1>{selectedAlbum ? selectedAlbum.title : selectedArtist || (query ? "Search results" : activeNav === "Library" || activeNav === "Favorite Songs" ? selectedPlaylist?.name || "Favorite songs" : activeNav === "Browse" && detailOpen ? current.title : activeNav)}</h1></div>
+              <p>{query ? searching ? "Finding songs and official music releases…" : `${results.length} music results` : activeNav === "Browse" ? "Music, albums and artists tuned to what you actually play." : activeNav === "Local Files" ? "Music from this device stays private in your browser." : "Explore your music without leaving the flow."}</p>
             </section>
 
-            {query && (searchArtists.length > 0 || searchAlbums.length > 0) && (
+            {query && !selectedArtist && !selectedAlbum && (searchArtists.length > 0 || searchAlbums.length > 0) && (
               <section className="search-entities" aria-label="Artists and albums">
                 <div className="section-heading"><div><p className="eyebrow">Best matches</p><h2>Artists & albums</h2></div></div>
                 <div className="entity-grid">
-                  {searchArtists.slice(0, 2).map((entity) => <button className="entity-card artist-entity" key={`artist-${entity.id}`} onClick={() => setQuery(entity.title)}><Image src={entity.cover} alt="" width={72} height={72} unoptimized /><span><small><UserRound size={13} /> Artist</small><strong>{entity.title}</strong><em>Explore songs</em></span><ChevronRight /></button>)}
-                  {searchAlbums.slice(0, 4).map((entity) => <button className="entity-card" key={`album-${entity.id}`} onClick={() => setQuery(`${entity.title} ${entity.artist}`.trim())}><Image src={entity.cover} alt="" width={72} height={72} unoptimized /><span><small><Disc3 size={13} /> Album</small><strong>{entity.title}</strong><em>{entity.artist || "YouTube Music"}</em></span><ChevronRight /></button>)}
+                  {searchArtists.slice(0, 2).map((entity) => <button className="entity-card artist-entity" key={`artist-${entity.id}`} onClick={() => openArtist(entity.title)}><Image src={artworkUrl(entity.cover)} alt="" width={72} height={72} unoptimized /><span><small><UserRound size={13} /> Artist</small><strong>{entity.title}</strong><em>Explore songs</em></span><ChevronRight /></button>)}
+                  {searchAlbums.slice(0, 4).map((entity) => <button className="entity-card" key={`album-${entity.id}`} onClick={() => openAlbum(entity)}><Image src={artworkUrl(entity.cover)} alt="" width={72} height={72} unoptimized /><span><small><Disc3 size={13} /> Album</small><strong>{entity.title}</strong><em>{entity.artist || "YouTube Music"}</em></span><ChevronRight /></button>)}
                 </div>
               </section>
             )}
 
-            {!query && activeNav === "Home" && (
-              <section className="home-focus" aria-label="Seguir escuchando">
-                <Image src={current.cover} alt={`${current.title} cover`} width={280} height={280} priority unoptimized />
+            {!query && activeNav === "Browse" && (
+              <section className="home-focus" aria-label="Continue listening">
+                <Image src={artworkUrl(current.cover)} alt={`${current.title} cover`} width={280} height={280} priority unoptimized />
                 <div className="home-focus-copy">
-                  <span className="feature-label">EN TU REPRODUCTOR</span>
+                  <span className="feature-label"><Sparkles size={14} /> Continue listening</span>
                   <h2>{current.title}</h2>
-                  <p>{current.artist}</p>
+                  <button className="hero-artist" onClick={() => openArtist(current.artist)}>{current.artist}</button>
                   <div className="hero-actions">
-                    <Button className="hero-play" onClick={togglePlayback}>{playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />} {playing ? "Pausar" : "Escuchar"}</Button>
+                    <Button className="hero-play" onClick={togglePlayback}>{playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />} {playing ? "Pause" : "Play"}</Button>
                     <button className={liked.includes(current.id) ? "round-secondary liked" : "round-secondary"} aria-label="Like current song" onClick={() => toggleLike(current.id)}><Heart size={19} fill={liked.includes(current.id) ? "currentColor" : "none"} /></button>
                   </div>
                 </div>
                 <div className="taste-summary">
-                  <div><strong>{likedTracks.length}</strong><span>Favoritas</span></div>
-                  <div><strong>{listeningHistory.length}</strong><span>Escuchadas</span></div>
-                  <div><strong>{topArtist}</strong><span>Artista frecuente</span></div>
+                  <div><strong>{likedTracks.length}</strong><span>Liked songs</span></div>
+                  <div><strong>{listeningHistory.length}</strong><span>Recently played</span></div>
+                  <div><strong>{topArtist}</strong><span>Top artist</span></div>
                 </div>
               </section>
             )}
 
-            {!query && activeNav === "Home" && detailOpen && (
+            {!query && activeNav === "Browse" && (
+              <section className="popular-artists section-block" aria-label="Popular artists">
+                <div className="section-heading"><div><p className="eyebrow">Artists for you</p><h2>Popular artists</h2></div><button onClick={() => navigate("Artists")}>See all <ChevronRight size={16} /></button></div>
+                <div className="artist-carousel">
+                  {popularArtists.slice(0, 8).map((track) => <button key={track.artist} className="artist-bubble" onClick={() => openArtist(track.artist)}><Image src={artworkUrl(track.cover)} alt="" width={112} height={112} unoptimized /><strong>{track.artist}</strong><span>Artist</span></button>)}
+                </div>
+              </section>
+            )}
+
+            {!query && activeNav === "Browse" && detailOpen && (
               <section className="song-experience" aria-label={`Lyrics and suggestions for ${current.title}`}>
                 <article className="lyrics-card">
-                  <div className="lyrics-heading"><div><p className="eyebrow">LETRA</p><h2>Sigue la canción</h2></div><button type="button" className={lyricsFollowEnabled ? "lyrics-live active" : "lyrics-live"} aria-pressed={lyricsFollowEnabled} aria-label={lyricsFollowEnabled ? "Seguimiento de letra activado" : "Reanudar seguimiento de letra"} onClick={() => { setLyricsFollowEnabled(true); centerActiveLyric("smooth"); }}><Mic2 size={15} /><span>En vivo{lyricsLanguage ? ` · ${lyricsLanguage.toUpperCase()}` : ""}</span></button></div>
+                  <div className="lyrics-heading"><div><p className="eyebrow">Lyrics</p><h2>Sing along</h2></div><button type="button" className={lyricsFollowEnabled ? "lyrics-live active" : "lyrics-live"} aria-pressed={lyricsFollowEnabled} aria-label={lyricsFollowEnabled ? "Live lyrics follow enabled" : "Resume live lyrics follow"} onClick={() => { setLyricsFollowEnabled(true); centerActiveLyric("smooth"); }}><Mic2 size={15} /><span>Live{lyricsLanguage ? ` · ${lyricsLanguage.toUpperCase()}` : ""}</span></button></div>
                   <div ref={lyricsScrollRef} className="lyrics-scroll" aria-live="polite" tabIndex={0} onWheel={() => setLyricsFollowEnabled(false)} onTouchMove={() => setLyricsFollowEnabled(false)} onPointerDown={(event) => { if (event.target === event.currentTarget) setLyricsFollowEnabled(false); }} onKeyDown={(event) => { if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(event.key)) setLyricsFollowEnabled(false); }}>
-                    {lyricsLoading && <div className="lyrics-empty">Cargando letra…</div>}
-                    {!lyricsLoading && lyrics.length === 0 && <div className="lyrics-empty"><Mic2 /><strong>No hay letra para esta versión.</strong><span>Prueba con otra versión de la canción.</span></div>}
+                    {lyricsLoading && <div className="lyrics-empty">Loading lyrics…</div>}
+                    {!lyricsLoading && lyrics.length === 0 && <div className="lyrics-empty"><Mic2 /><strong>Lyrics aren&apos;t available for this release.</strong><span>Try another version of the song.</span></div>}
                     {!lyricsLoading && lyrics.map((line, index) => <button ref={(element) => { lyricLineRefs.current[index] = element; }} key={`${line.start}-${index}`} className={index === activeLyricIndex ? "lyric-line active" : "lyric-line"} onClick={() => { if (typeof line.start !== "number") return; if (audioRef.current) audioRef.current.currentTime = line.start; setProgress(line.start); }}>{line.text}</button>)}
                   </div>
                 </article>
                 <aside className="suggestions-card">
-                  <div className="lyrics-heading"><div><p className="eyebrow">DESPUÉS</p><h2>Sigue escuchando</h2></div><Sparkles size={18} /></div>
+                  <div className="lyrics-heading"><div><p className="eyebrow">Up next</p><h2>You might also like</h2></div><Sparkles size={18} /></div>
                   <div className="suggestion-list">
-                    {trackSuggestions.map((track, index) => <button key={track.videoId} className="suggestion-row" onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => { autoplayPlayedRef.current.add(track.videoId); selectTrack(track); }}><span>{String(index + 1).padStart(2, "0")}</span><Image src={track.cover} alt="" width={48} height={48} unoptimized /><span><strong>{track.title}</strong><small>{track.artist}</small></span><Play size={15} fill="currentColor" /></button>)}
-                    {suggestionsLoading && <div className="suggestion-loading">Preparando sugerencias…</div>}
-                    {!suggestionsLoading && trackSuggestions.length === 0 && <div className="suggestion-loading">Reproduce otra canción para ver sugerencias.</div>}
+                    {trackSuggestions.map((track, index) => <button key={track.videoId} className="suggestion-row" onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => { autoplayPlayedRef.current.add(track.videoId); selectTrack(track); }}><span>{String(index + 1).padStart(2, "0")}</span><Image src={artworkUrl(track.cover)} alt="" width={48} height={48} unoptimized /><span><strong>{track.title}</strong><small>{track.artist}</small></span><Play size={15} fill="currentColor" /></button>)}
+                    {suggestionsLoading && <div className="suggestion-loading">Adding more suggestions…</div>}
+                    {!suggestionsLoading && trackSuggestions.length === 0 && <div className="suggestion-loading">Play another song to refresh suggestions.</div>}
                   </div>
                 </aside>
               </section>
             )}
 
-            {!query && activeNav === "Discover" && (
-              <div className="taste-strip"><Sparkles size={17} /><span>Inspirado en</span>{tasteSeeds.map((artist) => <button key={artist} onClick={() => setQuery(artist)}>{artist}</button>)}</div>
+            {!query && activeNav === "Songs" && (
+              <div className="taste-strip"><Sparkles size={17} /><span>Recommendations tuned from</span>{tasteSeeds.map((artist) => <button key={artist} onClick={() => setQuery(artist)}>{artist}</button>)}</div>
             )}
 
-            {!query && activeNav === "Library" && (
+            {!query && (activeNav === "Library" || activeNav === "Favorite Songs") && (
               <div className="library-shelf">
-                <button className={!selectedPlaylist ? "library-summary active" : "library-summary"} onClick={openLikedSongs}><span className="liked-tile"><Heart size={20} fill="currentColor" /></span><div><strong>Favoritas</strong><p>{likedTracks.length} canciones guardadas</p></div></button>
-                {playlists.map((playlist) => <button className={selectedPlaylistId === playlist.id ? "library-summary active" : "library-summary"} key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile"><ListMusic size={20} /></span><div><strong>{playlist.name}</strong><p>{playlist.tracks.length} canciones</p></div></button>)}
-                <button className="library-summary create-playlist" onClick={() => setPlaylistOpen(true)}><span className="playlist-tile"><Plus size={20} /></span><div><strong>Nueva lista</strong><p>Reúne tus canciones</p></div></button>
+                <button className={!selectedPlaylist ? "library-summary active" : "library-summary"} onClick={openLikedSongs}><span className="liked-tile"><Heart size={20} fill="currentColor" /></span><div><strong>Liked songs</strong><p>{likedTracks.length} saved {likedTracks.length === 1 ? "song" : "songs"}</p></div></button>
+                {playlists.map((playlist) => <button className={selectedPlaylistId === playlist.id ? "library-summary active" : "library-summary"} key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile"><ListMusic size={20} /></span><div><strong>{playlist.name}</strong><p>{playlist.tracks.length} {playlist.tracks.length === 1 ? "song" : "songs"}</p></div></button>)}
+                <button className="library-summary create-playlist" onClick={() => setPlaylistOpen(true)}><span className="playlist-tile"><Plus size={20} /></span><div><strong>New playlist</strong><p>Build your own mix</p></div></button>
               </div>
             )}
 
-            <section className="section-block">
-              <div className="section-heading"><div><p className="eyebrow">{query ? "BÚSQUEDA" : activeNav === "Library" ? "TU COLECCIÓN" : recommendations.length ? "SEGÚN LO QUE ESCUCHAS" : "EMPIEZA A ESCUCHAR"}</p><h2>{query ? "Canciones" : activeNav === "Library" ? selectedPlaylist?.name || "Favoritas" : activeNav === "Discover" ? "Para descubrir" : "Suena bien ahora"}</h2></div>{!query && activeNav === "Home" && <button onClick={() => navigate("Discover")}>Ver más <ChevronRight size={16} /></button>}</div>
-              <div className="album-grid">
-                {results.slice(0, query || activeNav !== "Home" ? 18 : 6).map((track) => (
+            {selectedArtist && (
+              <section className="artist-detail" aria-label={`${selectedArtist} artist page`}>
+                <div className="artist-detail-hero">
+                  <Image src={artworkUrl(searchArtists[0]?.cover || remoteResults[0]?.cover || current.cover)} alt="" width={180} height={180} unoptimized />
+                  <div><p className="eyebrow">Artist</p><h2>{selectedArtist}</h2><p>{remoteResults.length} songs available in Luma</p><Button onClick={() => remoteResults[0] && selectTrack(remoteResults[0])}><Play fill="currentColor" /> Play</Button></div>
+                </div>
+                {searchAlbums.length > 0 && <div className="artist-release-block"><div className="section-heading"><div><p className="eyebrow">Discography</p><h2>Albums & releases</h2></div></div><div className="catalog-carousel">{searchAlbums.map((album) => <button className="catalog-card" key={album.id} onClick={() => openAlbum(album)}><span className="catalog-cover"><Image src={artworkUrl(album.cover)} alt="" width={220} height={220} unoptimized /><i><ChevronRight /></i></span><strong>{album.title}</strong><small>{album.artist || selectedArtist}</small><em>Album</em></button>)}</div></div>}
+                <div className="artist-release-block"><div className="section-heading"><div><p className="eyebrow">Popular</p><h2>Songs</h2></div></div><div className="track-list">{remoteResults.slice(0, 12).map((track, index) => <button className="track-row" key={track.videoId} onClick={() => selectTrack(track)}><span className="track-number">{String(index + 1).padStart(2, "0")}</span><Image src={artworkUrl(track.cover)} alt="" width={52} height={52} unoptimized /><span className="track-title"><strong>{track.title}</strong><small>{track.artist}</small></span><span className="track-album">{track.album}</span><span className="track-duration">{track.duration}</span><Play size={16} /></button>)}</div></div>
+              </section>
+            )}
+
+            {selectedAlbum && (
+              <section className="album-detail" aria-label={`${selectedAlbum.title} album page`}>
+                <div className="album-detail-hero">
+                  <Image src={artworkUrl(albumRelease?.cover || selectedAlbum.cover)} alt="" width={220} height={220} unoptimized />
+                  <div><p className="eyebrow">Album{albumRelease?.year ? ` · ${albumRelease.year}` : ""}</p><h2>{albumRelease?.title || selectedAlbum.title}</h2><button className="detail-artist-link" onClick={() => openArtist(albumRelease?.artist || selectedAlbum.artist)}>{albumRelease?.artist || selectedAlbum.artist}</button><p>{albumRelease?.tracks.length || 0} songs</p><Button onClick={() => albumRelease?.tracks[0] && selectTrack(albumRelease.tracks[0])}><Play fill="currentColor" /> Play album</Button></div>
+                </div>
+                <div className="album-track-list track-list">
+                  {albumLoading && <div className="suggestion-loading">Loading album…</div>}
+                  {!albumLoading && albumRelease?.tracks.map((track, index) => <button className="track-row" key={track.videoId} onClick={() => selectTrack(track)}><span className="track-number">{String(index + 1).padStart(2, "0")}</span><Image src={artworkUrl(albumRelease.cover)} alt="" width={52} height={52} unoptimized /><span className="track-title"><strong>{track.title}</strong><small>{track.artist}</small></span><span className="track-album">{albumRelease.title}</span><span className="track-duration">{track.duration}</span><Play size={16} /></button>)}
+                </div>
+              </section>
+            )}
+
+            {!query && activeNav === "Local Files" && (
+              <section className="local-import">
+                <FileAudio size={28} />
+                <div><strong>Play music stored on this device</strong><p>MP3, M4A, WAV, FLAC and other browser-supported audio. Nothing is uploaded.</p></div>
+                <label><input type="file" accept="audio/*" multiple onChange={(event) => importLocalFiles(event.target.files)} /><span><Plus size={16} /> Add local music</span></label>
+              </section>
+            )}
+
+            {!query && activeNav === "Albums" && (
+              <section className="section-block collection-view">
+                <div className="section-heading"><div><p className="eyebrow">Refreshed from your listening</p><h2>Albums for you</h2></div><span className="section-note">A different mix each visit</span></div>
+                <div className="album-carousel roomy">
+                  {albumGroups.slice(0, 30).map((track) => <button className="catalog-card" key={`${track.album}-${track.artist}`} onClick={() => track.albumId ? openAlbum({ type: "album", id: track.albumId, title: track.album || track.title, artist: track.artist, cover: track.cover }) : setQuery(`${track.album} ${track.artist}`)}><span className="catalog-cover"><Image src={artworkUrl(track.cover)} alt="" width={240} height={240} unoptimized /><i><ChevronRight size={18} /></i></span><strong>{track.album || track.title}</strong><small>{track.artist}</small><em>Album</em></button>)}
+                </div>
+              </section>
+            )}
+
+            {!query && activeNav === "Artists" && (
+              <section className="section-block collection-view">
+                <div className="section-heading"><div><p className="eyebrow">Based on your listening</p><h2>Artists to explore</h2></div></div>
+                <div className="artist-grid">
+                  {popularArtists.map((track) => <button key={track.artist} className="artist-bubble" onClick={() => openArtist(track.artist)}><Image src={artworkUrl(track.cover)} alt="" width={150} height={150} unoptimized /><strong>{track.artist}</strong><span>View songs</span></button>)}
+                </div>
+              </section>
+            )}
+
+            {!query && activeNav === "Radio" && (
+              <section className="section-block collection-view">
+                <div className="section-heading"><div><p className="eyebrow">Built from your recent listening</p><h2>Radio stations for you</h2></div><span className="section-note">Each station builds a fresh related queue</span></div>
+                <div className="radio-grid">
+                  {radioStations.map((station, index) => <button key={`${station.artist}-${station.videoId}`} className="radio-card" onClick={() => void startRadio(station)}><span className="radio-art"><Image src={artworkUrl(station.cover)} alt="" width={180} height={180} unoptimized /><Radio /></span><span><small>STATION {String(index + 1).padStart(2, "0")}</small><strong>{station.artist} Radio</strong><em>Starting with {station.title}, then closely related music</em></span></button>)}
+                </div>
+              </section>
+            )}
+
+            {!selectedArtist && !selectedAlbum && (query || !["Albums", "Artists", "Radio"].includes(activeNav)) && <section className="section-block">
+              <div className="section-heading"><div><p className="eyebrow">{query ? "Music only" : activeNav === "Library" || activeNav === "Favorite Songs" ? "Inside this collection" : activeNav === "Recently Played" ? "Your listening history" : activeNav === "Local Files" ? "On this device" : recommendations.length ? "Recommended from your listening" : "Start your profile"}</p><h2>{query ? "Songs" : activeNav === "Library" || activeNav === "Favorite Songs" ? selectedPlaylist?.name || "Favorite songs" : activeNav === "Recently Played" ? "Recently played" : activeNav === "Local Files" ? "Local songs" : activeNav === "Songs" ? "Songs picked for you" : "Picked for you"}</h2></div>{!query && ["Browse", "Songs"].includes(activeNav) && <div className="carousel-controls"><span>{moreRecommendationsLoading ? "Finding more…" : "More like what you play"}</span><button onClick={() => scrollPicked(-1)} aria-label="Scroll recommendations left"><ChevronLeft /></button><button onClick={() => scrollPicked(1)} aria-label="Scroll recommendations right"><ChevronRight /></button></div>}</div>
+              <div ref={!query && ["Browse", "Songs"].includes(activeNav) ? pickedCarouselRef : undefined} className={query ? "album-grid search-grid" : "album-carousel"} onScroll={(event) => { const element = event.currentTarget; if (!query && element.scrollWidth - element.scrollLeft - element.clientWidth < element.clientWidth) void loadMoreRecommendations(); }}>
+                {results.slice(0, query ? 18 : ["Browse", "Songs"].includes(activeNav) ? 60 : 30).map((track) => (
                   <article className={current.videoId === track.videoId ? "album-card selected" : "album-card"} key={track.id}>
-                    <button className="cover-button" onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => selectTrack(track)} aria-label={`Reproducir ${track.title} de ${track.artist}`}>
-                      <Image src={track.cover} alt="" width={360} height={360} unoptimized />
+                    <button className="cover-button" onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => selectTrack(track)} aria-label={`Play ${track.title} by ${track.artist}`}>
+                      <Image src={artworkUrl(track.cover)} alt="" width={360} height={360} unoptimized />
                       <span className="card-play">{current.videoId === track.videoId && playing ? <Pause fill="currentColor" /> : <Play fill="currentColor" />}</span>
                       <span className="card-index">♪</span>
                     </button>
                     <div className="card-meta">
                       <div><h3>{track.title}</h3><p>{track.artist}</p>{track.reason && <small className="recommendation-reason">{track.reason}</small>}</div>
                       <div className="card-actions">
-                        <button className={liked.includes(track.id) ? "liked" : ""} onClick={() => toggleLike(track.id)} aria-label={liked.includes(track.id) ? "Quitar de favoritas" : "Añadir a favoritas"}><Heart size={17} fill={liked.includes(track.id) ? "currentColor" : "none"} /></button>
+                        <button className={liked.includes(track.id) ? "liked" : ""} onClick={() => toggleLike(track.id)} aria-label={liked.includes(track.id) ? "Remove from liked songs" : "Add to liked songs"}><Heart size={17} fill={liked.includes(track.id) ? "currentColor" : "none"} /></button>
                         <Popover>
-                          <PopoverTrigger asChild><button aria-label={`Más opciones para ${track.title}`}><MoreHorizontal size={17} /></button></PopoverTrigger>
+                          <PopoverTrigger asChild><button aria-label={`More options for ${track.title}`}><MoreHorizontal size={17} /></button></PopoverTrigger>
                           <PopoverContent align="end" className="playlist-menu track-menu">
-                            <strong>Reproducir y guardar</strong>
-                            <button onClick={() => playNext(track)}><span>Reproducir después</span><small>Siguiente</small></button>
-                            <button onClick={() => addToQueue(track)}><span>Añadir a la cola</span><small>{upNext.some((item) => item.videoId === track.videoId) ? "En cola" : "Al final"}</small></button>
+                            <strong>Play and save</strong>
+                            <button onClick={() => playNext(track)}><span>Play next</span><small>Next</small></button>
+                            <button onClick={() => addToQueue(track)}><span>Add to queue</span><small>{upNext.some((item) => item.videoId === track.videoId) ? "Queued" : "Last"}</small></button>
                             <div className="menu-divider" />
-                            <strong>Guardar en una lista</strong>
-                            {playlists.map((playlist) => { const included = playlist.tracks.some((item) => item.videoId === track.videoId); return <button key={playlist.id} onClick={() => togglePlaylistTrack(playlist.id, track)}><span>{playlist.name}</span><small>{included ? "Guardada" : `${playlist.tracks.length} canciones`}</small></button>; })}
-                            {playlists.length === 0 && <p>Crea tu primera lista para guardar esta canción.</p>}
-                            <Button size="sm" onClick={() => setPlaylistOpen(true)}><Plus /> Nueva lista</Button>
+                            <strong>Save to playlist</strong>
+                            {playlists.map((playlist) => { const included = playlist.tracks.some((item) => item.videoId === track.videoId); return <button key={playlist.id} onClick={() => togglePlaylistTrack(playlist.id, track)}><span>{playlist.name}</span><small>{included ? "Added" : `${playlist.tracks.length} songs`}</small></button>; })}
+                            {playlists.length === 0 && <p>Create your first playlist to save this song.</p>}
+                            <Button size="sm" onClick={() => setPlaylistOpen(true)}><Plus /> New playlist</Button>
                           </PopoverContent>
                         </Popover>
                       </div>
@@ -976,18 +1284,18 @@ export default function HomePage() {
                   </article>
                 ))}
               </div>
-              {searching && <div className="empty-state"><Search /><h3>Buscando canciones…</h3><p>Preparando los resultados de música.</p></div>}
-              {!searching && results.length === 0 && <div className="empty-state">{activeNav === "Library" && !query ? <Heart /> : <Search />}<h3>{searchError ? "El servicio de audio no responde" : activeNav === "Library" && !query ? selectedPlaylist ? "Esta lista está vacía" : "Aún no tienes favoritas" : "No encontramos canciones"}</h3><p>{searchError || (activeNav === "Library" && !query ? selectedPlaylist ? "Usa el botón de lista en cualquier canción para añadirla." : "Marca una canción con el corazón y aparecerá aquí." : "Prueba con otra canción o artista.")}</p><Button onClick={() => activeNav === "Library" && !query ? navigate("Discover") : setQuery("")}>{activeNav === "Library" && !query ? "Explorar música" : "Borrar búsqueda"}</Button></div>}
-            </section>
+              {searching && <div className="empty-state"><Search /><h3>Finding songs…</h3><p>Filtering out interviews, reactions and unrelated videos.</p></div>}
+              {!searching && results.length === 0 && <div className="empty-state">{(activeNav === "Library" || activeNav === "Favorite Songs") && !query ? <Heart /> : activeNav === "Local Files" ? <FileAudio /> : <Search />}<h3>{searchError ? "Local audio service unavailable" : activeNav === "Local Files" ? "No local music yet" : (activeNav === "Library" || activeNav === "Favorite Songs") && !query ? selectedPlaylist ? "This playlist is empty" : "Your favorite songs are empty" : "No songs found"}</h3><p>{searchError || (activeNav === "Local Files" ? "Add audio files from this device to play them in Luma." : (activeNav === "Library" || activeNav === "Favorite Songs") && !query ? selectedPlaylist ? "Use the playlist button on any song to add it here." : "Like a song and it will appear here." : "Try another song or artist.")}</p><Button onClick={() => (activeNav === "Library" || activeNav === "Favorite Songs") && !query ? navigate("Browse") : setQuery("")}>{(activeNav === "Library" || activeNav === "Favorite Songs") && !query ? "Browse music" : "Clear search"}</Button></div>}
+            </section>}
 
-            {!query && activeNav !== "Library" && (
+            {!query && ["Browse", "Songs"].includes(activeNav) && (
               <div className="catalog-sections" aria-label="Browse music by style">
                 {catalogLoading && <section className="catalog-loading"><span /><span /><span /><span /></section>}
                 {catalogSections.map((section) => <section className="catalog-row" key={section.id}>
                   <div className="section-heading"><div><p className="eyebrow">Explore by sound</p><h2>{section.title}</h2><span className="section-subtitle">{section.subtitle}</span></div><button onClick={() => setQuery(section.title)}>See all <ChevronRight size={16} /></button></div>
                   <div className="catalog-carousel">
                     {section.tracks.map((track) => <button className="catalog-card" key={`${section.id}-${track.videoId}`} onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => selectTrack(track)}>
-                      <span className="catalog-cover"><Image src={track.cover} alt="" width={220} height={220} unoptimized /><i><Play size={18} fill="currentColor" /></i></span>
+                      <span className="catalog-cover"><Image src={artworkUrl(track.cover)} alt="" width={220} height={220} unoptimized /><i><Play size={18} fill="currentColor" /></i></span>
                       <strong>{track.title}</strong><small>{track.artist}</small><em>{track.album}</em>
                     </button>)}
                   </div>
@@ -995,14 +1303,14 @@ export default function HomePage() {
               </div>
             )}
 
-            {!query && activeNav === "Home" && (
+            {!query && activeNav === "Browse" && (
               <section className="section-block track-section">
-                <div className="section-heading"><div><p className="eyebrow">RECIENTES</p><h2>Vuelve a escucharlas</h2></div></div>
+                <div className="section-heading"><div><p className="eyebrow">Recently played</p><h2>Back in rotation</h2></div></div>
                 <div className="track-list">
                   {recentTracks.slice(0, 4).map((track, index) => (
                     <button className="track-row" key={track.id} onMouseEnter={() => warmTrack(track)} onFocus={() => warmTrack(track)} onClick={() => selectTrack(track)}>
                       <span className="track-number">{current.videoId === track.videoId && playing ? <span className="playing-bars"><i /><i /><i /></span> : String(index + 1).padStart(2, "0")}</span>
-                      <Image src={track.cover} alt="" width={52} height={52} unoptimized />
+                      <Image src={artworkUrl(track.cover)} alt="" width={52} height={52} unoptimized />
                       <span className="track-title"><strong>{track.title}</strong><small>{track.artist}</small></span>
                       <span className="track-album">{track.album}</span>
                       <span className="track-duration">{track.duration}</span>
@@ -1028,8 +1336,8 @@ export default function HomePage() {
 
         <footer className="player">
           <div className="now-playing">
-            <button className="player-track-open" onClick={() => { setDetailOpen(true); navigate("Home"); }} aria-label={`Open ${current.title}`}><Image src={current.cover} alt={`${current.title} thumbnail`} width={58} height={58} unoptimized /></button>
-            <button className="player-track-copy" onClick={() => { setDetailOpen(true); navigate("Home"); }}><strong>{current.title}</strong><span>{current.artist}</span>{playerRecovery && <small>Reintentando la misma grabación…</small>}{playerError && <small>Esta grabación no está disponible temporalmente</small>}</button>
+            <button className="player-track-open" onClick={() => { setDetailOpen(true); navigate("Browse"); }} aria-label={`Open ${current.title}`}><Image src={artworkUrl(current.cover)} alt={`${current.title} thumbnail`} width={58} height={58} unoptimized /></button>
+            <button className="player-track-copy" onClick={() => { setDetailOpen(true); navigate("Browse"); }}><strong>{current.title}</strong><span>{current.artist}</span>{playerRecovery && <small>Retrying the same recording…</small>}{playerError && <small>This recording is temporarily unavailable</small>}</button>
             <button className={liked.includes(current.id) ? "liked" : ""} onClick={() => toggleLike(current.id)} aria-label="Like current track"><Heart size={18} fill={liked.includes(current.id) ? "currentColor" : "none"} /></button>
             <button className="queue-open-short" onClick={() => setQueueOpen(true)} aria-label={`Open queue with ${upNext.length} songs`}><ListMusic size={18} />{upNext.length > 0 && <i>{upNext.length}</i>}</button>
           </div>
@@ -1045,11 +1353,11 @@ export default function HomePage() {
             <div className="timeline"><span>{formatTime(progress)}</span><Slider value={[Math.min(progress, timelineDuration)]} max={timelineDuration} onValueChange={(value) => setProgress(value[0])} onValueCommit={(value) => { if (audioRef.current) audioRef.current.currentTime = value[0]; }} aria-label="Track progress" /><span>{formatTime(timelineDuration)}</span></div>
           </div>
 
-          <div className="player-extras"><span className={backendReady ? "service-dot online" : "service-dot"} title={backendReady ? "Audio listo" : "Audio sin conexión"} /><button className="volume-toggle" onClick={toggleMute} aria-label={volume > 0 ? "Silenciar" : "Restaurar volumen"} title="Silenciar (M)">{volume > 0 ? <Volume2 size={18} /> : <VolumeX size={18} />}</button><Slider value={[volume]} onValueChange={(value) => setVolume(value[0])} aria-label="Volumen" /><span className="volume-value">{Math.round(volume)}%</span><button className="queue-pill" onClick={() => setQueueOpen(true)}><ListMusic size={15} /> Cola{upNext.length > 0 && <b>{upNext.length}</b>}</button></div>
+          <div className="player-extras"><span className={backendReady ? "service-dot online" : "service-dot"} title={backendReady ? "Audio ready" : "Audio offline"} /><button className="volume-toggle" onClick={toggleMute} aria-label={volume > 0 ? "Mute" : "Unmute"} title="Mute (M)">{volume > 0 ? <Volume2 size={18} /> : <VolumeX size={18} />}</button><Slider value={[volume]} onValueChange={(value) => setVolume(value[0])} aria-label="Volume" /><span className="volume-value">{Math.round(volume)}%</span><button className="queue-pill" onClick={() => setQueueOpen(true)}><ListMusic size={15} /> Queue{upNext.length > 0 && <b>{upNext.length}</b>}</button></div>
         </footer>
 
-        <nav className="mobile-nav" aria-label="Navegación móvil">
-          {navItems.map(({ label, text, icon: Icon }) => <button key={label} onClick={() => navigate(label)} className={activeNav === label ? "active" : ""}><Icon size={20} /><span>{text}</span></button>)}
+        <nav className="mobile-nav" aria-label="Mobile navigation">
+          {[navItems[0], navItems[1], myMusicItems[1]].map(({ label, icon: Icon }) => <button key={label} onClick={() => navigate(label)} className={activeNav === label ? "active" : ""}><Icon size={20} /><span>{label}</span></button>)}
         </nav>
         <Sheet open={queueOpen} onOpenChange={setQueueOpen}>
           <SheetContent className="queue-sheet" side="right">
@@ -1058,7 +1366,7 @@ export default function HomePage() {
               <SheetDescription>{upNext.length ? `${upNext.length} ${upNext.length === 1 ? "song" : "songs"} waiting` : "Add songs or keep autoplay on."}</SheetDescription>
             </SheetHeader>
             <div className="queue-current">
-              <Image src={current.cover} alt="" width={72} height={72} unoptimized />
+              <Image src={artworkUrl(current.cover)} alt="" width={72} height={72} unoptimized />
               <div><span>Now playing</span><strong>{current.title}</strong><small>{current.artist}</small></div>
               {playing ? <span className="playing-bars"><i /><i /><i /></span> : <Play size={18} fill="currentColor" />}
             </div>
@@ -1067,13 +1375,13 @@ export default function HomePage() {
               {upNext.length === 0 && <div className="queue-empty"><ListMusic /><strong>Your queue is empty</strong><span>Use a song menu and choose Play next or Add to queue.</span></div>}
               <div className="queue-list">
                 {upNext.map((track, index) => <article className="queue-row" key={track.videoId}>
-                  <button className="queue-track" onClick={() => playFromQueue(track)}><span>{String(index + 1).padStart(2, "0")}</span><Image src={track.cover} alt="" width={48} height={48} unoptimized /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button>
+                  <button className="queue-track" onClick={() => playFromQueue(track)}><span>{String(index + 1).padStart(2, "0")}</span><Image src={artworkUrl(track.cover)} alt="" width={48} height={48} unoptimized /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button>
                   <div className="queue-actions"><button disabled={index === 0} onClick={() => moveInQueue(index, -1)} aria-label={`Move ${track.title} up`}><ArrowUp /></button><button disabled={index === upNext.length - 1} onClick={() => moveInQueue(index, 1)} aria-label={`Move ${track.title} down`}><ArrowDown /></button><button onClick={() => removeFromQueue(track.videoId)} aria-label={`Remove ${track.title} from queue`}><X /></button></div>
                 </article>)}
               </div>
               <div className="queue-section-heading autoplay-heading"><div><span>Autoplay</span><small>Based on what you are listening to</small></div><Sparkles size={17} /></div>
               <div className="autoplay-list">
-                {autoplayTracks.map((track) => <article className="autoplay-row" key={track.videoId}><button onClick={() => selectTrack(track)}><Image src={track.cover} alt="" width={44} height={44} unoptimized /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button><button onClick={() => addToQueue(track)} aria-label={`Add ${track.title} to queue`}><Plus /></button></article>)}
+                {autoplayTracks.map((track) => <article className="autoplay-row" key={track.videoId}><button onClick={() => selectTrack(track)}><Image src={artworkUrl(track.cover)} alt="" width={44} height={44} unoptimized /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button><button onClick={() => addToQueue(track)} aria-label={`Add ${track.title} to queue`}><Plus /></button></article>)}
               </div>
             </div>
           </SheetContent>
@@ -1081,24 +1389,26 @@ export default function HomePage() {
         <Dialog open={profileOpen} onOpenChange={setProfileOpen}>
           <DialogContent className="profile-dialog">
             <DialogHeader>
-              <div className="profile-dialog-avatar">{viewerInitials}</div>
+              <div className="profile-cover"><div className="profile-dialog-avatar">{viewerInitials}</div><Sparkles /></div>
+              <p className="eyebrow">Your Luma profile</p>
               <DialogTitle>{viewerName}</DialogTitle>
-              <DialogDescription>{viewer?.email || "Perfil guardado en este equipo"}</DialogDescription>
+              <DialogDescription>{viewer?.email || "Your listening profile lives on this device"}</DialogDescription>
             </DialogHeader>
-            <label className="profile-name-field"><span>Nombre</span><input value={profileDraft} maxLength={60} onChange={(event) => setProfileDraft(event.target.value)} placeholder="Tu nombre" /></label>
-            <div className="profile-stats"><div><strong>{likedTracks.length}</strong><span>Favoritas</span></div><div><strong>{listeningHistory.length}</strong><span>Escuchadas</span></div><div><strong>{topArtist}</strong><span>Artista frecuente</span></div></div>
-            <div className="profile-status"><span className={backendReady ? "service-dot online" : "service-dot"} />{backendReady ? "Servicio de audio conectado" : "Servicio de audio sin conexión"}</div>
-            <div className="profile-actions"><Button onClick={() => { setProfileName(profileDraft.trim().slice(0, 60)); setProfileOpen(false); }}>Guardar</Button><Button variant="secondary" onClick={() => { navigate("Library"); setProfileOpen(false); }}>Abrir biblioteca</Button>{viewer && <a href="/signout-with-chatgpt?return_to=/" target="_top">Cerrar sesión</a>}</div>
+            <label className="profile-name-field"><span>Display name</span><input value={profileDraft} maxLength={60} onChange={(event) => setProfileDraft(event.target.value)} placeholder="Your name" /></label>
+            <div className="profile-stats"><div><strong>{likedTracks.length}</strong><span>Liked</span></div><div><strong>{listeningHistory.length}</strong><span>Played</span></div><div><strong>{topArtist}</strong><span>Top artist</span></div></div>
+            <div className="profile-taste"><span>Your sound</span><div>{tasteSeeds.slice(0, 4).map((artist) => <button key={artist} onClick={() => { openArtist(artist); setProfileOpen(false); }}>{artist}</button>)}</div></div>
+            <div className="profile-status"><span className={backendReady ? "service-dot online" : "service-dot"} />{backendReady ? "Local audio service connected" : "Local audio service offline"}</div>
+            <div className="profile-actions"><Button onClick={() => { setProfileName(profileDraft.trim().slice(0, 60)); setProfileOpen(false); }}>Save profile</Button><Button variant="secondary" onClick={() => { navigate("Favorite Songs"); setProfileOpen(false); }}>Open library</Button>{viewer && <a href="/signout-with-chatgpt?return_to=/" target="_top">Sign out</a>}</div>
           </DialogContent>
         </Dialog>
         <Dialog open={playlistOpen} onOpenChange={setPlaylistOpen}>
           <DialogContent className="playlist-dialog">
-            <DialogHeader><div className="playlist-dialog-icon"><ListMusic /></div><DialogTitle>Nueva lista</DialogTitle><DialogDescription>Ponle un nombre y añade canciones desde su menú.</DialogDescription></DialogHeader>
-            <label className="profile-name-field"><span>Nombre de la lista</span><input value={playlistName} maxLength={60} onChange={(event) => setPlaylistName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") createPlaylist(); }} placeholder="Para el camino" autoFocus /></label>
-            <div className="profile-actions"><Button variant="secondary" onClick={() => setPlaylistOpen(false)}>Cancelar</Button><Button onClick={createPlaylist} disabled={!playlistName.trim()}><Plus /> Crear lista</Button></div>
+            <DialogHeader><div className="playlist-dialog-icon"><ListMusic /></div><DialogTitle>Create a playlist</DialogTitle><DialogDescription>Give your mix a name. You can add any song from its menu.</DialogDescription></DialogHeader>
+            <label className="profile-name-field"><span>Playlist name</span><input value={playlistName} maxLength={60} onChange={(event) => setPlaylistName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") createPlaylist(); }} placeholder="Late night drive" autoFocus /></label>
+            <div className="profile-actions"><Button variant="secondary" onClick={() => setPlaylistOpen(false)}>Cancel</Button><Button onClick={createPlaylist} disabled={!playlistName.trim()}><Plus /> Create playlist</Button></div>
           </DialogContent>
         </Dialog>
-        {installHint && <div className="install-hint" role="status">En Android, abre el menú del navegador y elige <strong>Añadir a pantalla de inicio</strong>.</div>}
+        {installHint && <div className="install-hint" role="status">On Android, open your browser menu and choose <strong>Add to Home screen</strong>.</div>}
       </div>
     </TooltipProvider>
   );

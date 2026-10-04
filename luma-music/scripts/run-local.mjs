@@ -5,9 +5,17 @@ import { pathToFileURL } from "node:url";
 
 const root = process.cwd();
 const runFramework = path.join(root, "scripts", "run-framework.mjs");
-const python = process.platform === "win32"
+const venvPython = process.platform === "win32"
   ? path.join(root, ".venv", "Scripts", "python.exe")
   : path.join(root, ".venv", "bin", "python");
+const bundledPython = process.platform === "win32"
+  ? path.join(process.env.USERPROFILE || "", ".cache", "codex-runtimes", "codex-primary-runtime", "dependencies", "python", "python.exe")
+  : "";
+const flutterPythonPackages = path.join(root, "flutter_app", "build", "app", "python", "pip", "debug", "common");
+const backendEnv = {
+  ...process.env,
+  PYTHONPATH: [existsSync(flutterPythonPackages) ? flutterPythonPackages : "", process.env.PYTHONPATH || ""].filter(Boolean).join(path.delimiter),
+};
 const openBrowserWhenReady = process.argv.includes("--open-browser");
 const appUrl = "http://127.0.0.1:8787/";
 
@@ -28,11 +36,6 @@ const responds = async (url) => {
   }
 };
 
-if (!existsSync(python)) {
-  console.error("Missing .venv. Run: python -m venv .venv");
-  process.exit(1);
-}
-
 const [webRunning, audioRunning] = await Promise.all([
   responds("http://127.0.0.1:8787/"),
   responds("http://127.0.0.1:8765/health"),
@@ -41,16 +44,26 @@ const [webRunning, audioRunning] = await Promise.all([
 if (webRunning && audioRunning) {
   console.log("Luma is already running at http://127.0.0.1:8787");
   openBrowser();
-  process.exit(0);
-}
+} else {
 
-if (webRunning || audioRunning) {
-  console.error("A previous Luma process is still using port 8765 or 8787.");
-  console.error("Close the original terminal with Ctrl+C, then run npm run local again.");
+const python = audioRunning ? null : [process.env.LUMA_PYTHON, venvPython, bundledPython, "python"]
+  .filter(Boolean)
+  .find((candidate) => {
+    const probe = spawnSync(candidate, ["-c", "import yt_dlp, ytmusicapi"], {
+      cwd: root,
+      env: backendEnv,
+      timeout: 10000,
+      stdio: "ignore",
+    });
+    return probe.status === 0;
+  });
+
+if (!audioRunning && !python) {
+  console.error("No Python with yt_dlp and ytmusicapi was found. Install the local backend dependencies or set LUMA_PYTHON.");
   process.exit(1);
 }
 
-try {
+if (!webRunning && process.platform !== "win32") try {
   rmSync(path.join(root, "dist"), {
     recursive: true,
     force: true,
@@ -67,18 +80,34 @@ try {
   process.exit(1);
 }
 
-const build = spawn(process.execPath, [runFramework, "build"], {
-  cwd: root,
-  stdio: "inherit",
-});
-const buildCode = await new Promise((resolve) => build.once("exit", resolve));
-if (buildCode !== 0) process.exit(Number(buildCode) || 1);
-
-const processes = [
-  spawn(python, [path.join(root, "local-backend", "server.py")], {
+if (!webRunning && process.platform !== "win32") {
+  const build = spawn(process.execPath, [runFramework, "build"], {
     cwd: root,
     stdio: "inherit",
+  });
+  const buildCode = await new Promise((resolve) => build.once("exit", resolve));
+  if (buildCode !== 0) process.exit(Number(buildCode) || 1);
+}
+
+const processes = [];
+if (!audioRunning) processes.push(
+  spawn(python, [path.join(root, "local-backend", "server.py")], {
+    cwd: root,
+    env: backendEnv,
+    stdio: "inherit",
   }),
+);
+if (!webRunning && process.platform === "win32") {
+  processes.push(spawn(process.execPath, [runFramework, "dev", "--port", "8788"], {
+    cwd: root,
+    stdio: "inherit",
+  }));
+  processes.push(spawn(process.execPath, [path.join(root, "scripts", "ipv4-dev-proxy.mjs")], {
+    cwd: root,
+    stdio: "inherit",
+  }));
+}
+if (!webRunning && process.platform !== "win32") processes.push(
   spawn(process.execPath, [
     "--import",
     pathToFileURL(path.join(root, "scripts", "sites-env.mjs")).href,
@@ -97,7 +126,7 @@ const processes = [
     cwd: root,
     stdio: "inherit",
   }),
-];
+);
 
 let closing = false;
 const shutdown = () => {
@@ -139,4 +168,5 @@ if (openBrowserWhenReady) {
     }
     if (!closing) console.error(`Luma did not become ready. Check the errors above or open ${appUrl} manually.`);
   })();
+}
 }
