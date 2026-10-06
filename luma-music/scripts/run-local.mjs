@@ -1,5 +1,6 @@
 import { existsSync, rmSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
+import { networkInterfaces } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -16,16 +17,18 @@ const backendEnv = {
   ...process.env,
   PYTHONPATH: [existsSync(flutterPythonPackages) ? flutterPythonPackages : "", process.env.PYTHONPATH || ""].filter(Boolean).join(path.delimiter),
 };
-const openBrowserWhenReady = process.argv.includes("--open-browser");
-const appUrl = "http://127.0.0.1:8787/";
+const useTailscale = process.argv.includes("--tailscale");
+const tailscaleAddress = Object.entries(networkInterfaces())
+  .find(([name]) => name.toLowerCase().includes("tailscale"))?.[1]
+  ?.find((address) => address.family === "IPv4" && !address.internal)?.address;
 
-const openBrowser = () => {
-  if (!openBrowserWhenReady) return;
-  const command = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
-  const browser = spawn(command, [appUrl], { detached: true, stdio: "ignore" });
-  browser.on("error", (error) => console.error("Could not open the browser:", error.message));
-  browser.unref();
-};
+if (useTailscale && !tailscaleAddress) {
+  console.error("Tailscale is not connected or has no IPv4 address.");
+  process.exit(1);
+}
+
+const bindHost = useTailscale ? tailscaleAddress : "127.0.0.1";
+const publicOrigin = `http://${bindHost}:8787`;
 
 const responds = async (url) => {
   try {
@@ -37,14 +40,14 @@ const responds = async (url) => {
 };
 
 const [webRunning, audioRunning] = await Promise.all([
-  responds("http://127.0.0.1:8787/"),
-  responds("http://127.0.0.1:8765/health"),
+  responds(`${publicOrigin}/`),
+  responds(`http://${bindHost}:8765/health`),
 ]);
 
 if (webRunning && audioRunning) {
-  console.log("Luma is already running at http://127.0.0.1:8787");
-  openBrowser();
-} else {
+  console.log(`Luma is already running at ${publicOrigin}`);
+  console.log("Use the original terminal and press Ctrl+C when you want to stop it.");
+}
 
 const python = audioRunning ? null : [process.env.LUMA_PYTHON, venvPython, bundledPython, "python"]
   .filter(Boolean)
@@ -90,13 +93,15 @@ if (!webRunning && process.platform !== "win32") {
 }
 
 const processes = [];
-if (!audioRunning) processes.push(
-  spawn(python, [path.join(root, "local-backend", "server.py")], {
+if (!audioRunning) processes.push(spawn(python, [path.join(root, "local-backend", "server.py")], {
     cwd: root,
-    env: backendEnv,
     stdio: "inherit",
-  }),
-);
+    env: {
+      ...backendEnv,
+      LUMA_HOST: bindHost,
+      LUMA_ALLOWED_ORIGINS: publicOrigin,
+    },
+  }));
 if (!webRunning && process.platform === "win32") {
   processes.push(spawn(process.execPath, [runFramework, "dev", "--port", "8788"], {
     cwd: root,
@@ -105,6 +110,7 @@ if (!webRunning && process.platform === "win32") {
   processes.push(spawn(process.execPath, [path.join(root, "scripts", "ipv4-dev-proxy.mjs")], {
     cwd: root,
     stdio: "inherit",
+    env: { ...process.env, LUMA_PROXY_HOST: bindHost },
   }));
 }
 if (!webRunning && process.platform !== "win32") processes.push(
@@ -119,7 +125,7 @@ if (!webRunning && process.platform !== "win32") processes.push(
     "--persist-to",
     path.join(root, ".wrangler", "state"),
     "--ip",
-    "127.0.0.1",
+    bindHost,
     "--inspector-port",
     "0",
   ], {
@@ -127,6 +133,9 @@ if (!webRunning && process.platform !== "win32") processes.push(
     stdio: "inherit",
   }),
 );
+
+console.log(`Luma web will be available at ${publicOrigin}`);
+if (useTailscale) console.log(`Luma audio will be available to the tailnet at http://${bindHost}:8765`);
 
 let closing = false;
 const shutdown = () => {
@@ -151,22 +160,3 @@ for (const child of processes) {
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
-
-if (openBrowserWhenReady) {
-  void (async () => {
-    for (let attempt = 0; attempt < 60 && !closing; attempt += 1) {
-      const [webReady, audioReady] = await Promise.all([
-        responds(appUrl),
-        responds("http://127.0.0.1:8765/health"),
-      ]);
-      if (webReady && audioReady) {
-        console.log(`Luma is ready at ${appUrl}`);
-        openBrowser();
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
-    if (!closing) console.error(`Luma did not become ready. Check the errors above or open ${appUrl} manually.`);
-  })();
-}
-}

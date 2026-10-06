@@ -3,6 +3,7 @@ import net from "node:net";
 
 const listenPort = Number(process.env.LUMA_PROXY_PORT || 8787);
 const targetPort = Number(process.env.LUMA_WEB_PORT || 8788);
+const listenHost = process.env.LUMA_PROXY_HOST || "127.0.0.1";
 
 const server = http.createServer((request, response) => {
   const upstream = http.request({
@@ -36,6 +37,6 @@ server.on("upgrade", (request, socket, head) => {
   upstream.on("error", () => socket.destroy());
 });
 
-server.listen(listenPort, "127.0.0.1", () => {
-  console.log(`Luma IPv4 proxy: http://127.0.0.1:${listenPort} -> http://localhost:${targetPort}`);
+server.listen(listenPort, listenHost, () => {
+  console.log(`Luma IPv4 proxy: http://${listenHost}:${listenPort} -> http://localhost:${targetPort}`);
 });

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import json
-import mimetypes
-from pathlib import Path
+import os
 import re
 import sys
 import threading
@@ -11,22 +10,43 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 import yt_dlp
 from ytmusicapi import YTMusic
 
 
-HOST = "127.0.0.1"
-PORT = 8765
+HOST = os.environ.get("LUMA_HOST", "127.0.0.1")
+PORT = int(os.environ.get("LUMA_PORT", "8765"))
+PROFILE_PATH = Path(__file__).with_name("luma-profile.local.json")
+PROFILE_KEYS = {
+    "liked", "likedTracks", "current", "volume", "listeningHistory",
+    "playbackHistory", "historyCursor", "playlists", "profileName",
+    "profileAccent", "notificationsRead", "upNext",
+}
+PROFILE_MAX_BYTES = 1024 * 1024
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 ALLOWED_ORIGINS = {
     "http://localhost:5173",
     "http://127.0.0.1:5173",
     "http://localhost:8787",
     "http://127.0.0.1:8787",
-    "https://luma-listen.freddycraft1.chatgpt.site",
+    *filter(None, os.environ.get("LUMA_ALLOWED_ORIGINS", "").split(",")),
 }
+
+
+def origin_allowed(origin: str | None) -> bool:
+    if not origin:
+        return True
+    if origin in ALLOWED_ORIGINS:
+        return True
+    try:
+        parsed = urllib.parse.urlparse(origin)
+        hostname = parsed.hostname or ""
+        return parsed.scheme == "https" and hostname.endswith(".ts.net")
+    except ValueError:
+        return False
 RESOLVE_TTL_SECONDS = 20 * 60
 SEARCH_LIMIT = 18
 MAX_CACHE_ITEMS = 256
@@ -78,6 +98,7 @@ _rate_hits: dict[str, list[float]] = {}
 _cache_lock = threading.Lock()
 _rate_lock = threading.Lock()
 _resolve_locks: dict[str, threading.Lock] = {}
+_profile_lock = threading.Lock()
 _ytmusic = YTMusic()
 
 CATALOG_ROWS = (
@@ -146,15 +167,10 @@ def clean_title(raw_title: str) -> tuple[str, str | None]:
     return clean_display_text(title), None
 
 
-def track_identity(raw_title: str, channel: str, search_query: str = "") -> tuple[str, str]:
+def track_identity(raw_title: str, channel: str) -> tuple[str, str]:
     title, title_artist = clean_title(raw_title)
     channel_artist = clean_artist(channel)
     if title_artist:
-        query_words = [word for word in re.findall(r"[\wáéíóúüñ]+", search_query.casefold()) if len(word) > 2]
-        if query_words and all(word in title_artist.casefold() for word in query_words) and not all(
-            word in title.casefold() for word in query_words
-        ):
-            return title, clean_artist(channel, title_artist)
         normalized_title = re.sub(r"\W+", "", title).casefold()
         normalized_channel = re.sub(r"\W+", "", channel_artist).casefold()
         if normalized_title and normalized_channel and (
@@ -180,14 +196,52 @@ def duration_seconds(value: Any) -> int:
     return total
 
 
+def high_resolution_artwork_url(url: str) -> str:
+    try:
+        hostname = urllib.parse.urlparse(url).hostname or ""
+    except ValueError:
+        return url
+    if hostname in {"yt3.googleusercontent.com", "lh3.googleusercontent.com"}:
+        if re.search(r"=w\d+-h\d+[^?]*$", url):
+            return re.sub(r"=w\d+-h\d+[^?]*$", "=w1200-h1200-l90-rj", url)
+        return f"{url}=w1200-h1200-l90-rj"
+    if hostname == "i.ytimg.com":
+        return re.sub(r"/(?:default|mqdefault|hqdefault|sddefault)\.jpg$", "/maxresdefault.jpg", url)
+    return url
+
+
 def best_thumbnail(entry: dict[str, Any]) -> str:
     thumbnails = entry.get("thumbnails") or entry.get("thumbnail") or []
     if isinstance(thumbnails, list):
         for image in reversed(thumbnails):
             if isinstance(image, dict) and image.get("url"):
-                return str(image["url"])
+                return high_resolution_artwork_url(str(image["url"]))
     video_id = str(entry.get("videoId") or entry.get("id") or "")
-    return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    return f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
+
+
+def read_profile() -> dict[str, Any]:
+    with _profile_lock:
+        try:
+            if not PROFILE_PATH.exists() or PROFILE_PATH.stat().st_size > PROFILE_MAX_BYTES:
+                return {}
+            payload = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                return {}
+            return {key: value for key, value in payload.items() if key in PROFILE_KEYS}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+
+def write_profile(payload: dict[str, Any]) -> None:
+    clean = {key: value for key, value in payload.items() if key in PROFILE_KEYS}
+    encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > PROFILE_MAX_BYTES:
+        raise ValueError("Profile is too large")
+    temp_path = PROFILE_PATH.with_suffix(".tmp")
+    with _profile_lock:
+        temp_path.write_bytes(encoded)
+        temp_path.replace(PROFILE_PATH)
 
 
 def music_catalog_track(entry: dict[str, Any], reason: str | None = None, album_only: bool = False) -> dict[str, Any] | None:
@@ -340,7 +394,6 @@ def search_youtube_fallback(
         title, artist = track_identity(
             str(entry.get("title") or "Untitled"),
             str(entry.get("channel") or entry.get("uploader") or "YouTube Music"),
-            query,
         )
         identity = (title.casefold(), artist.casefold())
         if identity in seen:
@@ -632,34 +685,19 @@ def resolve_audio(video_id: str) -> dict[str, Any]:
         if not formats:
             raise RuntimeError("No playable audio format was found")
 
-        def playback_score(item: dict[str, Any]) -> tuple[int, int, int, float, float]:
-            """Prefer clean AAC audio which Android decodes consistently in hardware."""
-            format_note = str(item.get("format_note") or "").lower()
-            format_id = str(item.get("format_id") or "").lower()
-            codec = str(item.get("acodec") or "").lower()
-            mime = str(item.get("mime_type") or "").lower()
-            extension = str(item.get("ext") or "").lower()
-            is_drc = "drc" in format_note or "drc" in format_id
-            is_aac = codec.startswith("mp4a") or extension == "m4a" or "audio/mp4" in mime
-            abr = float(item.get("abr") or 0)
-            stable_bitrate = 1 if 96 <= abr <= 192 else 0
-            return (0 if is_drc else 1, 1 if is_aac else 0, stable_bitrate, abr, float(item.get("tbr") or 0))
-
-        selected = max(formats, key=playback_score)
+        selected = max(
+            formats,
+            key=lambda item: (
+                float(item.get("abr") or 0),
+                float(item.get("tbr") or 0),
+            ),
+        )
         resolved = {
             "url": selected["url"],
             "headers": selected.get("http_headers") or info.get("http_headers") or {},
             "contentType": selected.get("mime_type")
             or ("audio/mp4" if selected.get("ext") == "m4a" else "audio/webm"),
-            "formatId": selected.get("format_id"),
-            "codec": selected.get("acodec"),
-            "bitrate": selected.get("abr") or selected.get("tbr"),
         }
-        print(
-            "[luma-audio] selected "
-            f"format={resolved['formatId']} codec={resolved['codec']} "
-            f"bitrate={resolved['bitrate']} content={resolved['contentType']}"
-        )
         resolved_url = urllib.parse.urlparse(str(resolved["url"]))
         if resolved_url.scheme not in {"http", "https"} or not resolved_url.hostname:
             raise RuntimeError("The audio source returned an invalid URL")
@@ -821,11 +859,10 @@ class LumaHandler(BaseHTTPRequestHandler):
 
     def cors_headers(self) -> None:
         origin = self.headers.get("Origin")
-        if origin in ALLOWED_ORIGINS:
+        if origin and origin_allowed(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-            self.send_header("Access-Control-Allow-Private-Network", "true")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
         self.send_header(
             "Access-Control-Expose-Headers",
@@ -850,9 +887,37 @@ class LumaHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    def do_POST(self) -> None:
+        origin = self.headers.get("Origin")
+        if not origin_allowed(origin):
+            self.send_json(403, {"error": "Origin not allowed."})
+            return
+        if not request_allowed(self.client_address[0]):
+            self.send_json(429, {"error": "Too many requests. Try again shortly."})
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path != "/profile":
+            self.send_json(404, {"error": "Not found."})
+            return
+        try:
+            content_length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            content_length = 0
+        if content_length <= 0 or content_length > PROFILE_MAX_BYTES:
+            self.send_json(413, {"error": "Invalid profile size."})
+            return
+        try:
+            payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("Profile must be an object")
+            write_profile(payload)
+            self.send_json(200, {"ok": True})
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError):
+            self.send_json(400, {"error": "Invalid profile data."})
+
     def do_GET(self) -> None:
         origin = self.headers.get("Origin")
-        if origin and origin not in ALLOWED_ORIGINS:
+        if not origin_allowed(origin):
             self.send_json(403, {"error": "Origin not allowed."})
             return
         if len(self.path) > 2048:
@@ -867,6 +932,9 @@ class LumaHandler(BaseHTTPRequestHandler):
             if parsed.path == "/health":
                 self.send_json(200, {"ok": True, "service": "luma-yt-dlp"})
                 return
+            if parsed.path == "/profile":
+                self.send_json(200, {"profile": read_profile()})
+                return
             if parsed.path == "/artwork":
                 artwork_url = (query.get("url") or [""])[0].strip()
                 artwork_parts = urllib.parse.urlparse(artwork_url)
@@ -874,23 +942,35 @@ class LumaHandler(BaseHTTPRequestHandler):
                 if artwork_parts.scheme != "https" or artwork_parts.hostname not in allowed_hosts:
                     self.send_json(400, {"error": "Invalid artwork URL."})
                     return
-                request = urllib.request.Request(
-                    artwork_url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
-                        "Referer": "https://music.youtube.com/",
-                    },
-                )
-                with urllib.request.urlopen(request, timeout=15) as response:
-                    final_host = urllib.parse.urlparse(response.geturl()).hostname
-                    if final_host not in allowed_hosts:
-                        raise ValueError("Unexpected artwork redirect")
-                    body = response.read(8 * 1024 * 1024 + 1)
-                    if len(body) > 8 * 1024 * 1024:
-                        raise ValueError("Artwork is too large")
-                    content_type = response.headers.get_content_type()
-                    if not content_type.startswith("image/"):
-                        raise ValueError("Artwork response is not an image")
+                upgraded_url = high_resolution_artwork_url(artwork_url)
+                candidates = [upgraded_url]
+                if "/maxresdefault.jpg" in upgraded_url:
+                    candidates.append(upgraded_url.replace("/maxresdefault.jpg", "/hqdefault.jpg"))
+                last_error: Exception | None = None
+                for candidate in dict.fromkeys(candidates):
+                    try:
+                        request = urllib.request.Request(
+                            candidate,
+                            headers={
+                                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+                                "Referer": "https://music.youtube.com/",
+                            },
+                        )
+                        with urllib.request.urlopen(request, timeout=15) as response:
+                            final_host = urllib.parse.urlparse(response.geturl()).hostname
+                            if final_host not in allowed_hosts:
+                                raise ValueError("Unexpected artwork redirect")
+                            body = response.read(8 * 1024 * 1024 + 1)
+                            if len(body) > 8 * 1024 * 1024:
+                                raise ValueError("Artwork is too large")
+                            content_type = response.headers.get_content_type()
+                            if not content_type.startswith("image/"):
+                                raise ValueError("Artwork response is not an image")
+                        break
+                    except (urllib.error.HTTPError, urllib.error.URLError, ValueError) as error:
+                        last_error = error
+                else:
+                    raise last_error or ValueError("Artwork unavailable")
                 self.send_response(200)
                 self.cors_headers()
                 self.send_header("Content-Type", content_type)
@@ -1055,31 +1135,6 @@ class LumaServer(ThreadingHTTPServer):
         if isinstance(sys.exception(), (ConnectionResetError, BrokenPipeError)):
             return
         super().handle_error(request, client_address)
-
-
-def start_embedded(static_dir: str) -> int:
-    """Start the shared API and Android UI on a private, ephemeral loopback port."""
-    root = Path(static_dir).resolve(strict=True)
-    allowed = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}
-
-    class EmbeddedHandler(LumaHandler):
-        def do_GET(self) -> None:
-            path = urllib.parse.urlparse(self.path).path
-            filename = allowed.get(path)
-            if filename is None:
-                return super().do_GET()
-            body = (root / filename).read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", mimetypes.guess_type(filename)[0] or "application/octet-stream")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(body)
-
-    server = LumaServer((HOST, 0), EmbeddedHandler)
-    threading.Thread(target=server.serve_forever, name="luma-android-server", daemon=True).start()
-    return int(server.server_port)
 
 
 if __name__ == "__main__":

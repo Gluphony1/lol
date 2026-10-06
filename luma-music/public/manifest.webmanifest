@@ -1,8 +1,9 @@
 {
   "name": "Luma Music",
   "short_name": "Luma",
-  "description": "Busca música, guarda favoritas y crea tus listas en Luma.",
-  "start_url": "/",
+  "id": "/",
+  "description": "Original music discovery and generative playback.",
+  "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait-primary",
@@ -15,7 +16,7 @@
     { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
   ],
   "shortcuts": [
-    { "name": "Explorar", "short_name": "Explorar", "url": "/?view=discover", "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }] },
-    { "name": "Tu biblioteca", "short_name": "Biblioteca", "url": "/?view=library", "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }] }
+    { "name": "Discover", "short_name": "Discover", "url": "/?view=discover", "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }] },
+    { "name": "Your library", "short_name": "Library", "url": "/?view=library", "icons": [{ "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml" }] }
   ]
 }

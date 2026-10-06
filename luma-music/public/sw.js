@@ -20,9 +20,13 @@ self.addEventListener("fetch", (event) => {
   if (event.request.mode === "navigate") {
     event.respondWith(fetch(event.request).then((response) => {
       const copy = response.clone();
-      caches.open(CACHE_NAME).then((cache) => cache.put("/", copy));
+      caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
       return response;
-    }).catch(() => caches.match("/")));
+    }).catch(async () => (
+      await caches.match(event.request)
+      || await caches.match(new Request(new URL("/", self.location.origin)))
+      || Response.error()
+    )));
     return;
   }
   const url = new URL(event.request.url);

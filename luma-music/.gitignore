@@ -36,6 +36,7 @@ yarn-error.log*
 
 # typescript
 next-env.d.ts
+*.tsbuildinfo
 /dist/
 /.wrangler/
 # Checkout-local execution profile and tool state; never publish them.
@@ -46,3 +47,5 @@ __pycache__/
 /.codex/
 /outputs/
 /work/
+/local-backend/luma-profile.local.json
+/local-backend/luma-profile.tmp
