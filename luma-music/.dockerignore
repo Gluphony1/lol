@@ -1,0 +1,16 @@
+.git
+.next
+.vinext
+.wrangler
+.sites-runtime
+.venv
+node_modules
+dist
+flutter_app
+android
+.local-logs
+.local-tools
+*.log
+.luma-*
+*.apk
+tsconfig.tsbuildinfo

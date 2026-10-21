@@ -1,0 +1,116 @@
+import type { NextRequest } from "next/server";
+import { lumaBackendOrigin, requestClientIp, requestDeviceId } from "@/app/api/_lib/request-identity";
+
+export const dynamic = "force-dynamic";
+
+const ALLOWED_ENDPOINTS = new Set([
+  "album",
+  "artist",
+  "artwork",
+  "catalog",
+  "download",
+  "health",
+  "lyrics",
+  "mood-playlists",
+  "moods",
+  "prepare",
+  "profile",
+  "profiles",
+  "public-playlists",
+  "recommend",
+  "refresh",
+  "search",
+  "stream",
+]);
+
+const REQUEST_HEADERS = ["accept", "content-type", "range"];
+const HOP_BY_HOP_HEADERS = ["connection", "keep-alive", "transfer-encoding", "upgrade"];
+
+type RouteContext = { params: Promise<{ path: string[] }> };
+
+function json(status: number, error: string) {
+  return Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
+}
+
+async function forward(request: NextRequest, context: RouteContext) {
+  const { path } = await context.params;
+  if (path.length !== 1 || !ALLOWED_ENDPOINTS.has(path[0])) {
+    return json(404, "Luma endpoint not found.");
+  }
+
+  const target = new URL(`/${path[0]}`, `${lumaBackendOrigin()}/`);
+  target.search = request.nextUrl.search;
+
+  const headers = new Headers();
+  for (const name of REQUEST_HEADERS) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  headers.set("x-luma-client-ip", requestClientIp(request));
+  const sessionToken = request.cookies.get("luma-session")?.value || "";
+  if (/^[A-Za-z0-9_-]{40,64}$/.test(sessionToken)) headers.set("cookie", `luma-session=${sessionToken}`);
+  const deviceId = requestDeviceId(request);
+  if (deviceId) headers.set("x-luma-device-id", deviceId);
+
+  try {
+    let body: BodyInit | undefined;
+    if (request.method === "POST") {
+      if (path[0] === "profiles") {
+        const payload: unknown = await request.json().catch(() => null);
+        if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+          return json(400, "A listener profile is required.");
+        }
+        const profilePayload = { ...(payload as Record<string, unknown>) };
+        const googleAccessToken = profilePayload.googleAccessToken;
+        delete profilePayload.googleIdentity;
+        delete profilePayload.registrationIp;
+        if (googleAccessToken !== undefined && (typeof googleAccessToken !== "string" || googleAccessToken.length > 4096)) {
+          return json(400, "Google authorization token is invalid.");
+        }
+        // The private Python service verifies this short-lived token and never stores it.
+        body = JSON.stringify(profilePayload);
+        if (!headers.has("content-type")) headers.set("content-type", "application/json");
+      } else {
+        body = await request.arrayBuffer();
+      }
+    }
+    const upstream = await fetch(target, {
+      method: request.method,
+      headers,
+      body,
+      redirect: "follow",
+    });
+    const responseHeaders = new Headers(upstream.headers);
+    for (const name of HOP_BY_HOP_HEADERS) responseHeaders.delete(name);
+    // This response is already served on the requesting site's origin.
+    responseHeaders.delete("access-control-allow-origin");
+    responseHeaders.delete("access-control-allow-methods");
+    responseHeaders.delete("access-control-allow-headers");
+    responseHeaders.delete("access-control-expose-headers");
+    responseHeaders.delete("vary");
+
+    return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
+  } catch {
+    return json(503, "The local music service is unavailable. Start the Luma backend and try again.");
+  }
+}
+
+export async function GET(request: NextRequest, context: RouteContext) {
+  return forward(request, context);
+}
+
+export async function HEAD(request: NextRequest, context: RouteContext) {
+  return forward(request, context);
+}
+
+export async function POST(request: NextRequest, context: RouteContext) {
+  return forward(request, context);
+}
+
+export async function DELETE(request: NextRequest, context: RouteContext) {
+  return forward(request, context);
+}
+
+export async function OPTIONS() {
+  return new Response(null, { status: 204, headers: { Allow: "GET, HEAD, POST, DELETE, OPTIONS" } });
+}

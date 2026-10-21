@@ -1,0 +1,28 @@
+FROM node:22-bookworm-slim
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci
+
+COPY . .
+
+# Public OAuth client IDs are compiled into the browser bundle. Supply this
+# build argument through Docker Compose or a local .env file when Google
+# identity is enabled.
+ARG NEXT_PUBLIC_GOOGLE_CLIENT_ID=""
+ENV NEXT_PUBLIC_GOOGLE_CLIENT_ID=${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
+
+# Vinext's development server exposes stylesheets as development modules.
+# Build them once in the image so browsers receive regular CSS assets.
+RUN npm run build
+
+ENV NODE_ENV=production \
+    LUMA_PUBLIC_ORIGIN=http://localhost:8787 \
+    LUMA_INTERNAL_AUDIO_ORIGIN=http://backend:8765
+
+EXPOSE 8787
+
+# Serve the generated application. This does not use the desktop-only Vite
+# proxy, so CSS has its correct text/css MIME type in Docker and Tailscale.
+CMD ["node", "--import", "./scripts/sites-env.mjs", "./node_modules/wrangler/bin/wrangler.js", "dev", "--config", "dist/server/wrangler.json", "--local", "--persist-to", ".wrangler/state", "--var", "LUMA_INTERNAL_AUDIO_ORIGIN:http://backend:8765", "--ip", "0.0.0.0", "--port", "8787", "--inspector-port", "0"]

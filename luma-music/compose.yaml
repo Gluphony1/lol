@@ -1,0 +1,77 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        NEXT_PUBLIC_GOOGLE_CLIENT_ID: ${NEXT_PUBLIC_GOOGLE_CLIENT_ID:-}
+    image: luma-web:local
+    environment:
+      # Set this to the URL used from another device, for example a Tailscale IP.
+      LUMA_PUBLIC_ORIGIN: ${LUMA_PUBLIC_ORIGIN:-http://localhost:8787}
+      # Kept private inside Compose. The browser uses /api/luma on :8787.
+      LUMA_INTERNAL_AUDIO_ORIGIN: http://backend:8765
+    ports:
+      - "${LUMA_WEB_PORT:-8787}:8787"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/luma/health', { signal: AbortSignal.timeout(3000) }).then((response) => { if (!response.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    depends_on:
+      backend:
+        condition: service_healthy
+    init: true
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    image: luma-backend:local
+    environment:
+      LUMA_ALLOWED_ORIGINS: ${LUMA_PUBLIC_ORIGIN:-http://localhost:8787}
+      LUMA_DATABASE_URL: postgresql://luma:${LUMA_DB_PASSWORD:-luma-local-dev}@db:5432/luma
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: luma
+      POSTGRES_USER: luma
+      POSTGRES_PASSWORD: ${LUMA_DB_PASSWORD:-luma-local-dev}
+    volumes:
+      - luma-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U luma -d luma"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  db-admin:
+    image: dpage/pgadmin4:9
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${LUMA_PGADMIN_EMAIL:-luma@local.dev}
+      PGADMIN_DEFAULT_PASSWORD: ${LUMA_PGADMIN_PASSWORD:-luma-local-dev}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+    ports:
+      # The bundled local-development credentials must never expose pgAdmin to the LAN or tailnet.
+      - "127.0.0.1:${LUMA_DB_ADMIN_PORT:-8080}:80"
+    volumes:
+      - luma-pgadmin-data:/var/lib/pgadmin
+      - ./docker/pgadmin/servers.json:/pgadmin4/servers.json:ro
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  luma-postgres-data:
+  luma-pgadmin-data:

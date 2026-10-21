@@ -3,8 +3,8 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   applicationName: "Luma",
-  title: "Luma — tu música, a tu ritmo",
-  description: "Busca música en línea, guarda tus favoritas y crea listas para escuchar a tu ritmo.",
+  title: "Luma — music at your pace",
+  description: "Discover music, save favorites, and build playlists around what you love.",
   manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
@@ -22,7 +22,7 @@ export const viewport: Viewport = {
   initialScale: 1,
   viewportFit: "cover",
   interactiveWidget: "resizes-content",
-  themeColor: "#fbfaf8",
+  themeColor: "#000000",
 };
 
 export default function RootLayout({
@@ -31,7 +31,29 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="es" className="dark">
+    <html lang="en" className="dark">
+      <head>
+        <script
+          dangerouslySetInnerHTML={{
+            __html: `(function () {
+              function isExtensionSource(value) {
+                var stack = value && typeof value.stack === "string" ? value.stack : "";
+                return stack.indexOf("chrome-extension://") !== -1;
+              }
+              window.addEventListener("unhandledrejection", function (event) {
+                if (!isExtensionSource(event.reason)) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+              }, true);
+              window.addEventListener("error", function (event) {
+                if (typeof event.filename !== "string" || event.filename.indexOf("chrome-extension://") === -1) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+              }, true);
+            }());`,
+          }}
+        />
+      </head>
       <body className="antialiased">{children}</body>
     </html>
   );

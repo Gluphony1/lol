@@ -1,0 +1,55 @@
+import { localAudioApi } from "@/features/music/data/luma-api";
+import { getListenerDeviceId, type ListenerProfile } from "@/features/music/lib/listener-identity";
+
+type ApiListenerProfile = {
+  id: string;
+  name: string;
+  avatarDataUrl: string;
+  createdAt: number;
+  familySynced?: boolean;
+};
+
+type ProfilesResponse = { profiles?: ApiListenerProfile[]; error?: string };
+
+export class ListenerProfileRequestError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+    this.name = "ListenerProfileRequestError";
+  }
+}
+
+export async function fetchListenerProfiles(signal?: AbortSignal): Promise<ListenerProfile[]> {
+  const response = await fetch(`${localAudioApi()}/profiles`, { cache: "no-store", signal, headers: { "x-luma-device-id": getListenerDeviceId() } });
+  const payload = await response.json() as ProfilesResponse & { code?: string };
+  if (!response.ok) throw new ListenerProfileRequestError(payload.error || "Could not load listener profiles.", response.status, payload.code);
+  return Array.isArray(payload.profiles)
+    ? payload.profiles.filter((profile) => profile && typeof profile.id === "string" && typeof profile.name === "string")
+      .map((profile) => ({ ...profile, avatarDataUrl: profile.avatarDataUrl || "", createdAt: Number(profile.createdAt) || Date.now(), deviceId: getListenerDeviceId(), syncPending: false }))
+    : [];
+}
+
+export async function saveListenerProfileRemote(profile: Pick<ListenerProfile, "id" | "name" | "avatarDataUrl">, googleAccessToken?: string, joinGoogleGroup = false): Promise<void> {
+  const response = await fetch(`${localAudioApi()}/profiles`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-luma-device-id": getListenerDeviceId() },
+    body: JSON.stringify({
+      id: profile.id,
+      displayName: profile.name,
+      avatarId: profile.avatarDataUrl,
+      ...(googleAccessToken ? { googleAccessToken } : {}),
+      ...(joinGoogleGroup ? { joinGoogleGroup: true } : {}),
+    }),
+  });
+  const payload = await response.json() as { error?: string; code?: string };
+  if (!response.ok) throw new ListenerProfileRequestError(payload.error || "Could not save listener profile.", response.status, payload.code);
+}
+
+export async function deleteListenerProfileRemote(profileId: string): Promise<void> {
+  const response = await fetch(`${localAudioApi()}/profiles?id=${encodeURIComponent(profileId)}`, {
+    method: "DELETE",
+    cache: "no-store",
+    headers: { "x-luma-device-id": getListenerDeviceId() },
+  });
+  const payload = await response.json() as { error?: string; code?: string };
+  if (!response.ok) throw new ListenerProfileRequestError(payload.error || "Could not delete listener profile.", response.status, payload.code);
+}

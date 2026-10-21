@@ -18,6 +18,8 @@ const backendEnv = {
   PYTHONPATH: [existsSync(flutterPythonPackages) ? flutterPythonPackages : "", process.env.PYTHONPATH || ""].filter(Boolean).join(path.delimiter),
 };
 const useTailscale = process.argv.includes("--tailscale");
+const useExternalAudio = process.env.LUMA_EXTERNAL_AUDIO === "1";
+const useDevProxy = process.platform === "win32" || process.env.LUMA_USE_PROXY === "1";
 const tailscaleAddress = Object.entries(networkInterfaces())
   .find(([name]) => name.toLowerCase().includes("tailscale"))?.[1]
   ?.find((address) => address.family === "IPv4" && !address.internal)?.address;
@@ -27,8 +29,14 @@ if (useTailscale && !tailscaleAddress) {
   process.exit(1);
 }
 
-const bindHost = useTailscale ? tailscaleAddress : "127.0.0.1";
-const publicOrigin = `http://${bindHost}:8787`;
+// Docker needs to listen on every container interface so its published ports
+// can be reached from the host. The normal desktop command keeps its safer
+// loopback-only default.
+const requestedBindHost = process.env.LUMA_BIND_HOST?.trim();
+const bindHost = requestedBindHost || (useTailscale ? tailscaleAddress : "127.0.0.1");
+const publicOrigin = process.env.LUMA_PUBLIC_ORIGIN?.trim() || `http://${bindHost}:8787`;
+const healthHost = bindHost === "0.0.0.0" ? "127.0.0.1" : bindHost;
+const loopbackOrigin = "http://127.0.0.1:8787";
 
 const responds = async (url) => {
   try {
@@ -39,10 +47,13 @@ const responds = async (url) => {
   }
 };
 
-const [webRunning, audioRunning] = await Promise.all([
-  responds(`${publicOrigin}/`),
-  responds(`http://${bindHost}:8765/health`),
+const [webRunning, detectedAudioRunning, loopbackWebRunning, loopbackAudioRunning] = await Promise.all([
+  responds(`http://${healthHost}:8787/`),
+  responds(`http://${healthHost}:8765/health`),
+  useTailscale ? responds(`${loopbackOrigin}/`) : Promise.resolve(true),
+  useTailscale ? responds("http://127.0.0.1:8765/health") : Promise.resolve(true),
 ]);
+const audioRunning = useExternalAudio || detectedAudioRunning;
 
 if (webRunning && audioRunning) {
   console.log(`Luma is already running at ${publicOrigin}`);
@@ -66,7 +77,7 @@ if (!audioRunning && !python) {
   process.exit(1);
 }
 
-if (!webRunning && process.platform !== "win32") try {
+if (!webRunning && !useDevProxy) try {
   rmSync(path.join(root, "dist"), {
     recursive: true,
     force: true,
@@ -83,7 +94,7 @@ if (!webRunning && process.platform !== "win32") try {
   process.exit(1);
 }
 
-if (!webRunning && process.platform !== "win32") {
+if (!webRunning && !useDevProxy) {
   const build = spawn(process.execPath, [runFramework, "build"], {
     cwd: root,
     stdio: "inherit",
@@ -94,26 +105,50 @@ if (!webRunning && process.platform !== "win32") {
 
 const processes = [];
 if (!audioRunning) processes.push(spawn(python, [path.join(root, "local-backend", "server.py")], {
+  cwd: root,
+  stdio: "inherit",
+  env: {
+    ...backendEnv,
+    LUMA_HOST: bindHost,
+    LUMA_ALLOWED_ORIGINS: publicOrigin,
+  },
+}));
+if (useTailscale && !loopbackAudioRunning) processes.push(spawn(python, [path.join(root, "local-backend", "server.py")], {
+  cwd: root,
+  stdio: "inherit",
+  env: {
+    ...backendEnv,
+    LUMA_HOST: "127.0.0.1",
+    LUMA_ALLOWED_ORIGINS: loopbackOrigin,
+  },
+}));
+if (useDevProxy) {
+  if (!webRunning) {
+    processes.push(spawn(process.execPath, [runFramework, "dev", "--port", "8788"], {
+      cwd: root,
+      stdio: "inherit",
+    }));
+    processes.push(spawn(process.execPath, [path.join(root, "scripts", "ipv4-dev-proxy.mjs")], {
+      cwd: root,
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        LUMA_PROXY_HOST: bindHost,
+        LUMA_AUDIO_HOST: process.env.LUMA_AUDIO_HOST || bindHost,
+      },
+    }));
+  }
+  if (useTailscale && !loopbackWebRunning) processes.push(spawn(process.execPath, [path.join(root, "scripts", "ipv4-dev-proxy.mjs")], {
     cwd: root,
     stdio: "inherit",
-    env: {
-      ...backendEnv,
-      LUMA_HOST: bindHost,
-      LUMA_ALLOWED_ORIGINS: publicOrigin,
-    },
-  }));
-if (!webRunning && process.platform === "win32") {
-  processes.push(spawn(process.execPath, [runFramework, "dev", "--port", "8788"], {
-    cwd: root,
-    stdio: "inherit",
-  }));
-  processes.push(spawn(process.execPath, [path.join(root, "scripts", "ipv4-dev-proxy.mjs")], {
-    cwd: root,
-    stdio: "inherit",
-    env: { ...process.env, LUMA_PROXY_HOST: bindHost },
+      env: {
+        ...process.env,
+        LUMA_PROXY_HOST: "127.0.0.1",
+        LUMA_AUDIO_HOST: process.env.LUMA_AUDIO_HOST || "127.0.0.1",
+      },
   }));
 }
-if (!webRunning && process.platform !== "win32") processes.push(
+if (!webRunning && !useDevProxy) processes.push(
   spawn(process.execPath, [
     "--import",
     pathToFileURL(path.join(root, "scripts", "sites-env.mjs")).href,

@@ -1,0 +1,17 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY local-backend/requirements.txt ./requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt "psycopg[binary]>=3.2,<4"
+
+COPY local-backend/server.py local-backend/postgres-schema.sql ./
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    LUMA_HOST=0.0.0.0 \
+    LUMA_PORT=8765
+
+EXPOSE 8765
+
+CMD ["python", "server.py"]
