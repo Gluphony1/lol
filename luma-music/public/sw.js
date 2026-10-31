@@ -1,4 +1,4 @@
-const CACHE_NAME = "luma-shell-v10";
+const CACHE_NAME = "luma-shell-v13";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",

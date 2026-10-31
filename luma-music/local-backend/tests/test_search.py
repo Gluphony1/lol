@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import sys
+import json
 import threading
 import time
 import unittest
+from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -134,22 +136,113 @@ class FakeBrokenMoodCatalog:
         return [track("pop00000001", "Pop hit", "Pop Artist")]
 
 
+class FakeAlbumCatalog:
+    def __init__(self, audio_tracks: list[dict[str, object]]) -> None:
+        self.audio_tracks = audio_tracks
+        self.search_calls: list[tuple[str, str | None, int]] = []
+
+    def get_album(self, album_id: str) -> dict[str, object]:
+        return {
+            "title": "Scarlet",
+            "audioPlaylistId": "playlist00001",
+            "artists": [{"name": "Doja Cat"}],
+            "tracks": [
+                {
+                    "videoId": "vid00000001",
+                    "videoType": "MUSIC_VIDEO_TYPE_OMV",
+                    "title": "Agora Hills",
+                    "duration_seconds": 266,
+                    "artists": [{"name": "Doja Cat"}],
+                    "album": {"name": "Scarlet", "id": album_id},
+                },
+            ],
+        }
+
+    def get_playlist(self, playlist_id: str, limit: int | None = 100) -> dict[str, object]:
+        return {"id": playlist_id, "tracks": self.audio_tracks}
+
+    def search(self, query: str, filter: str | None = None, limit: int = 20, **_: object) -> list[dict[str, object]]:
+        self.search_calls.append((query, filter, limit))
+        return self.audio_tracks
+
+
+class FakeYoutubeDL:
+    def __init__(self, entries: list[dict[str, object]]) -> None:
+        self.entries = entries
+
+    def __enter__(self) -> FakeYoutubeDL:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def extract_info(self, *_: object, **__: object) -> dict[str, object]:
+        return {"entries": self.entries}
+
+
+class FakeAudioPreferenceCatalog:
+    def __init__(self, video_track: dict[str, object], audio_track: dict[str, object]) -> None:
+        self.video_track = video_track
+        self.audio_track = audio_track
+        self.search_calls: list[tuple[str, str | None, int]] = []
+
+    def search(self, query: str, filter: str | None = None, limit: int = 20, **_: object) -> list[dict[str, object]]:
+        self.search_calls.append((query, filter, limit))
+        if filter == "songs":
+            return [self.audio_track]
+        if filter == "artists":
+            return []
+        return [self.video_track]
+
+    def get_mood_playlists(self, params: str) -> list[dict[str, object]]:
+        return [{"playlistId": "playlist00001", "title": "Pop Mix"}]
+
+    def get_playlist(self, playlist_id: str, limit: int | None = 100) -> dict[str, object]:
+        return {"tracks": [self.video_track, self.audio_track]}
+
+    def get_watch_playlist(
+        self,
+        videoId: str | None = None,
+        playlistId: str | None = None,
+        limit: int = 18,
+    ) -> dict[str, object]:
+        return {"tracks": [self.video_track, self.audio_track]}
+
+
 class SearchOptimizationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.catalog = FakeMusicCatalog()
         self.music_patch = patch.object(server, "_ytmusic", self.catalog)
         self.music_patch.start()
+        server._recommendation_cache.clear()
+        server._recommendation_locks.clear()
         server._search_cache.clear()
+        server._suggestion_cache.clear()
         server._artist_search_cache.clear()
+        server._album_audio_cache.clear()
+        server._album_audio_inflight.clear()
+        server._artist_audio_cache.clear()
+        server._artist_audio_inflight.clear()
+        server._fallback_audio_cache.clear()
         server._search_inflight.clear()
+        server._suggestion_inflight.clear()
         server._mood_categories_cache = None
         server._mood_playlists_cache.clear()
 
     def tearDown(self) -> None:
         self.music_patch.stop()
+        server._recommendation_cache.clear()
+        server._recommendation_locks.clear()
         server._search_cache.clear()
+        server._suggestion_cache.clear()
         server._artist_search_cache.clear()
+        server._album_audio_cache.clear()
+        server._album_audio_inflight.clear()
+        server._artist_audio_cache.clear()
+        server._artist_audio_inflight.clear()
+        server._fallback_audio_cache.clear()
         server._search_inflight.clear()
+        server._suggestion_inflight.clear()
         server._mood_categories_cache = None
         server._mood_playlists_cache.clear()
 
@@ -166,6 +259,321 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertTrue(payload["hasMore"]["tracks"])
         self.assertFalse(any(call[1] == "artists" for call in self.catalog.search_calls))
         self.assertFalse(any(key.startswith("_") for item in payload["tracks"] for key in item))
+
+    def test_typeahead_uses_one_mixed_catalog_request_and_caches_the_result(self) -> None:
+        class SuggestionCatalog:
+            def __init__(self) -> None:
+                self.search_calls: list[tuple[str, str | None, int]] = []
+
+            def search(self, query: str, filter: str | None = None, limit: int = 20, **_: object) -> list[dict[str, object]]:
+                self.search_calls.append((query, filter, limit))
+                return [
+                    {"resultType": "artist", "title": "Shawn Mendes", "channelId": "UC-shawn"},
+                    {
+                        **track("shw00000001", "Stitches", "Shawn Mendes"),
+                        "videoType": "MUSIC_VIDEO_TYPE_ATV",
+                    },
+                    {
+                        "resultType": "album",
+                        "title": "Illuminate",
+                        "browseId": "MPRE-shawn",
+                        "artists": [{"name": "Shawn Mendes"}],
+                    },
+                ]
+
+        catalog = SuggestionCatalog()
+        with patch.object(server, "_ytmusic", catalog):
+            first = server.search_suggestions("Shawn Mendez")
+            second = server.search_suggestions("Shawn Mendez")
+
+        self.assertEqual(len(catalog.search_calls), 1)
+        self.assertEqual(catalog.search_calls[0][1:], (None, 24))
+        self.assertEqual(first, second)
+        self.assertEqual(first["tracks"][0]["title"], "Stitches")
+        self.assertEqual(first["artists"][0]["title"], "Shawn Mendes")
+        self.assertEqual(first["albums"][0]["title"], "Illuminate")
+
+    def test_artist_typeahead_uses_the_site_solo_collaboration_remix_order(self) -> None:
+        catalog = FakeSkrillexCatalog()
+        with patch.object(server, "_ytmusic", catalog):
+            payload = server.search_suggestions("Skrillex")
+
+        self.assertEqual(payload["tracks"][0]["title"], "Where Are Ü Now")
+        self.assertEqual(payload["artists"][0]["title"], "Skrillex")
+        self.assertEqual(len(catalog.search_calls), 1)
+
+    def test_album_music_video_is_replaced_with_matching_catalog_audio_track(self) -> None:
+        audio_track = {
+            "resultType": "song",
+            "videoId": "aud00000001",
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "title": "Agora Hills",
+            "duration_seconds": 266,
+            "artists": [{"name": "Doja Cat"}],
+            "album": {"name": "Scarlet", "id": "album000001"},
+        }
+        other_album = {
+            **audio_track,
+            "videoId": "aud00000002",
+            "album": {"name": "Greatest Hits", "id": "album000002"},
+        }
+        wrong_duration = {
+            **audio_track,
+            "videoId": "aud00000004",
+            "duration_seconds": 200,
+        }
+        catalog = FakeAlbumCatalog([other_album, wrong_duration, audio_track])
+        with patch.object(server, "_ytmusic", catalog):
+            release = server.album_release("album000001")
+
+        self.assertEqual(release["tracks"][0]["videoId"], "aud00000001")
+        self.assertEqual(release["tracks"][0]["album"], "Scarlet")
+        self.assertEqual(catalog.search_calls, [])
+
+    def test_search_skips_music_video_and_retries_the_songs_catalog(self) -> None:
+        video_track = {
+            **track("vid00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_OMV",
+        }
+        audio_track = {
+            **track("aud00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "album": {"name": "Scarlet", "id": "album000001"},
+        }
+        catalog = FakeAudioPreferenceCatalog(video_track, audio_track)
+
+        with patch.object(server, "_ytmusic", catalog), patch.object(server, "search_youtube_fallback", return_value=[]):
+            results = server.search_music(
+                "Agora Hills Doja Cat",
+                catalog_results={"Agora Hills Doja Cat": [video_track]},
+            )
+
+        self.assertEqual([item["videoId"] for item in results], ["aud00000001"])
+        self.assertIn(("Agora Hills Doja Cat", "songs", 36), catalog.search_calls)
+
+    def test_youtube_fallback_resolves_to_matching_catalog_audio(self) -> None:
+        video = {
+            "id": "vid00000001",
+            "title": "Agora Hills (Official Music Video)",
+            "channel": "Doja Cat",
+            "duration": 266,
+            "thumbnail": "https://example.test/video.jpg",
+        }
+        audio = {
+            **track("aud00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "duration_seconds": 266,
+        }
+        catalog = FakeAudioPreferenceCatalog(video, audio)
+
+        with patch.object(server, "_ytmusic", catalog), patch.object(
+            server.yt_dlp,
+            "YoutubeDL",
+            return_value=FakeYoutubeDL([video]),
+        ):
+            results = server.search_youtube_fallback("Agora Hills Doja Cat")
+
+        self.assertEqual([item["videoId"] for item in results], ["aud00000001"])
+
+    def test_youtube_fallback_hides_unmatched_video_for_ordinary_search(self) -> None:
+        video = {
+            "id": "vid00000001",
+            "title": "Agora Hills (Official Music Video)",
+            "channel": "Doja Cat",
+            "duration": 266,
+        }
+        unrelated_audio = {
+            **track("aud00000002", "Paint the Town Red", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "duration_seconds": 231,
+        }
+        catalog = FakeAudioPreferenceCatalog(video, unrelated_audio)
+
+        with patch.object(server, "_ytmusic", catalog), patch.object(
+            server.yt_dlp,
+            "YoutubeDL",
+            return_value=FakeYoutubeDL([video]),
+        ):
+            results = server.search_youtube_fallback("Agora Hills Doja Cat")
+
+        self.assertEqual(results, [])
+
+    def test_youtube_fallback_keeps_explicit_unindexed_remix(self) -> None:
+        video = {
+            "id": "vid00000001",
+            "title": "Agora Hills (Altare Remix)",
+            "channel": "Altare",
+            "duration": 266,
+        }
+        unrelated_audio = {
+            **track("aud00000002", "Paint the Town Red", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "duration_seconds": 231,
+        }
+        catalog = FakeAudioPreferenceCatalog(video, unrelated_audio)
+
+        with patch.object(server, "_ytmusic", catalog), patch.object(
+            server.yt_dlp,
+            "YoutubeDL",
+            return_value=FakeYoutubeDL([video]),
+        ):
+            results = server.search_youtube_fallback("Agora Hills Altare Remix")
+
+        self.assertEqual([item["videoId"] for item in results], ["vid00000001"])
+
+    def test_catalog_track_rejects_official_music_videos_outside_album_matching(self) -> None:
+        video_track = {
+            **track("vid00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_OMV",
+        }
+
+        self.assertIsNone(server.music_catalog_track(video_track))
+        self.assertEqual(
+            server.music_catalog_track(video_track, allow_music_video=True)["videoId"],
+            "vid00000001",
+        )
+
+    def test_catalog_track_rejects_user_generated_video_entries(self) -> None:
+        user_video = {
+            **track("vid00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_UGC",
+        }
+
+        self.assertIsNone(server.music_catalog_track(user_video))
+
+    def test_artist_top_tracks_replaces_official_music_video_with_audio_track(self) -> None:
+        video_track = {
+            **track("vid00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_OMV",
+            "album": {"name": "Scarlet", "id": "album000001"},
+        }
+        audio_track = {
+            **track("aud00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "album": {"name": "Scarlet", "id": "album000001"},
+        }
+        catalog = FakeAudioPreferenceCatalog(video_track, audio_track)
+
+        with patch.object(server, "_ytmusic", catalog):
+            results = server.artist_top_tracks(
+                {"songs": {"results": [video_track]}},
+                "Doja Cat",
+            )
+
+        self.assertEqual([item["videoId"] for item in results], ["aud00000001"])
+        self.assertEqual(catalog.search_calls, [("Doja Cat", "songs", 100)])
+
+    def test_mood_playlist_drops_official_music_video_when_audio_catalog_has_it(self) -> None:
+        video_track = {
+            **track("vid00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_OMV",
+        }
+        audio_track = {
+            **track("aud00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+        }
+        catalog = FakeAudioPreferenceCatalog(video_track, audio_track)
+
+        with patch.object(server, "_ytmusic", catalog):
+            result = server.mood_playlist_tracks("pop-category-id")
+
+        self.assertEqual([item["videoId"] for item in result["tracks"]], ["aud00000001"])
+
+    def test_catalog_mix_and_autoplay_recommendations_keep_audio_tracks_only(self) -> None:
+        video_track = {
+            **track("vid00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_OMV",
+        }
+        audio_track = {
+            **track("aud00000001", "Agora Hills", "Doja Cat"),
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+        }
+        catalog = FakeAudioPreferenceCatalog(video_track, audio_track)
+
+        with patch.object(server, "_ytmusic", catalog):
+            mix = server.catalog_mix("Agora Hills", "Doja Cat")
+            recommendations = server.recommend_music(
+                [("seed0000001", "Agora Hills")],
+                [],
+                set(),
+            )
+
+        self.assertEqual([item["videoId"] for item in mix], ["aud00000001"])
+        self.assertEqual([item["videoId"] for item in recommendations], ["aud00000001"])
+
+    def test_recommendation_pages_reuse_one_cached_mix_and_exclude_seen_tracks(self) -> None:
+        class RecommendationCatalog:
+            def __init__(self) -> None:
+                self.watch_calls: list[tuple[str | None, int]] = []
+
+            def get_watch_playlist(
+                self,
+                videoId: str | None = None,
+                playlistId: str | None = None,
+                limit: int = 18,
+            ) -> dict[str, object]:
+                self.watch_calls.append((videoId, limit))
+                entries = []
+                for index in range(30):
+                    item = track(f"rcm{index:08d}", f"Recommended track {index}", f"Artist {index // 3}")
+                    item["videoType"] = "MUSIC_VIDEO_TYPE_ATV"
+                    entries.append(item)
+                return {"tracks": entries}
+
+        catalog = RecommendationCatalog()
+        with patch.object(server, "_ytmusic", catalog):
+            first_page = server.recommend_music([("seed0000001", "Seed artist")], [], set())
+            second_page = server.recommend_music(
+                [("seed0000001", "Seed artist")],
+                [],
+                {item["videoId"] for item in first_page},
+            )
+
+        self.assertEqual(len(first_page), 18)
+        self.assertEqual(len(second_page), 12)
+        self.assertFalse({item["videoId"] for item in first_page} & {item["videoId"] for item in second_page})
+        self.assertEqual(catalog.watch_calls, [("seed0000001", server.RECOMMENDATION_MIX_LIMIT)])
+
+    def test_lrclib_lyrics_hide_inline_translation_and_keep_original(self) -> None:
+        payload = [{
+            "trackName": "NUEVAYoL",
+            "artistName": "Bad Bunny",
+            "duration": 184,
+            "syncedLyrics": (
+                "[00:00.12] ¡NUEVAYoL!^NEW YORK!\n"
+                "[00:20.75] Si te quieres divertir^If you want to have fun\n"
+                "[00:25.25] Con encanto y con primor^With charm and grace\n"
+                "[00:30.00] ¿Qué fue?"
+            ),
+        }]
+        with patch.object(
+            server.urllib.request,
+            "urlopen",
+            return_value=BytesIO(json.dumps(payload).encode("utf-8")),
+        ):
+            result = server.fetch_lrclib_lyrics("NUEVAYoL", "Bad Bunny", 184)
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(
+            [line["text"] for line in result["lines"]],
+            ["¡NUEVAYoL!", "Si te quieres divertir", "Con encanto y con primor", "¿Qué fue?"],
+        )
+
+    def test_album_omits_music_video_when_no_safe_audio_match_exists(self) -> None:
+        unrelated_track = {
+            "resultType": "song",
+            "videoId": "aud00000003",
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "title": "Agora Hills (Remix)",
+            "duration_seconds": 266,
+            "artists": [{"name": "Doja Cat"}],
+            "album": {"name": "Scarlet", "id": "album000001"},
+        }
+        with patch.object(server, "_ytmusic", FakeAlbumCatalog([unrelated_track])):
+            release = server.album_release("album000001")
+
+        self.assertEqual(release["tracks"], [])
 
     def test_deeper_artist_page_expands_credited_song_coverage(self) -> None:
         payload = server._search_bundle_uncached("Panda Eyes", track_limit=48, entity_limit=24)

@@ -9,6 +9,7 @@ const APP_VIEWS = [
   "Downloads",
   "Local Files",
   "Community playlists",
+  "Listener profile",
   "Library",
   "Playlists",
 ] as const;
@@ -25,7 +26,15 @@ export type AppRoute = {
   artistId?: string;
   artistName?: string;
   playlistId?: string;
+  publicProfileId?: string;
   screen?: "player";
+  trackId?: string;
+  trackTitle?: string;
+  trackArtist?: string;
+  trackAlbum?: string;
+  trackAlbumId?: string;
+  trackCover?: string;
+  songsCollection?: "for-you" | "recent" | "liked";
   lyrics?: boolean;
 };
 
@@ -49,7 +58,15 @@ export function buildAppRouteUrl(route: AppRoute): string {
     artist: route.artistName,
     artistId: route.artistId,
     playlist: route.playlistId,
+    user: route.publicProfileId,
     screen: route.screen,
+    track: route.trackId,
+    trackTitle: route.trackTitle,
+    trackArtist: route.trackArtist,
+    trackAlbum: route.trackAlbum,
+    trackAlbumId: route.trackAlbumId,
+    trackCover: route.trackCover,
+    songs: route.songsCollection && route.songsCollection !== "for-you" ? route.songsCollection : undefined,
     lyrics: route.lyrics ? "1" : undefined,
   };
   for (const [key, value] of Object.entries(values)) {
@@ -70,7 +87,15 @@ export function parseAppRouteUrl(search: string): AppRoute {
     artistId: params.get("artistId") || undefined,
     artistName: params.get("artist") || undefined,
     playlistId: params.get("playlist") || undefined,
-    screen: params.get("screen") === "player" ? "player" : undefined,
+    publicProfileId: params.get("user") || undefined,
+    screen: params.get("screen") === "player" || params.has("track") ? "player" : undefined,
+    trackId: params.get("track") || undefined,
+    trackTitle: params.get("trackTitle") || undefined,
+    trackArtist: params.get("trackArtist") || undefined,
+    trackAlbum: params.get("trackAlbum") || undefined,
+    trackAlbumId: params.get("trackAlbumId") || undefined,
+    trackCover: params.get("trackCover") || undefined,
+    songsCollection: params.get("songs") === "recent" || params.get("songs") === "liked" ? params.get("songs") as "recent" | "liked" : "for-you",
     lyrics: params.get("lyrics") === "1",
   };
 }

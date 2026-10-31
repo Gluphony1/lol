@@ -30,11 +30,24 @@ export type PublicPlaylistSummary = {
   description: string;
   coverUrl: string;
   ownerName: string;
+  ownerAvatarUrl: string;
+  ownerProfileId: string;
   trackCount: number;
   publishedAt: number;
 };
 
 export type PublicPlaylist = PublicPlaylistSummary & { tracks: Track[] };
+
+export type PublicListenerProfile = {
+  id: string;
+  displayName: string;
+  avatarUrl: string;
+  sharesListeningStats: boolean;
+  publicPlaylists: PublicPlaylistSummary[];
+  topSongs: { videoId: string; title: string; artist: string; album: string; cover: string; duration: string; plays: number }[];
+  topArtists: { name: string; cover: string; plays: number }[];
+  topAlbums: { name: string; artist: string; cover: string; plays: number }[];
+};
 
 export type LyricLine = { start: number | null; duration: number; text: string };
 
@@ -64,6 +77,8 @@ export type Viewer = { displayName: string; email: string };
 export type SavedProfile = {
   liked?: string[];
   likedTracks?: Track[];
+  removedLikedIds?: string[];
+  likedChanges?: Record<string, { liked: boolean; updatedAt: number }>;
   current?: Track;
   volume?: number;
   listeningHistory?: ListeningRecord[];
@@ -73,6 +88,7 @@ export type SavedProfile = {
   profileName?: string;
   profileEmail?: string;
   profileAvatar?: string;
+  publicProfileEnabled?: boolean;
   googleEmail?: string;
   googleName?: string;
   profileAccent?: string;

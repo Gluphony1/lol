@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from concurrent.futures import Future, ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,23 +22,29 @@ from typing import Any
 
 import yt_dlp
 from ytmusicapi import YTMusic
+from reporting import ReportAlreadyClaimedError, UserReportStore, normalize_submission
 
 
 HOST = os.environ.get("LUMA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("LUMA_PORT", "8765"))
 PROFILE_PATH = Path(os.environ.get("LUMA_PROFILE_PATH") or Path(__file__).with_name("luma-profile.local.json"))
 LISTENER_PROFILES_PATH = PROFILE_PATH.with_name("listening-profiles.local.json")
+REPORTS_PATH = PROFILE_PATH.with_name("luma-reports.local.json")
+MAINTENANCE_PATH = PROFILE_PATH.with_name("luma-maintenance.local.json")
 DATABASE_URL = os.environ.get("LUMA_DATABASE_URL", "").strip()
 PROFILE_ID = os.environ.get("LUMA_PROFILE_ID", "default").strip() or "default"
 PROFILE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 POSTGRES_SCHEMA_PATH = Path(__file__).with_name("postgres-schema.sql")
 PROFILE_KEYS = {
-    "liked", "likedTracks", "current", "volume", "listeningHistory",
+    "liked", "likedTracks", "removedLikedIds", "likedChanges", "current", "volume", "listeningHistory",
     "playbackHistory", "historyCursor", "playlists", "profileName",
     "profileEmail", "profileAvatar", "googleEmail", "googleName",
-    "profileAccent", "notificationsRead", "upNext", "darkMode",
+    "profileAccent", "notificationsRead", "upNext", "darkMode", "publicProfileEnabled",
 }
 PROFILE_MAX_BYTES = 1024 * 1024
+MAX_LISTENING_PLAY_COUNT = 10_000
+CORRUPTED_PLAY_COUNT_THRESHOLD = 10_000
+REPORT_MAX_REQUEST_BYTES = 512 * 1024
 GOOGLE_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 GOOGLE_SESSION_COOKIE = "luma-session"
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -67,6 +74,9 @@ def origin_allowed(origin: str | None) -> bool:
 RESOLVE_TTL_SECONDS = 20 * 60
 SEARCH_LIMIT = 18
 SEARCH_CACHE_SECONDS = 15 * 60
+RECOMMENDATION_POOL_LIMIT = 120
+RECOMMENDATION_MIX_LIMIT = 30
+RECOMMENDATION_CACHE_SECONDS = 15 * 60
 MAX_CACHE_ITEMS = 256
 MAX_REQUESTS_PER_MINUTE = 180
 ARTWORK_MAX_REQUESTS_PER_MINUTE = 600
@@ -114,11 +124,23 @@ NOISY_LABELS = re.compile(
 
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _search_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_suggestion_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_recommendation_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_recommendation_locks: dict[str, threading.Lock] = {}
 _lyrics_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _catalog_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _artist_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _artist_search_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_album_audio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_album_audio_inflight: dict[str, Future[list[dict[str, Any]]]] = {}
+_artist_audio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_artist_audio_inflight: dict[str, Future[list[dict[str, Any]]]] = {}
+_fallback_audio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_search_audio_fallbacks: dict[str, tuple[float, dict[str, Any], list[str]]] = {}
+_search_audio_fallback_inflight: dict[str, Future[dict[str, Any] | None]] = {}
+_album_track_audio_fallbacks: dict[str, tuple[float, dict[str, Any]]] = {}
 _search_inflight: dict[str, Future[dict[str, Any]]] = {}
+_suggestion_inflight: dict[str, Future[dict[str, Any]]] = {}
 _mood_categories_cache: tuple[float, list[dict[str, str]]] | None = None
 _mood_playlists_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _rate_hits: dict[str, list[float]] = {}
@@ -126,9 +148,13 @@ _cache_lock = threading.Lock()
 _rate_lock = threading.Lock()
 _resolve_locks: dict[str, threading.Lock] = {}
 _profile_lock = threading.RLock()
+_maintenance_lock = threading.RLock()
 _database_lock = threading.Lock()
+_report_rate_hits: dict[str, list[float]] = {}
 _database_ready = False
+_report_store = UserReportStore(REPORTS_PATH)
 _ytmusic = YTMusic()
+_audio_fallback_executor = ThreadPoolExecutor(max_workers=4)
 
 CATALOG_ROWS = (
     ("rock", "Rock essentials", "Guitars, anthems and alternative classics", "Smells Like Teen Spirit", "Nirvana"),
@@ -421,6 +447,66 @@ def best_thumbnail(entry: dict[str, Any]) -> str:
     return f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg"
 
 
+def remove_inherited_google_avatar(profile_id: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep a Google account photo from masquerading as every family member's photo.
+
+    Older clients sometimes copied the active listener's avatar onto the
+    Google-owned profile while merging libraries. If a secondary listener has
+    that exact same stored image, treat it as inherited and leave the listener
+    photo empty so their own initials/photo are shown instead.
+    """
+    profile_key = str(profile_id or "").strip()
+    avatar = payload.get("profileAvatar")
+    if not profile_key or not isinstance(avatar, str) or not avatar:
+        return payload
+
+    primary_id = ""
+    primary_avatar = ""
+    google_avatar = ""
+    if DATABASE_URL:
+        try:
+            ensure_database_profile_store()
+            import psycopg
+
+            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+                row = connection.execute(
+                    """
+                    SELECT a.profile_id::text, a.avatar_url, COALESCE(p.avatar_id, '')
+                    FROM luma_google_accounts a
+                    LEFT JOIN luma_google_household_members h ON h.google_sub = a.google_sub
+                    LEFT JOIN listening_profiles p ON p.id = a.profile_id
+                    WHERE h.profile_id::text = %s OR a.profile_id::text = %s
+                    LIMIT 1
+                    """,
+                    (profile_key, profile_key),
+                ).fetchone()
+            if row:
+                primary_id, google_avatar, primary_avatar = (str(value or "") for value in row)
+        except Exception as error:
+            print(f"[luma-audio] Could not check listener avatar ownership: {error}")
+            return payload
+    else:
+        accounts_path = PROFILE_PATH.with_name("google-accounts.local.json")
+        try:
+            accounts = json.loads(accounts_path.read_text(encoding="utf-8")) if accounts_path.exists() else []
+            account = next((item for item in accounts if isinstance(item, dict) and (
+                str(item.get("profileId") or "") == profile_key
+                or profile_key in [str(value) for value in item.get("profileIds", [])]
+            )), None)
+            if account:
+                primary_id = str(account.get("profileId") or "")
+                google_avatar = str(account.get("picture") or "")
+                records = json.loads(LISTENER_PROFILES_PATH.read_text(encoding="utf-8")) if LISTENER_PROFILES_PATH.exists() else []
+                primary = next((item for item in records if isinstance(item, dict) and str(item.get("id") or "") == primary_id), None)
+                primary_avatar = str((primary or {}).get("avatarDataUrl") or "")
+        except (OSError, json.JSONDecodeError, TypeError):
+            return payload
+
+    if primary_id and profile_key != primary_id and avatar in {value for value in (primary_avatar, google_avatar) if value}:
+        return {**payload, "profileAvatar": ""}
+    return payload
+
+
 def read_profile(profile_id: str = PROFILE_ID) -> dict[str, Any]:
     if DATABASE_URL:
         try:
@@ -435,7 +521,8 @@ def read_profile(profile_id: str = PROFILE_ID) -> dict[str, Any]:
             if not row:
                 return {}
             payload = json.loads(str(row[0]))
-            return {key: value for key, value in payload.items() if key in PROFILE_KEYS}
+            normalized = normalize_saved_profile_payload({key: value for key, value in payload.items() if key in PROFILE_KEYS})
+            return remove_inherited_google_avatar(profile_id, normalized)
         except Exception as error:
             print(f"[luma-audio] Could not read PostgreSQL profile: {error}")
             return {}
@@ -447,22 +534,94 @@ def read_profile(profile_id: str = PROFILE_ID) -> dict[str, Any]:
             payload = json.loads(profile_path.read_text(encoding="utf-8"))
             if not isinstance(payload, dict):
                 return {}
-            return {key: value for key, value in payload.items() if key in PROFILE_KEYS}
+            normalized = normalize_saved_profile_payload({key: value for key, value in payload.items() if key in PROFILE_KEYS})
+            return remove_inherited_google_avatar(profile_id, normalized)
         except (OSError, json.JSONDecodeError):
             return {}
 
 
+def merge_profile_likes(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge favorite-song edits from devices without dropping concurrent likes."""
+    merged = {**existing, **incoming}
+    changes: dict[str, dict[str, Any]] = {}
+    for source in (existing.get("likedChanges"), incoming.get("likedChanges")):
+        if not isinstance(source, dict):
+            continue
+        for track_id, change in source.items():
+            if not isinstance(track_id, str) or not track_id or not isinstance(change, dict):
+                continue
+            if not isinstance(change.get("liked"), bool):
+                continue
+            try:
+                updated_at = int(change.get("updatedAt") or 0)
+            except (TypeError, ValueError):
+                continue
+            previous = changes.get(track_id)
+            if previous is None or updated_at >= int(previous["updatedAt"]):
+                changes[track_id] = {"liked": change["liked"], "updatedAt": updated_at}
+
+    removed_ids: list[str] = []
+    for source in (existing.get("removedLikedIds"), incoming.get("removedLikedIds")):
+        if isinstance(source, list):
+            removed_ids.extend(item for item in source if isinstance(item, str) and item)
+    removed_ids = list(dict.fromkeys(item for item in removed_ids if changes.get(item, {}).get("liked") is not True))
+    removed = set(removed_ids)
+
+    tracks_by_id: dict[str, dict[str, Any]] = {}
+    for source in (incoming.get("likedTracks"), existing.get("likedTracks")):
+        if not isinstance(source, list):
+            continue
+        for track in source:
+            track_id = profile_track_id(track)
+            if track_id and isinstance(track, dict) and not track.get("localUrl"):
+                tracks_by_id.setdefault(track_id, track)
+
+    liked_ids: list[str] = []
+    for source in (incoming.get("liked"), existing.get("liked")):
+        if isinstance(source, list):
+            liked_ids.extend(item for item in source if isinstance(item, str) and item)
+    liked_ids.extend(tracks_by_id)
+    liked_ids.extend(track_id for track_id, change in changes.items() if change["liked"])
+    liked_ids = list(dict.fromkeys(
+        track_id for track_id in liked_ids
+        if track_id not in removed and changes.get(track_id, {}).get("liked") is not False
+    ))
+    liked_set = set(liked_ids)
+    merged_tracks = [track for track_id, track in tracks_by_id.items() if track_id in liked_set]
+
+    merged["liked"] = liked_ids
+    merged["likedTracks"] = merged_tracks
+    merged["likedChanges"] = changes
+    merged["removedLikedIds"] = removed_ids
+    return merged
+
+
 def write_profile(payload: dict[str, Any], profile_id: str = PROFILE_ID) -> None:
     clean = {key: value for key, value in payload.items() if key in PROFILE_KEYS}
-    encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > PROFILE_MAX_BYTES:
-        raise ValueError("Profile is too large")
+    clean = normalize_saved_profile_payload(clean)
+    clean = remove_inherited_google_avatar(profile_id, clean)
     if DATABASE_URL:
         try:
             ensure_database_profile_store()
             import psycopg
 
             with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+                # Serialize read/merge/write per listener. Otherwise two devices
+                # can both read an old likes list and the later POST wins.
+                connection.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"luma-library:{profile_id}",),
+                )
+                row = connection.execute(
+                    "SELECT payload::text FROM luma_profiles WHERE profile_id = %s",
+                    (profile_id,),
+                ).fetchone()
+                existing = json.loads(str(row[0])) if row else {}
+                clean = merge_profile_likes(existing if isinstance(existing, dict) else {}, clean)
+                clean = normalize_saved_profile_payload(clean)
+                encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if len(encoded) > PROFILE_MAX_BYTES:
+                    raise ValueError("Profile is too large")
                 connection.execute(
                     """
                     INSERT INTO luma_profiles (profile_id, payload, updated_at)
@@ -492,6 +651,19 @@ def write_profile(payload: dict[str, Any], profile_id: str = PROFILE_ID) -> None
     temp_path = profile_path.with_suffix(profile_path.suffix + ".tmp")
     with _profile_lock:
         profile_path.parent.mkdir(parents=True, exist_ok=True)
+        existing: dict[str, Any] = {}
+        try:
+            if profile_path.exists() and profile_path.stat().st_size <= PROFILE_MAX_BYTES:
+                loaded = json.loads(profile_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+        except (OSError, json.JSONDecodeError):
+            pass
+        clean = merge_profile_likes(existing, clean)
+        clean = normalize_saved_profile_payload(clean)
+        encoded = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(encoded) > PROFILE_MAX_BYTES:
+            raise ValueError("Profile is too large")
         temp_path.write_bytes(encoded)
         temp_path.replace(profile_path)
 
@@ -845,28 +1017,42 @@ def read_listener_profiles(registration_ip: Any = "", registration_device_id: An
             if device_id:
                 rows = connection.execute(
                     """
-                    SELECT p.id::text, p.display_name, p.avatar_id,
+                    SELECT p.id::text, p.display_name,
+                        CASE WHEN p.id::text <> a.profile_id::text
+                                  AND p.avatar_id <> ''
+                                  AND (p.avatar_id = primary_profile.avatar_id OR p.avatar_id = a.avatar_url)
+                             THEN '' ELSE p.avatar_id END,
                         (extract(epoch FROM p.created_at) * 1000)::bigint,
                         EXISTS (SELECT 1 FROM luma_google_household_members h WHERE h.profile_id = p.id AND h.google_sub = %s)
                     FROM listening_profiles p
+                    LEFT JOIN luma_google_household_members family ON family.profile_id = p.id AND family.google_sub = %s
+                    LEFT JOIN luma_google_accounts a ON a.google_sub = family.google_sub
+                    LEFT JOIN listening_profiles primary_profile ON primary_profile.id = a.profile_id
                     WHERE p.registration_device_id = %s
                        OR p.id IN (SELECT profile_id FROM luma_google_household_members WHERE google_sub = %s)
                     ORDER BY p.created_at, p.display_name
                     """,
-                    (linked_google_sub, device_id, linked_google_sub),
+                    (linked_google_sub, linked_google_sub, device_id, linked_google_sub),
                 ).fetchall()
             else:
                 rows = connection.execute(
                     """
-                    SELECT p.id::text, p.display_name, p.avatar_id,
+                    SELECT p.id::text, p.display_name,
+                        CASE WHEN p.id::text <> a.profile_id::text
+                                  AND p.avatar_id <> ''
+                                  AND (p.avatar_id = primary_profile.avatar_id OR p.avatar_id = a.avatar_url)
+                             THEN '' ELSE p.avatar_id END,
                         (extract(epoch FROM p.created_at) * 1000)::bigint,
                         EXISTS (SELECT 1 FROM luma_google_household_members h WHERE h.profile_id = p.id AND h.google_sub = %s)
                     FROM listening_profiles p
+                    LEFT JOIN luma_google_household_members family ON family.profile_id = p.id AND family.google_sub = %s
+                    LEFT JOIN luma_google_accounts a ON a.google_sub = family.google_sub
+                    LEFT JOIN listening_profiles primary_profile ON primary_profile.id = a.profile_id
                     WHERE (p.registration_ip = %s AND p.registration_device_id = '')
                        OR p.id IN (SELECT profile_id FROM luma_google_household_members WHERE google_sub = %s)
                     ORDER BY p.created_at, p.display_name
                     """,
-                    (linked_google_sub, ip_value, linked_google_sub),
+                    (linked_google_sub, linked_google_sub, ip_value, linked_google_sub),
                 ).fetchall()
         return [public_listener_profile(row) for row in rows]
 
@@ -888,8 +1074,22 @@ def read_listener_profiles(registration_ip: Any = "", registration_device_id: An
                     temp_path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
                     temp_path.replace(LISTENER_PROFILES_PATH)
             family_profile_ids = google_account_profile_ids(linked_google_sub)
+            primary_profile_id = ""
+            primary_avatar = ""
+            google_avatar = ""
+            accounts_path = PROFILE_PATH.with_name("google-accounts.local.json")
+            try:
+                accounts = json.loads(accounts_path.read_text(encoding="utf-8")) if accounts_path.exists() else []
+                account = next((item for item in accounts if isinstance(item, dict) and item.get("sub") == linked_google_sub), None)
+                if account:
+                    primary_profile_id = str(account.get("profileId") or "")
+                    google_avatar = str(account.get("picture") or "")
+                    primary = next((item for item in records if isinstance(item, dict) and str(item.get("id") or "") == primary_profile_id), None)
+                    primary_avatar = str((primary or {}).get("avatarDataUrl") or "")
+            except (OSError, json.JSONDecodeError, TypeError):
+                pass
             return [
-                {"id": str(item["id"]), "name": str(item["name"]), "avatarDataUrl": str(item.get("avatarDataUrl") or ""), "createdAt": int(item.get("createdAt") or 0), "familySynced": str(item["id"]) in family_profile_ids}
+                {"id": str(item["id"]), "name": str(item["name"]), "avatarDataUrl": "" if str(item["id"]) != primary_profile_id and str(item.get("avatarDataUrl") or "") in {value for value in (primary_avatar, google_avatar) if value} else str(item.get("avatarDataUrl") or ""), "createdAt": int(item.get("createdAt") or 0), "familySynced": str(item["id"]) in family_profile_ids}
                 for item in records
                 if isinstance(item, dict) and item.get("id") and item.get("name")
                 and (
@@ -958,7 +1158,16 @@ def write_listener_profile(profile_id: Any, display_name: Any, avatar_id: Any, r
                 (google_identity["sub"],),
             ).fetchone() if google_identity else None
             linked_google_profile = str(linked_account[0]) if linked_account else ""
-            if linked_google_profile and linked_google_profile != canonical_id and not join_google_group:
+            current_membership = connection.execute(
+                "SELECT google_sub FROM luma_google_household_members WHERE profile_id = %s::uuid",
+                (canonical_id,),
+            ).fetchone()
+            already_in_google_group = bool(
+                google_identity
+                and current_membership
+                and str(current_membership[0]) == google_identity["sub"]
+            )
+            if linked_google_profile and linked_google_profile != canonical_id and not join_google_group and not already_in_google_group:
                 raise GoogleAccountProfileConflict(linked_google_profile)
             other_account = connection.execute(
                 """
@@ -974,10 +1183,6 @@ def write_listener_profile(profile_id: Any, display_name: Any, avatar_id: Any, r
             ).fetchone() if google_identity else None
             if other_account:
                 raise GoogleIdentityVerificationError(409, "This listener is already linked to a different Google account. Keep each account on its own listener profile.")
-            current_membership = connection.execute(
-                "SELECT google_sub FROM luma_google_household_members WHERE profile_id = %s::uuid",
-                (canonical_id,),
-            ).fetchone()
             if google_identity and current_membership and str(current_membership[0]) != google_identity["sub"]:
                 raise GoogleIdentityVerificationError(409, "This listener belongs to a different Google family.")
             google_owns_profile = linked_google_profile == canonical_id or bool(current_membership and str(current_membership[0]) == (google_identity or {}).get("sub"))
@@ -1083,8 +1288,6 @@ def write_listener_profile(profile_id: Any, display_name: Any, avatar_id: Any, r
         existing_record = next((item for item in records if isinstance(item, dict) and item.get("id") == canonical_id), None)
         existing_device_id = canonical_registration_device_id((existing_record or {}).get("registrationDeviceId"))
         linked_google_profile = google_account_profile_id(google_identity["sub"]) if google_identity else ""
-        if linked_google_profile and linked_google_profile != canonical_id and not join_google_group:
-            raise GoogleAccountProfileConflict(linked_google_profile)
         current_account: dict[str, Any] | None = None
         if google_identity:
             accounts_path = PROFILE_PATH.with_name("google-accounts.local.json")
@@ -1095,12 +1298,16 @@ def write_listener_profile(profile_id: Any, display_name: Any, avatar_id: Any, r
             if any(isinstance(item, dict) and (item.get("profileId") == canonical_id or canonical_id in (item.get("profileIds") or [])) and item.get("sub") != google_identity["sub"] for item in accounts):
                 raise GoogleIdentityVerificationError(409, "This listener is already linked to a different Google account. Keep each account on its own listener profile.")
             current_account = next((item for item in accounts if isinstance(item, dict) and item.get("sub") == google_identity["sub"]), None)
-            group_ids = set((current_account or {}).get("profileIds") or [])
-            if current_account and current_account.get("profileId"):
-                group_ids.add(str(current_account["profileId"]))
+        google_profile_ids = set((current_account or {}).get("profileIds") or [])
+        if current_account and current_account.get("profileId"):
+            google_profile_ids.add(str(current_account["profileId"]))
+        if linked_google_profile and linked_google_profile != canonical_id and not join_google_group and canonical_id not in google_profile_ids:
+            raise GoogleAccountProfileConflict(linked_google_profile)
+        if google_identity:
+            group_ids = google_profile_ids
             if join_google_group and canonical_id not in group_ids and len(group_ids) >= MAX_LISTENER_PROFILES:
                 raise ListenerProfileLimitError("This Google family already has 7 profiles.")
-        google_owns_profile = linked_google_profile == canonical_id or bool(google_identity and canonical_id in set((current_account or {}).get("profileIds") or []))
+        google_owns_profile = linked_google_profile == canonical_id or bool(google_identity and canonical_id in google_profile_ids)
         if existing_record and device_id and existing_device_id != device_id and not google_owns_profile:
             raise ListenerProfileDeviceConflict("This profile belongs to another device. A separate profile was created for this device.")
         if existing_record and not device_id and existing_device_id and not google_owns_profile:
@@ -1178,12 +1385,18 @@ def clean_public_track(value: Any) -> dict[str, Any] | None:
 
 
 def public_playlist_view(row: Any, include_tracks: bool = False) -> dict[str, Any]:
+    try:
+        owner_avatar = clean_public_image(row[8] or "") if len(row) > 8 else ""
+    except ValueError:
+        owner_avatar = ""
     result = {
         "id": str(row[0]),
         "name": str(row[1]),
         "description": str(row[2] or ""),
         "coverUrl": str(row[3] or ""),
         "ownerName": str(row[4] or "Luma listener"),
+        "ownerAvatarUrl": owner_avatar,
+        "ownerProfileId": str(row[9] or "") if len(row) > 9 else "",
         "trackCount": int(row[5] or 0),
         "publishedAt": int(row[6] or 0),
     }
@@ -1206,18 +1419,36 @@ def read_public_playlists(playlist_id: Any = "") -> list[dict[str, Any]] | dict[
             if canonical_id:
                 row = connection.execute(
                     """
-                    SELECT playlist_id, name, description, cover_url, owner_name,
-                        jsonb_array_length(tracks), (extract(epoch FROM published_at) * 1000)::bigint, tracks
-                    FROM luma_public_playlists WHERE playlist_id = %s
+                    SELECT pp.playlist_id, pp.name, pp.description, pp.cover_url,
+                        COALESCE(NULLIF(lp.display_name, ''), pp.owner_name),
+                        jsonb_array_length(pp.tracks), (extract(epoch FROM pp.published_at) * 1000)::bigint,
+                        pp.tracks, COALESCE(NULLIF(lp.avatar_id, ''), google_avatar.avatar_url, ''), pp.profile_id::text
+                    FROM luma_public_playlists pp
+                    LEFT JOIN listening_profiles lp ON lp.id::text = pp.profile_id
+                    LEFT JOIN LATERAL (
+                        SELECT ga.avatar_url FROM luma_google_household_members gh
+                        JOIN luma_google_accounts ga ON ga.google_sub = gh.google_sub
+                        WHERE gh.profile_id::text = pp.profile_id ORDER BY gh.created_at LIMIT 1
+                    ) google_avatar ON TRUE
+                    WHERE pp.playlist_id = %s
                     """,
                     (canonical_id,),
                 ).fetchone()
                 return public_playlist_view(row, True) if row else None
             rows = connection.execute(
                 """
-                SELECT playlist_id, name, description, cover_url, owner_name,
-                    jsonb_array_length(tracks), (extract(epoch FROM published_at) * 1000)::bigint
-                FROM luma_public_playlists ORDER BY published_at DESC LIMIT 80
+                SELECT pp.playlist_id, pp.name, pp.description, pp.cover_url,
+                    COALESCE(NULLIF(lp.display_name, ''), pp.owner_name),
+                    jsonb_array_length(pp.tracks), (extract(epoch FROM pp.published_at) * 1000)::bigint,
+                    NULL::jsonb, COALESCE(NULLIF(lp.avatar_id, ''), google_avatar.avatar_url, ''), pp.profile_id::text
+                FROM luma_public_playlists pp
+                LEFT JOIN listening_profiles lp ON lp.id::text = pp.profile_id
+                LEFT JOIN LATERAL (
+                    SELECT ga.avatar_url FROM luma_google_household_members gh
+                    JOIN luma_google_accounts ga ON ga.google_sub = gh.google_sub
+                    WHERE gh.profile_id::text = pp.profile_id ORDER BY gh.created_at LIMIT 1
+                ) google_avatar ON TRUE
+                ORDER BY pp.published_at DESC LIMIT 80
                 """
             ).fetchall()
         return [public_playlist_view(row) for row in rows]
@@ -1227,11 +1458,104 @@ def read_public_playlists(playlist_id: Any = "") -> list[dict[str, Any]] | dict[
         records = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
         if not isinstance(records, list):
             records = []
+        def local_view(item: dict[str, Any]) -> dict[str, Any]:
+            profile_id = str(item.get("profileId") or "")
+            profile = read_profile(profile_id) if profile_id else {}
+            try:
+                avatar = clean_public_image(profile.get("profileAvatar") or "")
+            except ValueError:
+                avatar = ""
+            return {
+                "id": str(item.get("id") or ""),
+                "name": str(item.get("name") or ""),
+                "description": str(item.get("description") or ""),
+                "coverUrl": str(item.get("coverUrl") or ""),
+                "ownerName": str(profile.get("profileName") or item.get("ownerName") or "Luma listener"),
+                "ownerAvatarUrl": avatar,
+                "ownerProfileId": profile_id,
+                "trackCount": int(item.get("trackCount") or len(item.get("tracks") or [])),
+                "publishedAt": int(item.get("publishedAt") or 0),
+                **({"tracks": item.get("tracks", [])} if isinstance(item.get("tracks"), list) else {}),
+            }
         if canonical_id:
-            return next((item for item in records if isinstance(item, dict) and item.get("id") == canonical_id), None)
-        return sorted(records, key=lambda item: int(item.get("publishedAt") or 0), reverse=True)[:80]
+            item = next((item for item in records if isinstance(item, dict) and item.get("id") == canonical_id), None)
+            return local_view(item) if item else None
+        return [local_view(item) for item in sorted(records, key=lambda item: int(item.get("publishedAt") or 0), reverse=True)[:80] if isinstance(item, dict)]
     except (OSError, json.JSONDecodeError, TypeError):
         return [] if not canonical_id else None
+
+
+def public_profile_stats(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    history = payload.get("listeningHistory") if isinstance(payload.get("listeningHistory"), list) else []
+    songs: dict[str, dict[str, Any]] = {}
+    artists: dict[str, dict[str, Any]] = {}
+    albums: dict[str, dict[str, Any]] = {}
+    for record in history:
+        if not isinstance(record, dict) or not isinstance(record.get("track"), dict):
+            continue
+        try:
+            track = clean_public_track(record["track"])
+        except ValueError:
+            continue
+        if not track:
+            continue
+        try:
+            plays = max(0, min(1_000_000, int(record.get("plays") or 0)))
+        except (TypeError, ValueError):
+            plays = 0
+        if not plays:
+            continue
+        video_id = track["videoId"]
+        song = songs.setdefault(video_id, {**track, "plays": 0})
+        song["plays"] += plays
+        artist_name = track["artist"].strip()
+        if artist_name:
+            artist_key = artist_name.casefold()
+            artist = artists.setdefault(artist_key, {"name": artist_name, "cover": track["cover"], "plays": 0})
+            artist["plays"] += plays
+        album_name = track["album"].strip()
+        if album_name and album_name.casefold() != "single":
+            album_key = f"{album_name.casefold()}|{track['artist'].casefold()}"
+            album = albums.setdefault(album_key, {"name": album_name, "artist": track["artist"], "cover": track["cover"], "plays": 0})
+            album["plays"] += plays
+    sort_by_plays = lambda item: (-item["plays"], item.get("title", item.get("name", "")).casefold())
+    return {
+        "topSongs": sorted(songs.values(), key=sort_by_plays)[:5],
+        "topArtists": sorted(artists.values(), key=sort_by_plays)[:5],
+        "topAlbums": sorted(albums.values(), key=sort_by_plays)[:5],
+    }
+
+
+def read_public_listener_profile(profile_id: Any) -> dict[str, Any] | None:
+    try:
+        canonical_id = canonical_listener_id(profile_id)
+    except ValueError:
+        return None
+    payload = read_profile(canonical_id)
+    if not payload:
+        return None
+    try:
+        avatar = clean_public_image(payload.get("profileAvatar") or "")
+    except ValueError:
+        avatar = ""
+    shares_stats = payload.get("publicProfileEnabled") is True
+    public_items = read_public_playlists()
+    owned_playlists = [item for item in public_items if item.get("ownerProfileId") == canonical_id] if isinstance(public_items, list) else []
+    if not shares_stats and not owned_playlists:
+        return None
+    profile = {
+        "id": canonical_id,
+        "displayName": str(payload.get("profileName") or "Luma listener")[:60],
+        "avatarUrl": avatar,
+        "sharesListeningStats": shares_stats,
+        "publicPlaylists": owned_playlists,
+        "topSongs": [],
+        "topArtists": [],
+        "topAlbums": [],
+    }
+    if shares_stats:
+        profile.update(public_profile_stats(payload))
+    return profile
 
 
 def write_public_playlist(profile_id: Any, payload: Any, owner_name: Any) -> dict[str, Any]:
@@ -1278,7 +1602,8 @@ def write_public_playlist(profile_id: Any, payload: Any, owner_name: Any) -> dic
                     updated_at = now()
                 WHERE luma_public_playlists.profile_id = EXCLUDED.profile_id
                 RETURNING playlist_id, name, description, cover_url, owner_name,
-                    jsonb_array_length(tracks), (extract(epoch FROM published_at) * 1000)::bigint, tracks
+                    jsonb_array_length(tracks), (extract(epoch FROM published_at) * 1000)::bigint,
+                    tracks, ''::text, profile_id::text
                 """,
                 (playlist_id, canonical_id, safe_owner, name, description, cover_url, json.dumps(tracks, ensure_ascii=False)),
             ).fetchone()
@@ -1303,7 +1628,17 @@ def write_public_playlist(profile_id: Any, payload: Any, owner_name: Any) -> dic
         temp_path = path.with_suffix(path.suffix + ".tmp")
         temp_path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
         temp_path.replace(path)
-        return {key: value for key, value in item.items() if key != "profileId"}
+        profile = read_profile(canonical_id)
+        try:
+            owner_avatar = clean_public_image(profile.get("profileAvatar") or "")
+        except ValueError:
+            owner_avatar = ""
+        return {
+            **{key: value for key, value in item.items() if key != "profileId"},
+            "ownerName": str(profile.get("profileName") or safe_owner),
+            "ownerAvatarUrl": owner_avatar,
+            "ownerProfileId": canonical_id,
+        }
 
 
 def delete_public_playlist(profile_id: Any, playlist_id: Any) -> bool:
@@ -1500,6 +1835,68 @@ def as_database_integer(value: Any, default: int = 0) -> int:
         return default
 
 
+def normalize_saved_profile_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Bound and deduplicate data before it reaches JSONB or relational tables."""
+    clean = dict(payload)
+    playback_counts: dict[str, int] = {}
+    playback = clean.get("playbackHistory")
+    if isinstance(playback, list):
+        for track in playback:
+            track_id = profile_track_id(track)
+            if track_id:
+                playback_counts[track_id] = playback_counts.get(track_id, 0) + 1
+    history = clean.get("listeningHistory")
+    if isinstance(history, list):
+        normalized_history: dict[str, dict[str, Any]] = {}
+        for item in history:
+            if not isinstance(item, dict) or not isinstance(item.get("track"), dict):
+                continue
+            track_id = profile_track_id(item["track"])
+            if not track_id:
+                continue
+            plays = max(0, as_database_integer(item.get("plays")))
+            if plays > CORRUPTED_PLAY_COUNT_THRESHOLD:
+                plays = max(1, min(50, playback_counts.get(track_id, 0) or 1))
+            else:
+                plays = min(MAX_LISTENING_PLAY_COUNT, plays)
+            last_played = max(0, as_database_integer(item.get("lastPlayed")))
+            current = normalized_history.get(track_id)
+            if current:
+                current["plays"] = max(current["plays"], plays)
+                current["lastPlayed"] = max(current["lastPlayed"], last_played)
+                if len(json.dumps(item.get("track", {}), ensure_ascii=False)) > len(json.dumps(current.get("track", {}), ensure_ascii=False)):
+                    current["track"] = item["track"]
+            else:
+                normalized_history[track_id] = {**item, "plays": plays, "lastPlayed": last_played}
+        clean["listeningHistory"] = sorted(
+            normalized_history.values(), key=lambda item: item["lastPlayed"], reverse=True
+        )[:60]
+
+    playlists = clean.get("playlists")
+    if isinstance(playlists, list):
+        normalized_playlists: list[dict[str, Any]] = []
+        seen_playlist_ids: set[str] = set()
+        for playlist in playlists:
+            if not isinstance(playlist, dict):
+                continue
+            playlist_id = str(playlist.get("id") or "").strip()[:128]
+            name = str(playlist.get("name") or "").strip()[:120]
+            if not playlist_id or not name or playlist_id in seen_playlist_ids:
+                continue
+            seen_playlist_ids.add(playlist_id)
+            tracks = playlist.get("tracks") if isinstance(playlist.get("tracks"), list) else []
+            unique_tracks: list[dict[str, Any]] = []
+            seen_track_ids: set[str] = set()
+            for track in tracks:
+                track_id = profile_track_id(track)
+                if track_id and track_id not in seen_track_ids:
+                    seen_track_ids.add(track_id)
+                    unique_tracks.append(track)
+            normalized_playlists.append({**playlist, "id": playlist_id, "name": name, "tracks": unique_tracks})
+        clean["playlists"] = normalized_playlists
+    return clean
+
+
 def upsert_profile_track(connection: Any, track: dict[str, Any]) -> str | None:
     video_id = profile_track_id(track)
     if not video_id:
@@ -1545,6 +1942,7 @@ def ensure_track_reference(connection: Any, value: Any) -> str | None:
 
 def synchronize_profile_tables(connection: Any, profile_id: str, payload: dict[str, Any]) -> None:
     """Mirror Luma's current profile document into queryable library tables."""
+    payload = normalize_saved_profile_payload(payload)
     tracks_by_id: dict[str, dict[str, Any]] = {}
 
     def collect(track: Any) -> str | None:
@@ -1576,10 +1974,13 @@ def synchronize_profile_tables(connection: Any, profile_id: str, payload: dict[s
     for track in tracks_by_id.values():
         upsert_profile_track(connection, track)
 
-    liked_values = payload.get("liked") if isinstance(payload.get("liked"), list) else []
-    liked_ids = [ensure_track_reference(connection, value) for value in liked_values if isinstance(value, str)]
-    liked_ids = [track_id for track_id in liked_ids if track_id]
-    if not liked_ids:
+    liked_values = payload.get("liked")
+    if isinstance(liked_values, list):
+        # An explicitly empty list means the listener removed every like. Do
+        # not repopulate it from likedTracks, which is only a legacy fallback.
+        liked_ids = [ensure_track_reference(connection, value) for value in liked_values if isinstance(value, str)]
+        liked_ids = [track_id for track_id in liked_ids if track_id]
+    else:
         liked_ids = [profile_track_id(track) for track in liked_tracks]
         liked_ids = [track_id for track_id in liked_ids if track_id]
 
@@ -1610,8 +2011,8 @@ def synchronize_profile_tables(connection: Any, profile_id: str, payload: dict[s
             track_id = profile_track_id(track)
             if track_id:
                 connection.execute(
-                    "INSERT INTO luma_playlist_tracks (playlist_id, video_id, position) VALUES (%s, %s, %s)",
-                    (playlist_id, track_id, position),
+                    "INSERT INTO luma_playlist_tracks (profile_id, playlist_id, video_id, position) VALUES (%s, %s, %s, %s)",
+                    (profile_id, playlist_id, track_id, position),
                 )
 
     connection.execute("DELETE FROM luma_listening_history WHERE profile_id = %s", (profile_id,))
@@ -1625,7 +2026,7 @@ def synchronize_profile_tables(connection: Any, profile_id: str, payload: dict[s
                 INSERT INTO luma_listening_history (profile_id, video_id, play_count, last_played_ms)
                 VALUES (%s, %s, %s, %s)
                 """,
-                (profile_id, track_id, max(0, as_database_integer(item.get("plays"))), as_database_integer(item.get("lastPlayed"))),
+                (profile_id, track_id, min(MAX_LISTENING_PLAY_COUNT, max(0, as_database_integer(item.get("plays")))), as_database_integer(item.get("lastPlayed"))),
             )
 
     connection.execute("DELETE FROM luma_playback_history WHERE profile_id = %s", (profile_id,))
@@ -1649,14 +2050,16 @@ def synchronize_profile_tables(connection: Any, profile_id: str, payload: dict[s
     connection.execute(
         """
         INSERT INTO luma_profile_settings (
-            profile_id, display_name, accent, volume, dark_mode, notifications_read, current_track_id, history_cursor, updated_at
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, now())
+            profile_id, display_name, accent, volume, dark_mode, notifications_read,
+            public_profile_enabled, current_track_id, history_cursor, updated_at
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, now())
         ON CONFLICT (profile_id) DO UPDATE SET
             display_name = EXCLUDED.display_name,
             accent = EXCLUDED.accent,
             volume = EXCLUDED.volume,
             dark_mode = EXCLUDED.dark_mode,
             notifications_read = EXCLUDED.notifications_read,
+            public_profile_enabled = EXCLUDED.public_profile_enabled,
             current_track_id = EXCLUDED.current_track_id,
             history_cursor = EXCLUDED.history_cursor,
             updated_at = now()
@@ -1668,6 +2071,7 @@ def synchronize_profile_tables(connection: Any, profile_id: str, payload: dict[s
             min(100, max(0, as_database_integer(payload.get("volume"), 68))),
             bool(payload.get("darkMode", True)),
             bool(payload.get("notificationsRead", False)),
+            bool(payload.get("publicProfileEnabled", False)),
             current_id,
             max(0, as_database_integer(payload.get("historyCursor"))),
         ),
@@ -1679,12 +2083,18 @@ def music_catalog_track(
     reason: str | None = None,
     album_only: bool = False,
     include_ranking_metadata: bool = False,
+    allow_music_video: bool = False,
 ) -> dict[str, Any] | None:
     video_id = str(entry.get("videoId") or entry.get("id") or "")
     raw_text = f"{entry.get('title') or ''} {entry.get('author') or ''}".casefold()
+    is_music_video = entry.get("videoType") in {
+        "MUSIC_VIDEO_TYPE_OMV",
+        "MUSIC_VIDEO_TYPE_UGC",
+    }
     if (
         not VIDEO_ID.fullmatch(video_id)
         or entry.get("isAvailable") is False
+        or (is_music_video and not allow_music_video)
         or (album_only and entry.get("videoType") != "MUSIC_VIDEO_TYPE_ATV")
         or any(term in raw_text for term in NON_MUSIC_TERMS)
     ):
@@ -1755,11 +2165,28 @@ def artist_catalog_tracks(
         except Exception as error:
             print(f"[luma-audio] artist song search unavailable: {error}")
 
+    has_music_videos = any(
+        isinstance(entry, dict) and entry.get("videoType") == "MUSIC_VIDEO_TYPE_OMV"
+        for entry in songs
+    )
+    audio_versions = artist_audio_tracks(artist_name) if has_music_videos else []
     tracks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for position, entry in enumerate(songs):
         if not isinstance(entry, dict):
             continue
+        video_fallback_ids: list[str] = []
+        if entry.get("videoType") == "MUSIC_VIDEO_TYPE_OMV":
+            audio_version = matching_album_audio_track(
+                entry,
+                audio_versions,
+                album_artist=artist_name,
+                album_id=str((entry.get("album") or {}).get("id") or "") if isinstance(entry.get("album"), dict) else "",
+                album_title=str((entry.get("album") or {}).get("name") or "") if isinstance(entry.get("album"), dict) else "",
+            )
+            if not audio_version:
+                continue
+            entry = audio_version
         is_prepared_track = bool(entry.get("videoId") and entry.get("artist") and ("durationSeconds" in entry or "_artist_credit_count" in entry))
         track = entry if is_prepared_track else music_catalog_track(entry, include_ranking_metadata=True)
         if not track or track["videoId"] in seen_ids or not artist_credit_matches(artist_name, track["artist"]):
@@ -1812,9 +2239,25 @@ def artist_top_tracks(
     tracks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     songs = (artist_data.get("songs") or {}).get("results") or []
+    has_music_videos = any(
+        isinstance(entry, dict) and entry.get("videoType") == "MUSIC_VIDEO_TYPE_OMV"
+        for entry in songs
+    )
+    audio_versions = artist_audio_tracks(artist_name) if has_music_videos else []
     for entry in songs:
         if not isinstance(entry, dict):
             continue
+        if entry.get("videoType") == "MUSIC_VIDEO_TYPE_OMV":
+            audio_version = matching_album_audio_track(
+                entry,
+                audio_versions,
+                album_artist=artist_name,
+                album_id=str((entry.get("album") or {}).get("id") or "") if isinstance(entry.get("album"), dict) else "",
+                album_title=str((entry.get("album") or {}).get("name") or "") if isinstance(entry.get("album"), dict) else "",
+            )
+            if not audio_version:
+                continue
+            entry = audio_version
         track = music_catalog_track(entry, include_ranking_metadata=include_ranking_metadata)
         if not track or track["videoId"] in seen_ids or not artist_credit_matches(artist_name, track["artist"]):
             continue
@@ -1971,6 +2414,74 @@ def music_score(entry: dict[str, Any], query: str) -> float:
     return score
 
 
+def fallback_audio_catalog_tracks(query: str) -> list[dict[str, Any]]:
+    """Return cached, catalog-confirmed audio candidates for YouTube fallbacks."""
+    cache_key = normalized_text(query)
+    with _cache_lock:
+        cached = _fallback_audio_cache.get(cache_key)
+        if cached and time.time() - cached[0] < SEARCH_CACHE_SECONDS:
+            return cached[1]
+    try:
+        entries = _ytmusic.search(query, filter="songs", limit=100)
+    except Exception as error:
+        print(f"[luma-audio] fallback audio catalog unavailable for {query!r}: {error}")
+        return []
+
+    tracks = [
+        track
+        for entry in entries
+        if isinstance(entry, dict)
+        and entry.get("videoType") == "MUSIC_VIDEO_TYPE_ATV"
+        and (track := music_catalog_track(entry))
+    ]
+    with _cache_lock:
+        _fallback_audio_cache[cache_key] = (time.time(), tracks)
+        if len(_fallback_audio_cache) > MAX_CACHE_ITEMS:
+            oldest = min(_fallback_audio_cache, key=lambda item: _fallback_audio_cache[item][0])
+            _fallback_audio_cache.pop(oldest, None)
+    return tracks
+
+
+def matching_fallback_audio_track(
+    entry: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    reason: str | None,
+) -> dict[str, Any] | None:
+    """Replace a YouTube video result only when its audio catalog match is exact."""
+    raw_title = str(entry.get("title") or "")
+    channel = str(entry.get("channel") or entry.get("uploader") or "YouTube Music")
+    title, artist = track_identity(raw_title, channel)
+    duration = duration_seconds(entry.get("duration"))
+    matching: list[tuple[int, int, dict[str, Any]]] = []
+    for position, candidate in enumerate(candidates):
+        if compact_text(title) != compact_text(candidate.get("title") or ""):
+            continue
+        if not artist_credit_matches(artist, str(candidate.get("artist") or "")):
+            continue
+        candidate_duration = duration_seconds(candidate.get("durationSeconds"))
+        if not duration or not candidate_duration:
+            continue
+        duration_distance = abs(candidate_duration - duration)
+        if duration_distance > 8:
+            continue
+        matching.append((duration_distance, position, candidate))
+    if not matching:
+        return None
+    matching.sort(key=lambda item: (item[0], item[1]))
+    audio_track = dict(matching[0][2])
+    audio_track["reason"] = reason
+    return audio_track
+
+
+def youtube_fallback_requests_version(query: str) -> bool:
+    version_terms = {
+        "acoustic", "cover", "demo", "edit", "extended", "instrumental",
+        "karaoke", "live", "loop", "mix", "remaster", "remastered",
+        "remix", "reverb", "slowed", "sped", "version",
+    }
+    return bool(set(normalized_text(query).split()) & version_terms)
+
+
 def search_youtube_fallback(
     query: str,
     limit: int = SEARCH_LIMIT,
@@ -1980,12 +2491,22 @@ def search_youtube_fallback(
 ) -> list[dict[str, Any]]:
     excluded = excluded or set()
     result_limit = max(8, min(80, result_limit if result_limit is not None else max(40, limit * 2)))
-    with yt_dlp.YoutubeDL(
-        ydl_options(extract_flat="in_playlist", playlistend=result_limit)
-    ) as ydl:
-        # Keep the user's exact wording intact. Appending "song official audio"
-        # can push remixes and fan-published versions below unrelated matches.
-        result = ydl.extract_info(f"ytsearch{result_limit}:{query}", download=False)
+
+    def search_youtube() -> dict[str, Any]:
+        with yt_dlp.YoutubeDL(
+            ydl_options(extract_flat="in_playlist", playlistend=result_limit)
+        ) as ydl:
+            # Keep the user's exact wording intact. Appending "song official audio"
+            # can push remixes and fan-published versions below unrelated matches.
+            return ydl.extract_info(f"ytsearch{result_limit}:{query}", download=False)
+
+    # The catalog lookup validates fallback IDs without adding its latency after
+    # the YouTube search. Both sources are independent, so fetch them together.
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        youtube_future = executor.submit(search_youtube)
+        audio_future = executor.submit(fallback_audio_catalog_tracks, query)
+        result = youtube_future.result()
+        audio_catalog = audio_future.result()
 
     candidates: list[tuple[float, int, dict[str, Any]]] = []
     for position, entry in enumerate(result.get("entries") or []):
@@ -2000,6 +2521,7 @@ def search_youtube_fallback(
     candidates.sort(key=lambda item: (-item[0], item[1]))
     tracks: list[dict[str, Any]] = []
     seen: dict[tuple[str, str], int] = {}
+    allow_unmatched_version = youtube_fallback_requests_version(query)
     for _, _, entry in candidates:
         video_id = str(entry.get("id") or "")
         duration = entry.get("duration")
@@ -2008,6 +2530,17 @@ def search_youtube_fallback(
             str(entry.get("channel") or entry.get("uploader") or "YouTube Music"),
         )
         channel = str(entry.get("channel") or entry.get("uploader") or "")
+        audio_track = matching_fallback_audio_track(entry, audio_catalog, reason)
+        if audio_track:
+            tracks.append(audio_track)
+            if len(tracks) >= limit:
+                break
+            continue
+        # For ordinary searches, do not surface an unverified YouTube video as
+        # a song. Keep a raw result only when the user explicitly asked for a
+        # version that may not exist in the audio catalog.
+        if not allow_unmatched_version:
+            continue
         identity = (title.casefold(), artist.casefold())
         if identity in seen:
             existing_index = seen[identity]
@@ -2061,12 +2594,14 @@ def search_music(
                     if str(entry.get("resultType") or "").casefold() == "song"
                 ]
                 has_exact_song_title = any(
-                    compact_text(str(entry.get("title") or "")) == compact_text(query)
+                    entry.get("videoType") != "MUSIC_VIDEO_TYPE_OMV"
+                    and compact_text(str(entry.get("title") or "")) == compact_text(query)
                     for entry in raw_results
                 )
                 query_words = set(normalized_text(query).split())
                 has_song_and_artist_match = any(
-                    (title_words := set(normalized_text(str(entry.get("title") or "")).split()))
+                    entry.get("videoType") != "MUSIC_VIDEO_TYPE_OMV"
+                    and (title_words := set(normalized_text(str(entry.get("title") or "")).split()))
                     and title_words.issubset(query_words)
                     and artist_query_match(query, ", ".join(
                         str(item.get("name") or "")
@@ -2473,6 +3008,7 @@ def _search_bundle_uncached(query: str, track_limit: int = 24, entity_limit: int
         normalized_text(item["title"]) != query_key,
         query_key not in normalized_text(item["title"]),
     ))
+    register_search_audio_fallbacks(tracks, albums, query)
     public_tracks = [
         {key: value for key, value in track.items() if not key.startswith("_")}
         for track in tracks
@@ -2487,6 +3023,162 @@ def _search_bundle_uncached(query: str, track_limit: int = 24, entity_limit: int
             "albums": len(albums) >= entity_limit,
         },
     }
+
+
+def search_suggestions(query: str) -> dict[str, Any]:
+    """Return a quick typeahead shelf from one mixed catalog request."""
+    key = normalized_text(query)
+    with _cache_lock:
+        now = time.time()
+        cached = _suggestion_cache.get(key)
+        if cached and now - cached[0] < SEARCH_CACHE_SECONDS:
+            return cached[1]
+        inflight = _suggestion_inflight.get(key)
+        owner = inflight is None
+        if owner:
+            inflight = Future()
+            _suggestion_inflight[key] = inflight
+
+    if not owner:
+        return inflight.result(timeout=20)
+
+    try:
+        raw_entries: list[dict[str, Any]] = []
+        for variant in search_query_variants(query):
+            raw_entries.extend(_ytmusic.search(variant, limit=24))
+
+        ranked_tracks: list[tuple[tuple[float, int], dict[str, Any]]] = []
+        artists: list[dict[str, Any]] = []
+        albums: list[dict[str, Any]] = []
+        seen_track_ids: set[str] = set()
+        seen_entities: set[tuple[str, str]] = set()
+        for position, entry in enumerate(raw_entries):
+            if not isinstance(entry, dict):
+                continue
+            track = music_catalog_track(entry, include_ranking_metadata=True)
+            if track and track["videoId"] not in seen_track_ids:
+                seen_track_ids.add(track["videoId"])
+                ranked_tracks.append((rank_catalog_track(track, query, position), track))
+
+            entity = entity_result(entry)
+            if not entity:
+                continue
+            match = max(
+                artist_query_match(query, entity["title"]),
+                token_coverage(query, f'{entity["title"]} {entity["artist"]}'),
+            )
+            if match < 0.45:
+                continue
+            identity = (entity["type"], compact_text(entity["title"]))
+            if identity in seen_entities:
+                continue
+            seen_entities.add(identity)
+            (artists if entity["type"] == "artist" else albums).append(entity)
+
+        ranked_tracks.sort(key=lambda item: item[0])
+        artist_names: list[str] = []
+        for artist in artists:
+            if is_artist_name_query(query, artist["title"]):
+                artist_names.append(artist["title"])
+        if not artist_names:
+            for entry in raw_entries:
+                credits = entry.get("artists") or []
+                for credit in credits:
+                    if not isinstance(credit, dict):
+                        continue
+                    name = clean_display_text(str(credit.get("name") or ""))
+                    if name and is_artist_name_query(query, name):
+                        artist_names.append(name)
+        requested_artist = next(iter(dict.fromkeys(artist_names)), "")
+        artist_tracks = []
+        if requested_artist:
+            credited_entries = [
+                entry for entry in raw_entries
+                if isinstance(entry, dict)
+                and str(entry.get("resultType") or "").casefold() == "song"
+                and entry.get("videoType") not in {"MUSIC_VIDEO_TYPE_OMV", "MUSIC_VIDEO_TYPE_UGC"}
+            ]
+            # Reuse the mixed response and the same solo/collaboration/remix
+            # ordering as full artist results. Typeahead never runs another
+            # upstream request just to rank an artist query.
+            artist_tracks = artist_catalog_tracks(
+                requested_artist,
+                credited_entries,
+                6,
+                include_search=False,
+            )
+
+        public_tracks: list[dict[str, Any]] = []
+        seen_track_credits: set[tuple[str, str]] = set()
+        selected_tracks = (
+            artist_tracks
+            if artist_tracks
+            else [track for _, track in ranked_tracks]
+        )
+        for track in selected_tracks:
+            identity = (compact_text(track["title"]), compact_text(track["artist"]))
+            if identity in seen_track_credits:
+                continue
+            seen_track_credits.add(identity)
+            public_tracks.append({key: value for key, value in track.items() if not key.startswith("_")})
+            if len(public_tracks) >= 6:
+                break
+
+        if requested_artist and artist_tracks:
+            matching_artist = next(
+                (item for item in artists if compact_text(item["title"]) == compact_text(requested_artist)),
+                None,
+            )
+            artists = [matching_artist] if matching_artist else [{
+                "type": "artist",
+                "id": "",
+                "title": requested_artist,
+                "artist": "",
+                "cover": artist_tracks[0].get("cover", ""),
+            }]
+            albums = [
+                album for album in albums
+                if artist_credit_matches(requested_artist, album.get("artist", ""))
+            ]
+
+        def entity_rank(entity: dict[str, Any]) -> tuple[float, int]:
+            return (
+                -max(
+                    artist_query_match(query, entity["title"]),
+                    token_coverage(query, f'{entity["title"]} {entity["artist"]}'),
+                ),
+                next(
+                    (index for index, item in enumerate(raw_entries) if item.get("browseId") == entity["id"] or item.get("channelId") == entity["id"]),
+                    len(raw_entries),
+                ),
+            )
+
+        artists.sort(key=entity_rank)
+        albums.sort(key=entity_rank)
+        payload = {
+            "tracks": public_tracks,
+            "artists": artists[:2],
+            "albums": albums[:2],
+            "hasMore": {
+                "tracks": len(ranked_tracks) > len(public_tracks),
+                "artists": len(artists) > 2,
+                "albums": len(albums) > 2,
+            },
+        }
+    except BaseException as error:
+        with _cache_lock:
+            _suggestion_inflight.pop(key, None)
+            inflight.set_exception(error)
+        raise
+
+    with _cache_lock:
+        _suggestion_cache[key] = (time.time(), payload)
+        if len(_suggestion_cache) > 128:
+            oldest = min(_suggestion_cache, key=lambda item: _suggestion_cache[item][0])
+            _suggestion_cache.pop(oldest, None)
+        _suggestion_inflight.pop(key, None)
+        inflight.set_result(payload)
+    return payload
 
 
 def search_bundle(query: str, track_limit: int = 24, entity_limit: int = 12) -> dict[str, Any]:
@@ -2713,19 +3405,70 @@ def album_release(browse_id: str) -> dict[str, Any]:
         if isinstance(item, dict) and item.get("name")
     )
     album_cover = best_thumbnail(album)
+    raw_tracks = [entry for entry in album.get("tracks") or [] if isinstance(entry, dict)]
+    video_tracks = [entry for entry in raw_tracks if entry.get("videoType") == "MUSIC_VIDEO_TYPE_OMV"]
+    audio_versions = album_audio_playlist_tracks(str(album.get("audioPlaylistId") or ""))
+    unmatched_video_tracks = [
+        entry for entry in video_tracks
+        if not matching_album_audio_track(
+            entry,
+            audio_versions,
+            album_artist=album_artist,
+            album_id=browse_id,
+            album_title=album_title,
+        )
+    ]
+    if unmatched_video_tracks and album_artist:
+        audio_versions.extend(artist_audio_tracks(album_artist))
+
     tracks = []
-    for entry in album.get("tracks") or []:
-        # get_album already gives us the canonical release tracklist. Some
-        # entries omit videoType even though they are proper album audio, so
-        # applying the recommendation-only ATV guard here would hide them.
-        track = music_catalog_track(entry)
+    for entry in raw_tracks:
+        # Keep the album's metadata and order. Replace only entries the catalog
+        # explicitly labels as music videos when an exact audio track exists.
+        track = music_catalog_track(
+            entry,
+            allow_music_video=entry.get("videoType") == "MUSIC_VIDEO_TYPE_OMV",
+        )
         if not track:
             continue
+        video_fallback_ids: list[str] = []
+        if entry.get("videoType") == "MUSIC_VIDEO_TYPE_OMV":
+            audio_version = matching_album_audio_track(
+                entry,
+                audio_versions,
+                album_artist=album_artist,
+                album_id=browse_id,
+                album_title=album_title,
+            )
+            # Never fall back to an official music video for an album song:
+            # its audio can differ from the recording used for lyrics/metadata.
+            if not audio_version:
+                continue
+            video_track = music_catalog_track(entry, allow_music_video=True)
+            audio_track = music_catalog_track(audio_version)
+            video_duration = duration_seconds(entry.get("duration_seconds") or entry.get("duration"))
+            audio_duration = duration_seconds(audio_version.get("duration_seconds") or audio_version.get("duration"))
+            if (
+                video_track
+                and audio_track
+                and compact_text(video_track["title"]) == compact_text(audio_track["title"])
+                and artist_credit_matches(album_artist, video_track["artist"])
+                and artist_credit_matches(album_artist, audio_track["artist"])
+                and video_duration > 0
+                and video_duration == audio_duration
+            ):
+                # Keep the official album video as a last-resort source only
+                # when its catalog identity and full duration match the audio
+                # track exactly. This handles audio entries YouTube blocks
+                # behind sign-in without swapping in a remix or edit.
+                video_fallback_ids = [str(video_track["videoId"])]
+            track["videoId"] = str(audio_version.get("videoId") or track["videoId"])
         track["album"] = album_title
         track["albumId"] = browse_id
         track["cover"] = album_cover
         if album_artist and track["artist"] == "YouTube Music":
             track["artist"] = album_artist
+        register_album_track_audio_fallback(track, video_fallback_ids)
         tracks.append(track)
     return {
         "id": browse_id,
@@ -2735,6 +3478,179 @@ def album_release(browse_id: str) -> dict[str, Any]:
         "year": str(album.get("year") or ""),
         "tracks": tracks,
     }
+
+
+def register_playback_audio_fallback_context(video_id: str, query: dict[str, list[str]]) -> None:
+    """Resolve album identity for a blocked track even when playback began from search or autoplay."""
+    title = (query.get("title") or [""])[0].strip()
+    artist = (query.get("artist") or [""])[0].strip()
+    album_id = (query.get("albumId") or [""])[0].strip()
+    if not title or not artist or len(title) > 160 or len(artist) > 160:
+        return
+    if album_id and (len(album_id) > 160 or not re.fullmatch(r"[A-Za-z0-9_-]+", album_id)):
+        album_id = ""
+
+    with _cache_lock:
+        existing = _album_track_audio_fallbacks.get(video_id)
+    if existing:
+        metadata = existing[1]
+        if (
+            compact_text(str(metadata.get("title") or "")) == compact_text(title)
+            and artist_credit_matches(artist, str(metadata.get("artist") or ""))
+            and (not album_id or album_id == str(metadata.get("albumId") or ""))
+        ):
+            return
+
+    if not album_id:
+        try:
+            entries = _ytmusic.search(f"{title} {artist}", filter="songs", limit=30)
+        except Exception as error:
+            print(f"[luma-audio] playback album lookup unavailable for {title!r}: {error}")
+            return
+        exact_matches: list[tuple[tuple[int, int, int], str]] = []
+        for position, entry in enumerate(entries if isinstance(entries, list) else []):
+            if not isinstance(entry, dict) or entry.get("videoType") != "MUSIC_VIDEO_TYPE_ATV":
+                continue
+            candidate = music_catalog_track(entry)
+            if not candidate or compact_text(candidate["title"]) != compact_text(title):
+                continue
+            if not artist_credit_matches(artist, candidate["artist"]):
+                continue
+            candidate_album_id = str(candidate.get("albumId") or "")
+            candidate_duration = duration_seconds(candidate.get("durationSeconds"))
+            requested_duration = duration_seconds((query.get("duration") or [""])[0])
+            if not candidate_album_id or (requested_duration and candidate_duration and requested_duration != candidate_duration):
+                continue
+            exact_matches.append((
+                (0 if candidate["videoId"] == video_id else 1, abs(candidate_duration - requested_duration), position),
+                candidate_album_id,
+            ))
+        exact_matches.sort(key=lambda item: item[0])
+        album_id = exact_matches[0][1] if exact_matches else ""
+    if not album_id:
+        return
+    try:
+        album_release(album_id)
+    except Exception as error:
+        print(f"[luma-audio] playback album fallback unavailable for {album_id!r}: {error}")
+
+
+def album_audio_playlist_tracks(playlist_id: str) -> list[dict[str, Any]]:
+    """Read the album's audio playlist, which can differ from its video track IDs."""
+    if not playlist_id:
+        return []
+    with _cache_lock:
+        cached = _album_audio_cache.get(playlist_id)
+        if cached and time.time() - cached[0] < SEARCH_CACHE_SECONDS:
+            return cached[1]
+        inflight = _album_audio_inflight.get(playlist_id)
+        owner = inflight is None
+        if owner:
+            inflight = Future()
+            _album_audio_inflight[playlist_id] = inflight
+    if not owner:
+        return inflight.result(timeout=45)
+
+    cache_result = True
+    try:
+        playlist = _ytmusic.get_playlist(playlist_id, limit=None)
+        audio_tracks = [
+            entry for entry in playlist.get("tracks") or []
+            if isinstance(entry, dict) and entry.get("videoType") == "MUSIC_VIDEO_TYPE_ATV"
+        ]
+    except Exception as error:
+        print(f"[luma-audio] album audio playlist unavailable for {playlist_id!r}: {error}")
+        audio_tracks = []
+        cache_result = False
+
+    with _cache_lock:
+        if cache_result:
+            _album_audio_cache[playlist_id] = (time.time(), audio_tracks)
+            if len(_album_audio_cache) > MAX_CACHE_ITEMS:
+                oldest = min(_album_audio_cache, key=lambda item: _album_audio_cache[item][0])
+                _album_audio_cache.pop(oldest, None)
+        _album_audio_inflight.pop(playlist_id, None)
+        inflight.set_result(audio_tracks)
+    return audio_tracks
+
+
+def artist_audio_tracks(artist_name: str) -> list[dict[str, Any]]:
+    """Fetch and cache audio-track catalog entries for matching album videos."""
+    cache_key = normalized_text(artist_name)
+    if not cache_key:
+        return []
+    with _cache_lock:
+        cached = _artist_audio_cache.get(cache_key)
+        if cached and time.time() - cached[0] < SEARCH_CACHE_SECONDS:
+            return cached[1]
+        inflight = _artist_audio_inflight.get(cache_key)
+        owner = inflight is None
+        if owner:
+            inflight = Future()
+            _artist_audio_inflight[cache_key] = inflight
+    if not owner:
+        return inflight.result(timeout=45)
+
+    cache_result = True
+    try:
+        entries = _ytmusic.search(artist_name, filter="songs", limit=100)
+        audio_tracks = [
+            entry for entry in entries
+            if isinstance(entry, dict) and entry.get("videoType") == "MUSIC_VIDEO_TYPE_ATV"
+        ]
+    except Exception as error:
+        print(f"[luma-audio] album audio-version lookup unavailable for {artist_name!r}: {error}")
+        audio_tracks = []
+        cache_result = False
+
+    with _cache_lock:
+        if cache_result:
+            _artist_audio_cache[cache_key] = (time.time(), audio_tracks)
+            if len(_artist_audio_cache) > MAX_CACHE_ITEMS:
+                oldest = min(_artist_audio_cache, key=lambda item: _artist_audio_cache[item][0])
+                _artist_audio_cache.pop(oldest, None)
+        _artist_audio_inflight.pop(cache_key, None)
+        inflight.set_result(audio_tracks)
+    return audio_tracks
+
+
+def matching_album_audio_track(
+    video_entry: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    *,
+    album_artist: str,
+    album_id: str,
+    album_title: str,
+) -> dict[str, Any] | None:
+    """Match an album music video to its audio recording without changing track identity."""
+    video_track = music_catalog_track(video_entry, allow_music_video=True)
+    if not video_track:
+        return None
+    video_title = compact_text(video_track["title"])
+    video_duration = duration_seconds(video_entry.get("duration_seconds") or video_entry.get("duration"))
+    matching: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    for position, candidate in enumerate(candidates):
+        audio_track = music_catalog_track(candidate)
+        if not audio_track or compact_text(audio_track["title"]) != video_title:
+            continue
+        if not artist_credit_matches(album_artist, audio_track["artist"]):
+            continue
+        candidate_album_id = str(audio_track.get("albumId") or "")
+        same_album = bool(album_id and candidate_album_id == album_id)
+        same_album_title = compact_text(audio_track.get("album") or "") == compact_text(album_title)
+        candidate_duration = duration_seconds(candidate.get("duration_seconds") or candidate.get("duration"))
+        duration_distance = abs(candidate_duration - video_duration) if candidate_duration and video_duration else 0
+        if duration_distance > 5:
+            continue
+        if not same_album and not same_album_title and (
+            not video_duration or not candidate_duration or duration_distance > 3
+        ):
+            continue
+        matching.append(((0 if same_album else 1 if same_album_title else 2, duration_distance, position), candidate))
+    if not matching:
+        return None
+    matching.sort(key=lambda item: item[0])
+    return matching[0][1]
 
 
 def artist_discography(artist_id: str = "", artist_name: str = "") -> dict[str, Any]:
@@ -2769,9 +3685,11 @@ def artist_discography(artist_id: str = "", artist_name: str = "") -> dict[str, 
     params = str(section.get("params") or "")
     if section_id and params:
         try:
-            # YouTube Music paginates an artist's Albums shelf. Fetch its
-            # continuation so the page isn't limited to the first shelf row.
-            entries = _ytmusic.get_artist_albums(section_id, params, limit=None) or entries
+            # Keep artist pages responsive on mobile. Unlimited continuation
+            # can walk an entire discography before the app can show even its
+            # top tracks; a recent-release window gives the screen useful data
+            # quickly while still covering a deep catalog.
+            entries = _ytmusic.get_artist_albums(section_id, params, limit=36) or entries
         except Exception as error:
             print(f"[luma-audio] artist album continuation unavailable: {error}")
 
@@ -2836,13 +3754,57 @@ def recommend_music(
     fallback_seeds: list[str],
     excluded: set[str],
 ) -> list[dict[str, Any]]:
+    seed_tracks = seed_tracks[:5]
+    fallback_seeds = [clean_display_text(seed)[:80] for seed in fallback_seeds[:5] if clean_display_text(seed)]
+    cache_identity = json.dumps(
+        {
+            "tracks": [(video_id, clean_display_text(name).casefold()) for video_id, name in seed_tracks],
+            "seeds": [seed.casefold() for seed in fallback_seeds],
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    cache_key = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _cache_lock:
+        cached = _recommendation_cache.get(cache_key)
+        if cached and now - cached[0] < RECOMMENDATION_CACHE_SECONDS:
+            pool = cached[1]
+            return [track for track in pool if track["videoId"] not in excluded][:SEARCH_LIMIT]
+        pool_lock = _recommendation_locks.setdefault(cache_key, threading.Lock())
+
+    # Several UI surfaces can ask for the same mix at once. Only the first
+    # request should pay for YouTube Music calls; later requests reuse its pool
+    # and page through it by passing their current exclusions.
+    with pool_lock:
+        with _cache_lock:
+            cached = _recommendation_cache.get(cache_key)
+            if cached and time.time() - cached[0] < RECOMMENDATION_CACHE_SECONDS:
+                pool = cached[1]
+                return [track for track in pool if track["videoId"] not in excluded][:SEARCH_LIMIT]
+
+        pool = _build_recommendation_pool(seed_tracks, fallback_seeds)
+        with _cache_lock:
+            _recommendation_cache[cache_key] = (time.time(), pool)
+            if len(_recommendation_cache) > 64:
+                expired = sorted(_recommendation_cache.items(), key=lambda item: item[1][0])
+                for stale_key, _ in expired[: len(_recommendation_cache) - 64]:
+                    _recommendation_cache.pop(stale_key, None)
+                    _recommendation_locks.pop(stale_key, None)
+        return [track for track in pool if track["videoId"] not in excluded][:SEARCH_LIMIT]
+
+
+def _build_recommendation_pool(
+    seed_tracks: list[tuple[str, str]],
+    fallback_seeds: list[str],
+) -> list[dict[str, Any]]:
     buckets: list[list[dict[str, Any]]] = []
-    seen_ids = set(excluded)
-    for seed_id, seed_name in seed_tracks[:5]:
+    seen_ids: set[str] = set()
+    for seed_id, seed_name in seed_tracks:
         reason = f"Because you played {clean_display_text(seed_name)[:80]}"
         bucket: list[dict[str, Any]] = []
         try:
-            mix = _ytmusic.get_watch_playlist(videoId=seed_id, limit=18)
+            mix = _ytmusic.get_watch_playlist(videoId=seed_id, limit=RECOMMENDATION_MIX_LIMIT)
             for entry in mix.get("tracks") or []:
                 track = music_catalog_track(entry, reason, album_only=True)
                 if not track or track["videoId"] in seen_ids:
@@ -2855,22 +3817,26 @@ def recommend_music(
             buckets.append(bucket)
 
     if not buckets:
-        for seed in fallback_seeds[:5]:
+        for seed in fallback_seeds:
             clean_seed = clean_display_text(seed)[:80]
             tracks_for_seed = search_music(
                 f"{clean_seed} songs",
                 limit=8,
-                excluded=seen_ids,
+                excluded=set(),
                 reason=f"Because you listen to {clean_seed}",
             )
+            fresh_tracks = []
             for track in tracks_for_seed:
+                if track["videoId"] in seen_ids:
+                    continue
                 seen_ids.add(track["videoId"])
-            if tracks_for_seed:
-                buckets.append(tracks_for_seed)
+                fresh_tracks.append(track)
+            if fresh_tracks:
+                buckets.append(fresh_tracks)
 
     recommendations: list[dict[str, Any]] = []
     artist_counts: dict[str, int] = {}
-    while buckets and len(recommendations) < SEARCH_LIMIT:
+    while buckets and len(recommendations) < RECOMMENDATION_POOL_LIMIT:
         next_round: list[list[dict[str, Any]]] = []
         for bucket in buckets:
             while bucket:
@@ -2883,18 +3849,29 @@ def recommend_music(
                 break
             if bucket:
                 next_round.append(bucket)
-            if len(recommendations) >= SEARCH_LIMIT:
+            if len(recommendations) >= RECOMMENDATION_POOL_LIMIT:
                 break
         buckets = next_round
-    return recommendations[:SEARCH_LIMIT]
+    return recommendations[:RECOMMENDATION_POOL_LIMIT]
 
 
-def resolve_audio(video_id: str) -> dict[str, Any]:
+def resolve_audio(video_id: str, fallback_attempted: frozenset[str] = frozenset()) -> dict[str, Any]:
     now = time.time()
     with _cache_lock:
         cached = _cache.get(video_id)
+        fallback_future = _search_audio_fallback_inflight.get(video_id)
         if cached and now - cached[0] < RESOLVE_TTL_SECONDS:
             return cached[1]
+
+    if fallback_future:
+        try:
+            warmed_audio = fallback_future.result(timeout=25)
+        except Exception:
+            warmed_audio = None
+        if warmed_audio:
+            with _cache_lock:
+                _cache[video_id] = (time.time(), warmed_audio)
+            return warmed_audio
 
     with resolve_lock(video_id):
         with _cache_lock:
@@ -2903,34 +3880,42 @@ def resolve_audio(video_id: str) -> dict[str, Any]:
                 return cached[1]
 
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
-        with yt_dlp.YoutubeDL(ydl_options(format="bestaudio/best")) as ydl:
-            info = ydl.extract_info(watch_url, download=False)
+        try:
+            with yt_dlp.YoutubeDL(ydl_options(format="bestaudio/best")) as ydl:
+                info = ydl.extract_info(watch_url, download=False)
 
-        formats = [
-            item
-            for item in info.get("formats") or []
-            if item.get("url")
-            and item.get("acodec") not in (None, "none")
-            and item.get("vcodec") in (None, "none")
-        ]
-        if not formats and info.get("url"):
-            formats = [info]
-        if not formats:
-            raise RuntimeError("No playable audio format was found")
+            formats = [
+                item
+                for item in info.get("formats") or []
+                if item.get("url")
+                and item.get("acodec") not in (None, "none")
+                and item.get("vcodec") in (None, "none")
+            ]
+            if not formats and info.get("url"):
+                formats = [info]
+            if not formats:
+                raise RuntimeError("No playable audio format was found")
 
-        selected = max(
-            formats,
-            key=lambda item: (
-                float(item.get("abr") or 0),
-                float(item.get("tbr") or 0),
-            ),
-        )
-        resolved = {
-            "url": selected["url"],
-            "headers": selected.get("http_headers") or info.get("http_headers") or {},
-            "contentType": selected.get("mime_type")
-            or ("audio/mp4" if selected.get("ext") == "m4a" else "audio/webm"),
-        }
+            selected = max(
+                formats,
+                key=lambda item: (
+                    float(item.get("abr") or 0),
+                    float(item.get("tbr") or 0),
+                ),
+            )
+            resolved = {
+                "url": selected["url"],
+                "headers": selected.get("http_headers") or info.get("http_headers") or {},
+                "contentType": selected.get("mime_type")
+                or ("audio/mp4" if selected.get("ext") == "m4a" else "audio/webm"),
+            }
+        except Exception:
+            resolved = resolve_search_album_audio_fallback(video_id, fallback_attempted | {video_id})
+            if not resolved:
+                resolved = resolve_album_track_audio_fallback(video_id, fallback_attempted | {video_id})
+            if not resolved:
+                raise
+
         resolved_url = urllib.parse.urlparse(str(resolved["url"]))
         if resolved_url.scheme not in {"http", "https"} or not resolved_url.hostname:
             raise RuntimeError("The audio source returned an invalid URL")
@@ -2942,10 +3927,229 @@ def resolve_audio(video_id: str) -> dict[str, Any]:
         return resolved
 
 
-def audio_source_is_playable(video_id: str) -> bool:
-    """Resolve and read a tiny byte range before retrying the selected recording."""
+def register_search_audio_fallbacks(
+    tracks: list[dict[str, Any]],
+    albums: list[dict[str, Any]],
+    query: str,
+) -> None:
+    """Remember exact album matches so a blocked search ID can use its catalog audio track."""
+    query_key = compact_text(query)
+    if not query_key:
+        return
+
+    now = time.time()
+    for track in tracks:
+        track_title = compact_text(str(track.get("title") or ""))
+        track_artist = str(track.get("artist") or "")
+        if not track_title or track_title not in query_key:
+            continue
+
+        album_ids: list[str] = []
+        direct_album_id = str(track.get("albumId") or "")
+        if direct_album_id:
+            album_ids.append(direct_album_id)
+        for album in albums:
+            album_id = str(album.get("id") or "")
+            if (
+                album_id
+                and compact_text(str(album.get("title") or "")) == track_title
+                and artist_credit_matches(track_artist, str(album.get("artist") or ""))
+                and album_id not in album_ids
+            ):
+                album_ids.append(album_id)
+
+        if not album_ids:
+            continue
+        with _cache_lock:
+            _search_audio_fallbacks[str(track.get("videoId") or "")] = (
+                now,
+                {
+                    "title": str(track.get("title") or ""),
+                    "artist": track_artist,
+                    "durationSeconds": duration_seconds(track.get("durationSeconds")),
+                },
+                album_ids[:4],
+            )
+            video_id = str(track.get("videoId") or "")
+            if video_id and video_id not in _search_audio_fallback_inflight:
+                _search_audio_fallback_inflight[video_id] = _audio_fallback_executor.submit(
+                    warm_search_album_audio_fallback,
+                    video_id,
+                )
+            if len(_search_audio_fallbacks) > MAX_CACHE_ITEMS:
+                oldest = min(_search_audio_fallbacks, key=lambda key: _search_audio_fallbacks[key][0])
+                _search_audio_fallbacks.pop(oldest, None)
+
+
+def register_album_track_audio_fallback(track: dict[str, Any], video_fallback_ids: list[str] | None = None) -> None:
+    video_id = str(track.get("videoId") or "")
+    title = str(track.get("title") or "").strip()
+    artist = str(track.get("artist") or "").strip()
+    if not VIDEO_ID.fullmatch(video_id) or not title or not artist:
+        return
+    metadata = {
+        "title": title,
+        "artist": artist,
+        "durationSeconds": duration_seconds(track.get("durationSeconds")),
+        "albumId": str(track.get("albumId") or ""),
+        "album": str(track.get("album") or ""),
+        "videoFallbackIds": [
+            candidate_id
+            for candidate_id in (video_fallback_ids or [])
+            if VIDEO_ID.fullmatch(candidate_id) and candidate_id != video_id
+        ],
+    }
+    with _cache_lock:
+        _album_track_audio_fallbacks[video_id] = (time.time(), metadata)
+        if len(_album_track_audio_fallbacks) > MAX_CACHE_ITEMS:
+            oldest = min(_album_track_audio_fallbacks, key=lambda key: _album_track_audio_fallbacks[key][0])
+            _album_track_audio_fallbacks.pop(oldest, None)
+
+
+def album_track_audio_fallback_candidates(video_id: str, excluded: frozenset[str] = frozenset()) -> list[str]:
+    with _cache_lock:
+        fallback = _album_track_audio_fallbacks.get(video_id)
+    if not fallback or time.time() - fallback[0] > SEARCH_CACHE_SECONDS:
+        return []
+
+    _, expected = fallback
+    title = str(expected.get("title") or "")
+    artist = str(expected.get("artist") or "")
+    expected_title = compact_text(title)
+    expected_album_id = str(expected.get("albumId") or "")
+    expected_album = compact_text(str(expected.get("album") or ""))
+    expected_duration = duration_seconds(expected.get("durationSeconds"))
+    if not expected_title or not artist:
+        return []
+
     try:
-        resolved = resolve_audio(video_id)
+        entries = _ytmusic.search(f"{title} {artist}", filter="songs", limit=30)
+    except Exception as error:
+        print(f"[luma-audio] alternate recording lookup unavailable for {title!r}: {error}")
+        return []
+
+    matching: list[tuple[tuple[int, int, int, int], str]] = []
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, dict) or entry.get("videoType") != "MUSIC_VIDEO_TYPE_ATV":
+            continue
+        candidate = music_catalog_track(entry)
+        if not candidate or compact_text(candidate["title"]) != expected_title:
+            continue
+        if not artist_credit_matches(artist, candidate["artist"]):
+            continue
+        candidate_id = str(candidate.get("videoId") or "")
+        if not VIDEO_ID.fullmatch(candidate_id) or candidate_id == video_id or candidate_id in excluded:
+            continue
+        candidate_duration = duration_seconds(candidate.get("durationSeconds"))
+        distance = abs(candidate_duration - expected_duration) if candidate_duration and expected_duration else 0
+        same_album_id = bool(expected_album_id and candidate.get("albumId") == expected_album_id)
+        same_album_title = bool(expected_album and compact_text(candidate.get("album") or "") == expected_album)
+        if expected_duration and candidate_duration and distance > 5:
+            continue
+        if not same_album_id and not same_album_title and (not expected_duration or not candidate_duration or distance > 3):
+            continue
+        matching.append((
+            (0 if same_album_id else 1 if same_album_title else 2, distance, -catalog_view_count(entry.get("views")), position),
+            candidate_id,
+        ))
+
+    matching.sort(key=lambda item: item[0])
+    return [candidate_id for _, candidate_id in matching]
+
+
+def album_track_video_fallback_candidates(video_id: str, excluded: frozenset[str] = frozenset()) -> list[str]:
+    with _cache_lock:
+        fallback = _album_track_audio_fallbacks.get(video_id)
+    if not fallback or time.time() - fallback[0] > SEARCH_CACHE_SECONDS:
+        return []
+    metadata = fallback[1]
+    expected_title = compact_text(str(metadata.get("title") or ""))
+    expected_artist = str(metadata.get("artist") or "")
+    expected_album = compact_text(str(metadata.get("album") or ""))
+    if not expected_title or not expected_artist or not expected_album:
+        return []
+    return [
+        candidate_id
+        for candidate_id in metadata.get("videoFallbackIds") or []
+        if VIDEO_ID.fullmatch(candidate_id)
+        and candidate_id not in excluded
+        and candidate_id != video_id
+    ]
+
+
+def resolve_album_track_audio_fallback(video_id: str, excluded: frozenset[str] = frozenset()) -> dict[str, Any] | None:
+    attempted = excluded | {video_id}
+    candidates = album_track_audio_fallback_candidates(video_id, attempted)[:3]
+    candidates.extend(album_track_video_fallback_candidates(video_id, attempted))
+    for candidate_id in dict.fromkeys(candidates):
+        try:
+            resolved = resolve_audio(candidate_id, attempted)
+            print(f"[luma-audio] using exact album fallback for {video_id} -> {candidate_id}")
+            return {**resolved, "_sourceVideoId": str(resolved.get("_sourceVideoId") or candidate_id)}
+        except Exception as error:
+            print(f"[luma-audio] alternate album recording unavailable for {candidate_id}: {error}")
+    return None
+
+
+def resolve_search_album_audio_fallback(video_id: str, excluded: frozenset[str] = frozenset()) -> dict[str, Any] | None:
+    """Resolve the matching album audio entry when YouTube blocks a search result ID."""
+    with _cache_lock:
+        fallback = _search_audio_fallbacks.get(video_id)
+    if not fallback or time.time() - fallback[0] > SEARCH_CACHE_SECONDS:
+        return None
+
+    _, expected, album_ids = fallback
+    expected_title = compact_text(str(expected.get("title") or ""))
+    expected_artist = str(expected.get("artist") or "")
+    expected_duration = duration_seconds(expected.get("durationSeconds"))
+    for album_id in album_ids:
+        try:
+            album = album_release(album_id)
+        except Exception as error:
+            print(f"[luma-audio] album audio fallback unavailable for {album_id!r}: {error}")
+            continue
+
+        candidates = []
+        for track in album.get("tracks") or []:
+            if compact_text(str(track.get("title") or "")) != expected_title:
+                continue
+            if not artist_credit_matches(expected_artist, str(track.get("artist") or "")):
+                continue
+            candidate_id = str(track.get("videoId") or "")
+            if not VIDEO_ID.fullmatch(candidate_id) or candidate_id == video_id or candidate_id in excluded:
+                continue
+            candidate_duration = duration_seconds(track.get("durationSeconds"))
+            if expected_duration and candidate_duration and abs(expected_duration - candidate_duration) > 5:
+                continue
+            candidates.append(track)
+
+        for candidate in candidates:
+            candidate_id = str(candidate["videoId"])
+            try:
+                resolved = resolve_audio(candidate_id, excluded | {video_id})
+            except Exception as error:
+                print(f"[luma-audio] album audio candidate unavailable for {candidate_id}: {error}")
+                continue
+            print(f"[luma-audio] using album audio fallback for {video_id} -> {candidate_id}")
+            return {**resolved, "_sourceVideoId": str(resolved.get("_sourceVideoId") or candidate_id)}
+    return None
+
+
+def warm_search_album_audio_fallback(video_id: str) -> dict[str, Any] | None:
+    """Resolve exact album audio in the background while search results are shown."""
+    try:
+        resolved = resolve_search_album_audio_fallback(video_id)
+        if resolved:
+            with _cache_lock:
+                _cache[video_id] = (time.time(), resolved)
+        return resolved
+    finally:
+        with _cache_lock:
+            _search_audio_fallback_inflight.pop(video_id, None)
+
+
+def probe_audio_source(resolved: dict[str, Any]) -> bool:
+    try:
         headers = {
             str(key): str(value)
             for key, value in resolved["headers"].items()
@@ -2953,11 +4157,44 @@ def audio_source_is_playable(video_id: str) -> bool:
         }
         headers["Range"] = "bytes=0-1023"
         request = urllib.request.Request(resolved["url"], headers=headers)
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=8) as response:
             status = response.getcode()
             chunk = response.read(1024)
             return status in {200, 206} and bool(chunk)
     except (OSError, RuntimeError, urllib.error.URLError, urllib.error.HTTPError):
+        return False
+
+
+def audio_source_is_playable(video_id: str, fallback_attempted: frozenset[str] = frozenset()) -> bool:
+    """Resolve and probe the selected track, trying an exact album audio match if blocked."""
+    try:
+        resolved = resolve_audio(video_id, fallback_attempted)
+        if probe_audio_source(resolved):
+            return True
+        source_video_id = str(resolved.get("_sourceVideoId") or video_id)
+        attempted = fallback_attempted | {video_id, source_video_id}
+        with _cache_lock:
+            _cache.pop(video_id, None)
+        candidates = album_track_audio_fallback_candidates(video_id, attempted)[:3]
+        candidates.extend(album_track_video_fallback_candidates(video_id, attempted))
+        for candidate_id in dict.fromkeys(candidates):
+            try:
+                candidate = resolve_audio(candidate_id, attempted)
+            except Exception as error:
+                print(f"[luma-audio] alternate recording could not be prepared for {candidate_id}: {error}")
+                attempted = attempted | {candidate_id}
+                continue
+            if probe_audio_source(candidate):
+                playable = {**candidate, "_sourceVideoId": str(candidate.get("_sourceVideoId") or candidate_id)}
+                with _cache_lock:
+                    _cache[video_id] = (time.time(), playable)
+                print(f"[luma-audio] selected playable same-track fallback for {video_id} -> {candidate_id}")
+                return True
+            attempted = attempted | {candidate_id, str(candidate.get("_sourceVideoId") or candidate_id)}
+            with _cache_lock:
+                _cache.pop(candidate_id, None)
+        return False
+    except Exception:
         with _cache_lock:
             _cache.pop(video_id, None)
         return False
@@ -2994,23 +4231,34 @@ def fetch_lrclib_lyrics(title: str, artist: str, duration: int) -> dict[str, Any
     synced = str(best.get("syncedLyrics") or "")
     for raw_line in synced.splitlines():
         match = re.match(r"\[(\d{1,2}):(\d{2}(?:\.\d{1,3})?)\]\s*(.*)", raw_line)
-        if not match or not match.group(3).strip():
+        if not match:
+            continue
+        text = original_lyric_text(match.group(3))
+        if not text:
             continue
         lines.append({
             "start": round(int(match.group(1)) * 60 + float(match.group(2)), 2),
             "duration": 0,
-            "text": match.group(3).strip(),
+            "text": text,
         })
     if not lines:
         plain = str(best.get("plainLyrics") or "")
         lines = [
-            {"start": None, "duration": 0, "text": line.strip()}
+            {"start": None, "duration": 0, "text": original_lyric_text(line)}
             for line in plain.splitlines()
-            if line.strip()
+            if original_lyric_text(line)
         ]
     if not lines:
         return None
     return {"lines": lines[:400], "language": "", "source": "lrclib"}
+
+
+def original_lyric_text(text: str) -> str:
+    """Remove inline translated text used by some LRCLIB entries (original^translation)."""
+    original, separator, translated = text.partition("^")
+    if separator and original.strip() and translated.strip():
+        return original.strip()
+    return text.strip()
 
 
 def fetch_lyrics(video_id: str, title: str = "", artist: str = "", duration: int = 0) -> dict[str, Any]:
@@ -3085,6 +4333,220 @@ def request_allowed(client: str, scope: str = "default", limit: int = MAX_REQUES
         return True
 
 
+REPORT_ROLES = {"owner", "admin", "ticket_manager"}
+REPORT_MANAGEMENT_ROLES = {"owner", "admin", "ticket_manager"}
+MAINTENANCE_ROLES = {"owner", "admin"}
+
+
+def configured_report_emails(variable: str) -> list[str]:
+    emails: list[str] = []
+    for item in os.environ.get(variable, "").split(","):
+        email = item.strip().casefold()
+        if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) and email not in emails:
+            emails.append(email)
+    return emails
+
+
+def read_report_access_state() -> dict[str, Any]:
+    value: Any = {}
+    if DATABASE_URL:
+        ensure_database_profile_store()
+        import psycopg
+
+        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            row = connection.execute(
+                "SELECT setting_value FROM luma_system_settings WHERE setting_key = 'report_access'"
+            ).fetchone()
+        value = row[0] if row else {}
+    else:
+        try:
+            value = json.loads(PROFILE_PATH.with_name("luma-report-access.local.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            value = {}
+    if not isinstance(value, dict) or not isinstance(value.get("roles", {}), dict):
+        return {"roles": {}}
+    roles: dict[str, str | None] = {}
+    for email, role in value.get("roles", {}).items():
+        normalized = str(email).strip().casefold()
+        if re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", normalized) and (role is None or role == "admin" or role == "ticket_manager"):
+            roles[normalized] = role
+    return {"roles": roles}
+
+
+def write_report_access_state(state: dict[str, Any]) -> None:
+    serialized = json.dumps({"roles": state.get("roles", {})}, ensure_ascii=False)
+    with _maintenance_lock:
+        if DATABASE_URL:
+            ensure_database_profile_store()
+            import psycopg
+
+            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+                connection.execute(
+                    """INSERT INTO luma_system_settings (setting_key, setting_value, updated_at)
+                       VALUES ('report_access', %s::jsonb, now())
+                       ON CONFLICT (setting_key) DO UPDATE
+                       SET setting_value = EXCLUDED.setting_value, updated_at = now()""",
+                    (serialized,),
+                )
+                connection.commit()
+        else:
+            access_path = PROFILE_PATH.with_name("luma-report-access.local.json")
+            access_path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = access_path.with_suffix(access_path.suffix + ".tmp")
+            temp_path.write_text(serialized, encoding="utf-8")
+            temp_path.replace(access_path)
+
+
+def configured_report_owners() -> list[str]:
+    owners = configured_report_emails("LUMA_OWNER_EMAILS")
+    # Keep existing installations manageable: the first legacy maintainer becomes
+    # the bootstrap owner until LUMA_OWNER_EMAILS is configured explicitly.
+    if not owners:
+        owners = configured_report_emails("LUMA_REPORT_ADMIN_EMAILS")[:1]
+    return owners
+
+
+def report_role_for_email(email: Any) -> str:
+    normalized = str(email or "").strip().casefold()
+    if not normalized:
+        return ""
+    if normalized in configured_report_owners():
+        return "owner"
+    state = read_report_access_state()
+    if normalized in state["roles"]:
+        return str(state["roles"][normalized] or "")
+    if normalized in configured_report_emails("LUMA_REPORT_ADMIN_EMAILS"):
+        return "admin"
+    return ""
+
+
+def report_access_for_cookie(cookie_header: Any) -> tuple[str, str]:
+    google_sub = google_session_sub(cookie_header)
+    identity = google_identity_for_sub(google_sub) if google_sub else None
+    email = str((identity or {}).get("email") or "").strip().casefold()
+    return email, report_role_for_email(email)
+
+
+def report_admin_email(cookie_header: Any) -> str:
+    """Return the signed-in address when it has ticket inbox access."""
+    email, role = report_access_for_cookie(cookie_header)
+    return email if role in REPORT_MANAGEMENT_ROLES else ""
+
+
+def report_access_entries() -> list[dict[str, str]]:
+    state = read_report_access_state()
+    entries: dict[str, dict[str, str]] = {}
+    legacy = configured_report_emails("LUMA_REPORT_ADMIN_EMAILS")
+    owners = set(configured_report_owners())
+    for email in legacy:
+        if email not in owners and email not in state["roles"]:
+            entries[email] = {"email": email, "role": "admin", "source": "environment"}
+    for email, role in state["roles"].items():
+        if role:
+            entries[email] = {"email": email, "role": role, "source": "database"}
+        else:
+            entries.pop(email, None)
+    for email in owners:
+        entries[email] = {"email": email, "role": "owner", "source": "environment"}
+    priority = {"owner": 0, "admin": 1, "ticket_manager": 2}
+    return sorted(entries.values(), key=lambda item: (priority.get(item["role"], 9), item["email"]))
+
+
+def read_maintenance_state() -> dict[str, Any]:
+    value: Any = {}
+    if DATABASE_URL:
+        ensure_database_profile_store()
+        import psycopg
+
+        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            row = connection.execute(
+                "SELECT setting_value FROM luma_system_settings WHERE setting_key = 'maintenance'"
+            ).fetchone()
+        value = row[0] if row else {}
+    else:
+        try:
+            value = json.loads(MAINTENANCE_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            value = {}
+    if not isinstance(value, dict):
+        value = {}
+    return {
+        "enabled": value.get("enabled") is True,
+        "message": str(value.get("message") or "Luma is being updated. Please wait before starting another online track.")[:180],
+        "updatedAt": str(value.get("updatedAt") or ""),
+    }
+
+
+def write_maintenance_state(enabled: bool, message: Any) -> dict[str, Any]:
+    state = {
+        "enabled": bool(enabled),
+        "message": str(message or "Luma is being updated. Please wait before starting another online track.").strip()[:180],
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    with _maintenance_lock:
+        if DATABASE_URL:
+            ensure_database_profile_store()
+            import psycopg
+
+            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+                connection.execute(
+                    """INSERT INTO luma_system_settings (setting_key, setting_value, updated_at)
+                       VALUES ('maintenance', %s::jsonb, now())
+                       ON CONFLICT (setting_key) DO UPDATE
+                       SET setting_value = EXCLUDED.setting_value, updated_at = now()""",
+                    (json.dumps(state, ensure_ascii=False),),
+                )
+                connection.commit()
+        else:
+            MAINTENANCE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            temp_path = MAINTENANCE_PATH.with_suffix(MAINTENANCE_PATH.suffix + ".tmp")
+            temp_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+            temp_path.replace(MAINTENANCE_PATH)
+    return state
+
+
+def report_submission_allowed(client_key: str, limit: int = 5) -> bool:
+    now = time.time()
+    with _rate_lock:
+        recent = [stamp for stamp in _report_rate_hits.get(client_key, []) if now - stamp < 3600]
+        if len(recent) >= limit:
+            _report_rate_hits[client_key] = recent
+            return False
+        recent.append(now)
+        _report_rate_hits[client_key] = recent
+        return True
+
+
+def verified_report_submitter(handler: Any, requested_profile_id: Any) -> tuple[str, str]:
+    try:
+        profile_id = canonical_listener_id(requested_profile_id)
+    except ValueError:
+        return "", "Listener"
+    registration_ip = handler.headers.get("X-Luma-Client-IP") or handler.client_address[0]
+    device_id = handler.headers.get("X-Luma-Device-ID") or ""
+    google_sub = google_session_sub(handler.headers.get("Cookie"))
+    if not (
+        listener_profile_owned_by_device(profile_id, registration_ip, device_id)
+        or listener_profile_owned_by_google(profile_id, google_sub)
+    ):
+        return "", "Listener"
+    for profile in read_listener_profiles(registration_ip, device_id, google_sub):
+        if profile.get("id") == profile_id:
+            return profile_id, str(profile.get("name") or "Listener")[:60]
+    return profile_id, "Listener"
+
+
+def report_with_private_submitter_avatar(report: dict[str, Any]) -> dict[str, Any]:
+    """Attach a reporter photo only to maintainer-authorized ticket responses."""
+    profile_id = str(report.get("submitterProfileId") or "")
+    profile = read_profile(profile_id) if profile_id else {}
+    try:
+        avatar = clean_public_image(profile.get("profileAvatar") or "")
+    except ValueError:
+        avatar = ""
+    return {**report, "submitterAvatarUrl": avatar}
+
+
 class LumaHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3151,9 +4613,10 @@ class LumaHandler(BaseHTTPRequestHandler):
             content_length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
             content_length = 0
-        if content_length <= 0 or content_length > PROFILE_MAX_BYTES:
+        max_request_bytes = REPORT_MAX_REQUEST_BYTES if parsed.path in {"/reports", "/reports/admin"} else PROFILE_MAX_BYTES
+        if content_length <= 0 or content_length > max_request_bytes:
             self.close_connection = True
-            self.send_json(413, {"error": "Invalid profile size."})
+            self.send_json(413, {"error": "The request is too large."})
             return
         body = self.rfile.read(content_length)
         if len(body) != content_length:
@@ -3165,7 +4628,7 @@ class LumaHandler(BaseHTTPRequestHandler):
         if not origin_allowed(origin):
             self.send_json(403, {"error": "Origin not allowed."})
             return
-        if parsed.path not in {"/auth/google", "/profile", "/profiles", "/public-playlists"}:
+        if parsed.path not in {"/auth/google", "/profile", "/profiles", "/public-playlists", "/reports", "/reports/admin", "/system/maintenance"}:
             self.send_json(404, {"error": "Not found."})
             return
         query = urllib.parse.parse_qs(parsed.query)
@@ -3174,15 +4637,107 @@ class LumaHandler(BaseHTTPRequestHandler):
         rate_limit = (
             PROFILE_MAX_REQUESTS_PER_MINUTE if parsed.path == "/profile"
             else GOOGLE_AUTH_MAX_REQUESTS_PER_MINUTE if parsed.path == "/auth/google"
+            else 30 if parsed.path == "/reports/admin"
             else MAX_REQUESTS_PER_MINUTE
         )
         if not request_allowed(self.client_rate_key(), rate_scope, rate_limit):
             self.send_json(429, {"error": "Too many requests. Try again shortly."})
             return
+        if parsed.path == "/reports":
+            forwarded_ip = self.headers.get("X-Luma-Client-IP") or self.client_address[0]
+            try:
+                ip_key = f"ip:{canonical_registration_ip(forwarded_ip) or self.client_address[0]}"
+            except ValueError:
+                ip_key = f"ip:{self.client_address[0]}"
+            if not report_submission_allowed(self.client_rate_key(), 5) or not report_submission_allowed(ip_key, 20):
+                self.send_json(429, {"error": "You have sent several reports recently. Try again later."})
+                return
         try:
             payload = json.loads(body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise ValueError("Profile must be an object")
+            if parsed.path == "/system/maintenance":
+                actor_email, actor_role = report_access_for_cookie(self.headers.get("Cookie"))
+                if actor_role not in MAINTENANCE_ROLES:
+                    self.send_json(403, {"error": "Maintenance settings are restricted to Luma maintainers."})
+                    return
+                state = write_maintenance_state(payload.get("enabled") is True, payload.get("message"))
+                self.send_json(200, {"ok": True, "maintenance": state})
+                return
+            if parsed.path == "/reports":
+                submission = normalize_submission(payload)
+                submitter_id, submitter_name = verified_report_submitter(self, payload.get("profileId"))
+                report = _report_store.create(
+                    submission,
+                    submitter_id,
+                    submitter_name,
+                    DATABASE_URL,
+                    ensure_database_profile_store,
+                )
+                self.send_json(201, {"ok": True, "report": report})
+                return
+            if parsed.path == "/reports/admin":
+                admin_email, actor_role = report_access_for_cookie(self.headers.get("Cookie"))
+                if actor_role not in REPORT_MANAGEMENT_ROLES:
+                    self.send_json(403, {"error": "Report inbox access is not enabled for this account."})
+                    return
+                action = str(payload.get("action") or "")
+                report_id = str(payload.get("id") or "")
+                if action == "access_list":
+                    if actor_role != "owner":
+                        self.send_json(403, {"error": "Only a Luma owner can manage team access."})
+                        return
+                    self.send_json(200, {"members": report_access_entries()})
+                    return
+                if action in {"access_set", "access_remove"}:
+                    if actor_role != "owner":
+                        self.send_json(403, {"error": "Only a Luma owner can manage team access."})
+                        return
+                    target_email = str(payload.get("email") or "").strip().casefold()
+                    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", target_email):
+                        self.send_json(400, {"error": "Enter a valid Google account email."})
+                        return
+                    if target_email in configured_report_owners():
+                        self.send_json(400, {"error": "The configured owner role cannot be changed here."})
+                        return
+                    state = read_report_access_state()
+                    if action == "access_set":
+                        role = str(payload.get("role") or "")
+                        if role not in {"admin", "ticket_manager"}:
+                            self.send_json(400, {"error": "Choose admin or ticket manager."})
+                            return
+                        state["roles"][target_email] = role
+                    else:
+                        # A null role overrides legacy env access so an owner can
+                        # revoke a migrated maintainer without editing the .env.
+                        if target_email in configured_report_emails("LUMA_REPORT_ADMIN_EMAILS"):
+                            state["roles"][target_email] = None
+                        else:
+                            state["roles"].pop(target_email, None)
+                    write_report_access_state(state)
+                    self.send_json(200, {"ok": True, "members": report_access_entries()})
+                    return
+                if action == "claim":
+                    report = _report_store.claim(report_id, admin_email, DATABASE_URL, ensure_database_profile_store)
+                elif action == "release":
+                    report = _report_store.release(report_id, admin_email, DATABASE_URL, ensure_database_profile_store)
+                elif action in {"update", "resolve"}:
+                    report = _report_store.update(
+                        report_id,
+                        "resolved" if action == "resolve" else str(payload.get("status") or ""),
+                        str(payload.get("adminNote") or ""),
+                        admin_email,
+                        DATABASE_URL,
+                        ensure_database_profile_store,
+                    )
+                else:
+                    self.send_json(400, {"error": "Invalid report action."})
+                    return
+                if not report:
+                    self.send_json(404, {"error": "Report not found."})
+                    return
+                self.send_json(200, {"ok": True, "report": report_with_private_submitter_avatar(report)})
+                return
             if parsed.path == "/auth/google":
                 google_identity = verify_google_access_token(payload.get("accessToken"))
                 if not google_identity:
@@ -3223,12 +4778,11 @@ class LumaHandler(BaseHTTPRequestHandler):
             if parsed.path == "/public-playlists":
                 google_sub = google_session_sub(self.headers.get("Cookie"))
                 requested_profile_id = canonical_listener_id(profile_id)
-                if not listener_profile_owned_by_device(
-                    requested_profile_id,
-                    self.headers.get("X-Luma-Client-IP") or self.client_address[0],
-                    self.headers.get("X-Luma-Device-ID") or "",
-                ) and not listener_profile_owned_by_google(requested_profile_id, google_sub):
-                    self.send_json(404, {"error": "Listener profile not found."})
+                if not google_sub:
+                    self.send_json(401, {"error": "Sign in with Google before publishing a community playlist.", "code": "google_sign_in_required"})
+                    return
+                if not listener_profile_owned_by_google(requested_profile_id, google_sub):
+                    self.send_json(403, {"error": "Sync this listener profile with the signed-in Google account before publishing.", "code": "google_profile_sync_required"})
                     return
                 action = str(payload.get("action") or "publish")
                 if action == "unpublish":
@@ -3264,6 +4818,8 @@ class LumaHandler(BaseHTTPRequestHandler):
             self.send_json(409, {"error": str(error)})
         except GoogleIdentityVerificationError as error:
             self.send_json(error.status, {"error": str(error)})
+        except ReportAlreadyClaimedError as error:
+            self.send_json(409, {"error": str(error), "code": "report_claim_conflict"})
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
             self.send_json(400, {"error": str(error) or "Invalid profile data."})
         except OSError:
@@ -3317,13 +4873,67 @@ class LumaHandler(BaseHTTPRequestHandler):
                 limit = PROFILE_MAX_REQUESTS_PER_MINUTE
             else:
                 rate_scope = f"GET:{parsed.path}"
-                limit = ARTWORK_MAX_REQUESTS_PER_MINUTE if parsed.path == "/artwork" else MAX_REQUESTS_PER_MINUTE
+                limit = 60 if parsed.path == "/reports" or parsed.path.startswith("/reports/") else ARTWORK_MAX_REQUESTS_PER_MINUTE if parsed.path == "/artwork" else MAX_REQUESTS_PER_MINUTE
             if not request_allowed(self.client_rate_key(), rate_scope, limit):
                 self.send_json(429, {"error": "Too many requests. Try again shortly."})
                 return
         try:
             if parsed.path == "/health":
                 self.send_json(200, {"ok": True, "service": "luma-yt-dlp"})
+                return
+            if parsed.path == "/system/status":
+                self.send_json(200, {"maintenance": read_maintenance_state()})
+                return
+            if parsed.path == "/google-session":
+                google_sub = google_session_sub(self.headers.get("Cookie"))
+                identity = google_identity_for_sub(google_sub) if google_sub else None
+                self.send_json(200, {
+                    "authenticated": bool(identity),
+                    "email": str((identity or {}).get("email") or "") or None,
+                    "profileId": (google_account_profile_id(google_sub) or None) if identity else None,
+                })
+                return
+            if parsed.path == "/reports":
+                admin, role = report_access_for_cookie(self.headers.get("Cookie"))
+                if (query.get("mode") or [""])[0] == "access":
+                    self.send_json(200, {
+                        "isAdmin": role in REPORT_MANAGEMENT_ROLES,
+                        "adminEmail": admin or None,
+                        "role": role or None,
+                        "canManageReports": role in REPORT_MANAGEMENT_ROLES,
+                        "canManageMaintenance": role in MAINTENANCE_ROLES,
+                        "canManageAccess": role == "owner",
+                    })
+                    return
+                if role not in REPORT_MANAGEMENT_ROLES:
+                    self.send_json(403, {"error": "Report inbox access is not enabled for this account."})
+                    return
+                report_id = (query.get("id") or [""])[0]
+                if report_id:
+                    report = _report_store.get(report_id, DATABASE_URL, ensure_database_profile_store)
+                    if not report:
+                        self.send_json(404, {"error": "Report not found."})
+                        return
+                    self.send_json(200, {"report": report_with_private_submitter_avatar(report)})
+                    return
+                try:
+                    limit = int((query.get("limit") or ["50"])[0])
+                except ValueError:
+                    limit = 50
+                status = (query.get("status") or [""])[0]
+                self.send_json(200, {"reports": _report_store.list(limit, status, DATABASE_URL, ensure_database_profile_store)})
+                return
+            if parsed.path.startswith("/reports/"):
+                _, role = report_access_for_cookie(self.headers.get("Cookie"))
+                if role not in REPORT_MANAGEMENT_ROLES:
+                    self.send_json(403, {"error": "Report inbox access is not enabled for this account."})
+                    return
+                report_id = parsed.path.removeprefix("/reports/")
+                report = _report_store.get(report_id, DATABASE_URL, ensure_database_profile_store)
+                if not report:
+                    self.send_json(404, {"error": "Report not found."})
+                    return
+                self.send_json(200, {"report": report_with_private_submitter_avatar(report)})
                 return
             if parsed.path == "/profiles":
                 self.send_json(200, {"profiles": read_listener_profiles(
@@ -3339,6 +4949,17 @@ class LumaHandler(BaseHTTPRequestHandler):
                     self.send_json(404, {"error": "Public playlist not found."})
                     return
                 self.send_json(200, {"playlists": public_items if isinstance(public_items, list) else [], "playlist": public_items if isinstance(public_items, dict) else None})
+                return
+            if parsed.path == "/public-profiles":
+                profile_id = (query.get("id") or [""])[0]
+                if not profile_id:
+                    self.send_json(400, {"error": "Choose a listener profile."})
+                    return
+                public_profile = read_public_listener_profile(profile_id)
+                if not public_profile:
+                    self.send_json(404, {"error": "This listener profile is unavailable."})
+                    return
+                self.send_json(200, {"profile": public_profile})
                 return
             if parsed.path == "/profile":
                 profile_id = (query.get("profile") or [PROFILE_ID])[0]
@@ -3401,6 +5022,13 @@ class LumaHandler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "public, max-age=86400, immutable")
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if parsed.path == "/suggest":
+                term = (query.get("q") or [""])[0].strip()
+                if len(term) < 2 or len(term) > 160:
+                    self.send_json(400, {"error": "Enter at least two characters to search."})
+                    return
+                self.send_json(200, search_suggestions(term))
                 return
             if parsed.path == "/search":
                 term = (query.get("q") or [""])[0].strip()
@@ -3469,23 +5097,39 @@ class LumaHandler(BaseHTTPRequestHandler):
                 if not VIDEO_ID.fullmatch(video_id):
                     self.send_json(400, {"error": "Invalid video id."})
                     return
+                register_playback_audio_fallback_context(video_id, query)
+                resolve_started = time.perf_counter()
+                with _cache_lock:
+                    cached = _cache.get(video_id)
+                    cache_hit = bool(
+                        cached
+                        and time.time() - cached[0] < RESOLVE_TTL_SECONDS
+                    )
                 resolve_audio(video_id)
+                resolve_ms = round((time.perf_counter() - resolve_started) * 1000)
+                print(
+                    f"[luma-perf] stage=source_resolution source=online "
+                    f"track={video_id} cache_hit={str(cache_hit).lower()} "
+                    f"ms={resolve_ms}"
+                )
+                response_started = time.perf_counter()
                 self.send_json(200, {"ready": True, "videoId": video_id})
+                print(
+                    f"[luma-perf] stage=backend_prepare_response source=online "
+                    f"track={video_id} "
+                    f"ms={round((time.perf_counter() - response_started) * 1000)}"
+                )
                 return
             if parsed.path == "/refresh":
                 video_id = (query.get("id") or [""])[0]
                 if not VIDEO_ID.fullmatch(video_id):
                     self.send_json(400, {"error": "Invalid video id."})
                     return
+                register_playback_audio_fallback_context(video_id, query)
                 with _cache_lock:
                     _cache.pop(video_id, None)
                 playable = False
-                for attempt in range(3):
-                    if audio_source_is_playable(video_id):
-                        playable = True
-                        break
-                    if attempt < 2:
-                        time.sleep(0.35 * (attempt + 1))
+                playable = audio_source_is_playable(video_id)
                 if not playable:
                     self.send_json(502, {"error": "The selected recording is temporarily unavailable."})
                     return
@@ -3512,6 +5156,7 @@ class LumaHandler(BaseHTTPRequestHandler):
                 if not VIDEO_ID.fullmatch(video_id):
                     self.send_json(400, {"error": "Invalid video id."})
                     return
+                register_playback_audio_fallback_context(video_id, query)
                 self.proxy_audio(video_id)
                 return
             if parsed.path == "/download":
@@ -3519,6 +5164,7 @@ class LumaHandler(BaseHTTPRequestHandler):
                 if not VIDEO_ID.fullmatch(video_id):
                     self.send_json(400, {"error": "Invalid video id."})
                     return
+                register_playback_audio_fallback_context(video_id, query)
                 self.proxy_audio(video_id, for_download=True)
                 return
             self.send_json(404, {"error": "Not found."})
@@ -3527,7 +5173,14 @@ class LumaHandler(BaseHTTPRequestHandler):
             self.send_json(502, {"error": "The music service could not complete this request."})
 
     def proxy_audio(self, video_id: str, for_download: bool = False) -> None:
+        request_started = time.perf_counter()
+        resolve_started = time.perf_counter()
         resolved = resolve_audio(video_id)
+        resolve_ms = round((time.perf_counter() - resolve_started) * 1000)
+        print(
+            f"[luma-perf] stage=source_resolution source=online "
+            f"track={video_id} ms={resolve_ms}"
+        )
         range_header = None if for_download else self.headers.get("Range")
 
         def open_upstream(audio: dict[str, Any]) -> Any:
@@ -3542,15 +5195,38 @@ class LumaHandler(BaseHTTPRequestHandler):
             return urllib.request.urlopen(request, timeout=30)
 
         try:
+            upstream_started = time.perf_counter()
             upstream = open_upstream(resolved)
+            print(
+                f"[luma-perf] stage=upstream_response source=online "
+                f"track={video_id} "
+                f"ms={round((time.perf_counter() - upstream_started) * 1000)}"
+            )
         except urllib.error.HTTPError as error:
             if error.code not in {403, 410}:
                 upstream = error
             else:
+                upstream = None
+                excluded = frozenset({video_id, str(resolved.get("_sourceVideoId") or video_id)})
                 with _cache_lock:
                     _cache.pop(video_id, None)
-                resolved = resolve_audio(video_id)
-                upstream = open_upstream(resolved)
+                candidates = album_track_audio_fallback_candidates(video_id, excluded)[:3]
+                candidates.extend(album_track_video_fallback_candidates(video_id, excluded))
+                for candidate_id in dict.fromkeys(candidates):
+                    try:
+                        candidate = resolve_audio(candidate_id, excluded)
+                        candidate_stream = open_upstream(candidate)
+                    except Exception as fallback_error:
+                        print(f"[luma-audio] stream fallback failed for {candidate_id}: {fallback_error}")
+                        continue
+                    resolved = {**candidate, "_sourceVideoId": str(candidate.get("_sourceVideoId") or candidate_id)}
+                    upstream = candidate_stream
+                    with _cache_lock:
+                        _cache[video_id] = (time.time(), resolved)
+                    print(f"[luma-audio] streaming same-track fallback for {video_id} -> {candidate_id}")
+                    break
+                if upstream is None:
+                    raise error
         except urllib.error.URLError:
             with _cache_lock:
                 _cache.pop(video_id, None)
@@ -3582,12 +5258,26 @@ class LumaHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
+        # Stream smaller, immediately available pieces to the player. A large
+        # buffered read can delay the first audio packet on slower mobile links,
+        # which also leaves DJ Mix's standby player less time to become ready.
+        read_chunk = getattr(upstream, "read1", upstream.read)
+        first_chunk = True
         while True:
-            chunk = upstream.read(128 * 1024)
+            chunk = read_chunk(32 * 1024)
             if not chunk:
                 break
+            if first_chunk:
+                first_chunk = False
+                print(
+                    f"[luma-perf] stage=first_audio_chunk source=online "
+                    f"track={video_id} "
+                    f"ms={round((time.perf_counter() - request_started) * 1000)} "
+                    f"resolve_ms={resolve_ms}"
+                )
             try:
                 self.wfile.write(chunk)
+                self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 break
         upstream.close()

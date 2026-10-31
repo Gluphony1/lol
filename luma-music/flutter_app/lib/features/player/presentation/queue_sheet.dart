@@ -1,0 +1,556 @@
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+
+import '../../../core/models/track.dart';
+import '../../../core/theme/luma_theme.dart';
+import '../../library/presentation/track_cover.dart';
+
+@immutable
+class QueueSnapshot {
+  const QueueSnapshot({
+    required this.current,
+    required this.queue,
+    required this.currentIndex,
+    required this.recent,
+  });
+
+  final Track? current;
+  final List<Track> queue;
+  final int currentIndex;
+  final List<Track> recent;
+}
+
+class QueueSheet extends StatefulWidget {
+  const QueueSheet({
+    super.key,
+    required this.snapshot,
+    required this.onPlay,
+    required this.onReorder,
+    required this.onRemove,
+    required this.onClear,
+    required this.onLoadMore,
+  });
+
+  final ValueListenable<QueueSnapshot> snapshot;
+  final ValueChanged<Track> onPlay;
+  final void Function(int oldIndex, int newIndex) onReorder;
+  final ValueChanged<int> onRemove;
+  final VoidCallback onClear;
+  final Future<List<Track>> Function() onLoadMore;
+
+  @override
+  State<QueueSheet> createState() => _QueueSheetState();
+}
+
+class _QueueSheetState extends State<QueueSheet> {
+  late List<Track> _queue;
+  Track? _current;
+  late int _currentIndex;
+  bool _loadingMore = false;
+  String? _loadMoreMessage;
+  late QueueSnapshot _snapshot;
+
+  @override
+  void initState() {
+    super.initState();
+    _snapshot = widget.snapshot.value;
+    _queue = List.of(_snapshot.queue);
+    _current = _snapshot.current;
+    _currentIndex = _snapshot.currentIndex;
+    widget.snapshot.addListener(_syncSnapshot);
+  }
+
+  @override
+  void didUpdateWidget(covariant QueueSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.snapshot != widget.snapshot) {
+      oldWidget.snapshot.removeListener(_syncSnapshot);
+      widget.snapshot.addListener(_syncSnapshot);
+      _syncSnapshot();
+    }
+  }
+
+  void _syncSnapshot() {
+    if (!mounted) return;
+    final snapshot = widget.snapshot.value;
+    setState(() {
+      _snapshot = snapshot;
+      _queue = List.of(snapshot.queue);
+      _current = snapshot.current;
+      _currentIndex = snapshot.currentIndex;
+    });
+  }
+
+  @override
+  void dispose() {
+    widget.snapshot.removeListener(_syncSnapshot);
+    super.dispose();
+  }
+
+  void _play(Track track) {
+    widget.onPlay(track);
+    setState(() {
+      _current = track;
+      final index = _queue.indexWhere((item) => item.id == track.id);
+      if (index >= 0) {
+        _currentIndex = index;
+      } else {
+        _queue.add(track);
+        _currentIndex = _queue.length - 1;
+      }
+    });
+  }
+
+  void _reorder(int oldIndex, int newIndex) {
+    final upcomingStart = (_currentIndex + 1).clamp(0, _queue.length);
+    final absoluteOld = oldIndex + upcomingStart;
+    final absoluteNew = newIndex + upcomingStart;
+    if (absoluteOld <= _currentIndex || absoluteNew <= _currentIndex) return;
+    setState(() {
+      final track = _queue.removeAt(absoluteOld);
+      _queue.insert(absoluteNew, track);
+      _currentIndex = _queue.indexWhere((item) => item.id == _current?.id);
+    });
+    widget.onReorder(absoluteOld, absoluteNew);
+  }
+
+  void _remove(int absoluteIndex) {
+    if (absoluteIndex <= _currentIndex || absoluteIndex >= _queue.length) {
+      return;
+    }
+    setState(() => _queue.removeAt(absoluteIndex));
+    widget.onRemove(absoluteIndex);
+  }
+
+  void _clear() {
+    final keepThrough = _currentIndex + 1;
+    setState(() {
+      _queue = keepThrough <= 0 ? <Track>[] : _queue.take(keepThrough).toList();
+    });
+    widget.onClear();
+  }
+
+  Future<void> _loadMore() async {
+    if (_loadingMore) return;
+    setState(() {
+      _loadingMore = true;
+      _loadMoreMessage = null;
+    });
+    try {
+      final added = await widget.onLoadMore();
+      if (!mounted) return;
+      final known = _queue.map((track) => track.id).toSet();
+      setState(() {
+        _queue = [..._queue, ...added.where((track) => known.add(track.id))];
+        _currentIndex = _queue.indexWhere((item) => item.id == _current?.id);
+        if (added.isEmpty) {
+          _loadMoreMessage = 'No new recommendations right now.';
+        }
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _loadMoreMessage = 'Could not load more songs. Try again.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loadingMore = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final upcomingStart = (_currentIndex + 1).clamp(0, _queue.length);
+    final upcoming = _queue.skip(upcomingStart).toList(growable: false);
+    final earlier = _snapshot.recent
+        .where((track) => track.id != _current?.id)
+        .take(8)
+        .toList(growable: false);
+    final mediaSize = MediaQuery.sizeOf(context);
+    final height = mediaSize.height;
+    final horizontalInset = min(18.0, max(12.0, mediaSize.width * .045));
+    return SizedBox(
+      height: min(height * .9, 900),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              horizontalInset,
+              8,
+              horizontalInset,
+              16,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Listening sequence',
+                            style: TextStyle(
+                              fontSize: 22,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -.5,
+                            ),
+                          ),
+                          SizedBox(height: 3),
+                          Text(
+                            'Move songs to set what plays next.',
+                            style: TextStyle(
+                              color: LumaColors.muted,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close listening sequence',
+                      onPressed: () => Navigator.pop(context),
+                      icon: const Icon(Icons.close_rounded),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                if (_current case final track?) ...[
+                  const _QueueSectionLabel(label: 'NOW PLAYING'),
+                  const SizedBox(height: 7),
+                  _CurrentTrackTile(track: track),
+                ],
+                const SizedBox(height: 18),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final compact = constraints.maxWidth < 390;
+                    return Row(
+                      children: [
+                        Expanded(
+                          child: _QueueSectionLabel(
+                            label: 'COMING UP',
+                            detail:
+                                '${upcoming.length} ${upcoming.length == 1 ? 'song' : 'songs'}',
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: _loadingMore ? null : _loadMore,
+                          icon: _loadingMore
+                              ? const SizedBox.square(
+                                  dimension: 15,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    valueColor: AlwaysStoppedAnimation(
+                                      LumaColors.muted,
+                                    ),
+                                  ),
+                                )
+                              : const Icon(Icons.add_rounded, size: 17),
+                          label: Text(
+                            _loadingMore
+                                ? 'Finding…'
+                                : compact
+                                ? 'Add songs'
+                                : 'Add 7 songs',
+                          ),
+                          style: TextButton.styleFrom(
+                            foregroundColor: LumaColors.ink,
+                          ),
+                        ),
+                        if (upcoming.isNotEmpty)
+                          IconButton(
+                            tooltip: 'Clear upcoming songs',
+                            onPressed: _clear,
+                            icon: const Icon(Icons.clear_all_rounded, size: 19),
+                          ),
+                      ],
+                    );
+                  },
+                ),
+                if (_loadMoreMessage != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      _loadMoreMessage!,
+                      style: const TextStyle(
+                        color: LumaColors.muted,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ),
+                const Padding(
+                  padding: EdgeInsets.only(bottom: 5),
+                  child: Text(
+                    'Drag to reorder · tap a song to play next',
+                    style: TextStyle(color: LumaColors.muted, fontSize: 11),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Expanded(
+                  child: upcoming.isEmpty
+                      ? const Center(
+                          child: Padding(
+                            padding: EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.queue_music_rounded,
+                                  size: 34,
+                                  color: LumaColors.muted,
+                                ),
+                                SizedBox(height: 10),
+                                Text('No songs are lined up yet.'),
+                                SizedBox(height: 4),
+                                Text(
+                                  'Luma will keep adding recommendations while you listen.',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color: LumaColors.muted,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : ReorderableListView.builder(
+                          itemCount: upcoming.length,
+                          onReorderItem: (oldIndex, newIndex) {
+                            _reorder(oldIndex, newIndex);
+                          },
+                          itemBuilder: (context, index) {
+                            final track = upcoming[index];
+                            final queueIndex = upcomingStart + index;
+                            return _UpcomingTrackTile(
+                              key: ValueKey('queue-${track.id}'),
+                              track: track,
+                              position: index + 1,
+                              onPlay: () => _play(track),
+                              onRemove: () => _remove(queueIndex),
+                              dragHandle: ReorderableDragStartListener(
+                                index: index,
+                                child: const Icon(
+                                  Icons.drag_indicator_rounded,
+                                  color: LumaColors.muted,
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+                if (earlier.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  const _QueueSectionLabel(label: 'PLAYED EARLIER'),
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    height: 78,
+                    child: ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: earlier.length,
+                      separatorBuilder: (_, _) => const SizedBox(width: 10),
+                      itemBuilder: (context, index) {
+                        final track = earlier[index];
+                        return SizedBox(
+                          width: 190,
+                          child: InkWell(
+                            onTap: () => _play(track),
+                            borderRadius: BorderRadius.circular(6),
+                            child: Row(
+                              children: [
+                                TrackCover(track: track, size: 48, radius: 4),
+                                const SizedBox(width: 9),
+                                Expanded(
+                                  child: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        track.title,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      Text(
+                                        track.artist,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: LumaColors.muted,
+                                          fontSize: 10,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _QueueSectionLabel extends StatelessWidget {
+  const _QueueSectionLabel({required this.label, this.detail});
+
+  final String label;
+  final String? detail;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    children: [
+      Text(
+        label,
+        style: const TextStyle(
+          color: LumaColors.muted,
+          fontSize: 10,
+          fontWeight: FontWeight.w800,
+          letterSpacing: 1,
+        ),
+      ),
+      if (detail != null) ...[
+        const SizedBox(width: 8),
+        Text(
+          detail!,
+          style: const TextStyle(color: LumaColors.muted, fontSize: 11),
+        ),
+      ],
+    ],
+  );
+}
+
+class _CurrentTrackTile extends StatelessWidget {
+  const _CurrentTrackTile({required this.track});
+
+  final Track track;
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.all(10),
+    decoration: BoxDecoration(
+      color: LumaColors.surfaceRaised,
+      border: Border.all(color: LumaColors.border),
+      borderRadius: BorderRadius.circular(6),
+    ),
+    child: Row(
+      children: [
+        TrackCover(track: track, size: 48, radius: 4),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                track.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                track.artist,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: LumaColors.muted, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+        const Icon(Icons.equalizer_rounded, color: LumaColors.ink),
+      ],
+    ),
+  );
+}
+
+class _UpcomingTrackTile extends StatelessWidget {
+  const _UpcomingTrackTile({
+    super.key,
+    required this.track,
+    required this.position,
+    required this.onPlay,
+    required this.onRemove,
+    required this.dragHandle,
+  });
+
+  final Track track;
+  final int position;
+  final VoidCallback onPlay;
+  final VoidCallback onRemove;
+  final Widget dragHandle;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Colors.transparent,
+    child: InkWell(
+      onTap: onPlay,
+      borderRadius: BorderRadius.circular(6),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 24,
+              child: Text(
+                '$position',
+                style: const TextStyle(color: LumaColors.muted, fontSize: 11),
+              ),
+            ),
+            TrackCover(track: track, size: 46, radius: 4),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    track.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 13,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    track.artist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: LumaColors.muted,
+                      fontSize: 11,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Remove from upcoming',
+              onPressed: onRemove,
+              icon: const Icon(Icons.close_rounded, size: 18),
+              color: LumaColors.muted,
+            ),
+            dragHandle,
+          ],
+        ),
+      ),
+    ),
+  );
+}

@@ -2,22 +2,27 @@
 
 import Image from "next/image";
 import { useEffect, useMemo, useState } from "react";
-import { ArrowLeft, Globe, ListMusic, Play, Plus, Search } from "lucide-react";
+import { ArrowLeft, ChevronRight, Globe, ListMusic, Play, Plus, Search, Share2 } from "lucide-react";
 import { fetchPublicPlaylist, fetchPublicPlaylists } from "@/features/music/data/public-playlists";
 import type { PublicPlaylist, PublicPlaylistSummary, Track } from "@/features/music/domain/models";
+import { ListenerAvatar } from "@/components/luma/listener-avatar";
 
 type CommunityPlaylistsViewProps = {
   refreshKey: number;
+  playlistId: string | null;
   onPlay: (playlist: PublicPlaylist, index: number) => void;
   onAddToLibrary: (playlist: PublicPlaylist) => void;
+  onPlaylistChange: (playlistId: string | null) => void;
+  onShare: (playlist: PublicPlaylist) => void;
+  onOpenProfile: (profileId: string) => void;
 };
 
-export function CommunityPlaylistsView({ refreshKey, onPlay, onAddToLibrary }: CommunityPlaylistsViewProps) {
+export function CommunityPlaylistsView({ refreshKey, playlistId, onPlay, onAddToLibrary, onPlaylistChange, onShare, onOpenProfile }: CommunityPlaylistsViewProps) {
   const [playlists, setPlaylists] = useState<PublicPlaylistSummary[]>([]);
   const [selected, setSelected] = useState<PublicPlaylist | null>(null);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
-  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailLoading, setDetailLoading] = useState(Boolean(playlistId));
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -35,23 +40,26 @@ export function CommunityPlaylistsView({ refreshKey, onPlay, onAddToLibrary }: C
     return () => controller.abort();
   }, [refreshKey]);
 
+  useEffect(() => {
+    if (!playlistId) return;
+    let active = true;
+    void fetchPublicPlaylist(playlistId).then((playlist) => {
+      if (active) setSelected(playlist);
+    }).catch((cause: unknown) => {
+      if (active) setError(cause instanceof Error ? cause.message : "This playlist could not be opened.");
+    }).finally(() => {
+      if (active) setDetailLoading(false);
+    });
+    return () => { active = false; };
+  }, [playlistId]);
+
   const visiblePlaylists = useMemo(() => {
     const term = query.trim().toLocaleLowerCase();
     if (!term) return playlists;
     return playlists.filter((playlist) => (playlist.name + " " + playlist.description + " " + playlist.ownerName).toLocaleLowerCase().includes(term));
   }, [playlists, query]);
 
-  const openPlaylist = async (playlist: PublicPlaylistSummary) => {
-    setDetailLoading(true);
-    setError("");
-    try {
-      setSelected(await fetchPublicPlaylist(playlist.id));
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "This playlist could not be opened.");
-    } finally {
-      setDetailLoading(false);
-    }
-  };
+  const openPlaylist = (playlist: PublicPlaylistSummary) => onPlaylistChange(playlist.id);
 
   const playTrack = (playlist: PublicPlaylist, track: Track) => {
     const index = playlist.tracks.findIndex((item) => item.videoId === track.videoId);
@@ -64,12 +72,16 @@ export function CommunityPlaylistsView({ refreshKey, onPlay, onAddToLibrary }: C
         <div>
           <p className="eyebrow">Shared by listeners</p>
           <h2>{selected ? selected.name : "Community playlists"}</h2>
-          <p>{selected ? selected.description || (selected.trackCount + " songs · shared by " + selected.ownerName) : "Public mixes made by people listening on Luma."}</p>
+          <p>{selected ? selected.description || (selected.trackCount + " songs") : "Public mixes made by people listening on Luma."}</p>
         </div>
         {selected && (
           <div className="community-playlist-actions">
-            <button type="button" onClick={() => setSelected(null)}><ArrowLeft size={15} /> All playlists</button>
+            <button type="button" onClick={() => onPlaylistChange(null)}><ArrowLeft size={15} /> All playlists</button>
+            <button type="button" className="community-playlist-author" onClick={() => selected.ownerProfileId && onOpenProfile(selected.ownerProfileId)} disabled={!selected.ownerProfileId} aria-label={`View ${selected.ownerName}'s profile`}>
+              <ListenerAvatar src={selected.ownerAvatarUrl} name={selected.ownerName} size={24} />{selected.ownerName}<ChevronRight size={13} />
+            </button>
             <button type="button" onClick={() => onAddToLibrary(selected)}><Plus size={15} /> Add to my library</button>
+            <button type="button" onClick={() => onShare(selected)}><Share2 size={15} /> Share playlist</button>
             <button type="button" onClick={() => onPlay(selected, 0)} disabled={!selected.tracks.length}><Play size={15} fill="currentColor" /> Play</button>
           </div>
         )}
@@ -102,8 +114,11 @@ export function CommunityPlaylistsView({ refreshKey, onPlay, onAddToLibrary }: C
                 <article className="community-playlist-row" key={playlist.id} role="listitem">
                   <button type="button" className="community-playlist-open" onClick={() => void openPlaylist(playlist)}>
                     <span className="community-playlist-cover">{playlist.coverUrl ? <Image src={playlist.coverUrl} alt="" width={60} height={60} unoptimized /> : <ListMusic size={20} />}</span>
-                    <span className="community-playlist-copy"><strong>{playlist.name}</strong><small>{playlist.description || (playlist.trackCount + " songs")}</small><em>{playlist.ownerName} · {playlist.trackCount} {playlist.trackCount === 1 ? "song" : "songs"}</em></span>
+                    <span className="community-playlist-copy"><strong>{playlist.name}</strong><small>{playlist.description || (playlist.trackCount + " songs")}</small></span>
                     <Globe size={15} aria-label="Public playlist" />
+                  </button>
+                  <button type="button" className="community-playlist-owner" onClick={() => playlist.ownerProfileId && onOpenProfile(playlist.ownerProfileId)} disabled={!playlist.ownerProfileId} aria-label={`View ${playlist.ownerName}'s profile`}>
+                    <ListenerAvatar src={playlist.ownerAvatarUrl} name={playlist.ownerName} size={24} /><strong>{playlist.ownerName}</strong>
                   </button>
                   <button type="button" className="community-playlist-row-action" aria-label={"Open " + playlist.name} onClick={() => void openPlaylist(playlist)}>Open</button>
                 </article>

@@ -1,4 +1,4 @@
-import { resultColors } from "@/features/music/data/seed-tracks";
+import { legacySeedTrackIds, resultColors, seedTracks } from "@/features/music/data/seed-tracks";
 import type { ApiTrack, Track } from "@/features/music/domain/models";
 
 export const createUiId = () => {
@@ -47,10 +47,13 @@ export const mapApiTracks = (items: ApiTrack[]): Track[] => items.map((track, in
 }));
 
 export const normalizeSavedTrack = (track: Track): Track => {
-  let title = track.title.split("|")[0]
+  const legacySeedId = legacySeedTrackIds[track.videoId];
+  const canonicalSeed = legacySeedId ? seedTracks.find((seed) => seed.videoId === legacySeedId) : undefined;
+  const savedTrack = canonicalSeed ? { ...track, ...canonicalSeed } : track;
+  let title = savedTrack.title.split("|")[0]
     .replace(/\s*[\[(](?:official\s*)?(?:music\s*)?(?:video|audio|lyrics?|lyric video|visualizer|mv|hd|4k)[^\])]*[\])]/gi, "")
     .trim();
-  let artist = track.artist
+  let artist = savedTrack.artist
     .replace(/^Official\s+/i, "")
     .replace(/\s+Official$/i, "")
     .replace(/\s*-\s*Topic$/i, "")
@@ -61,6 +64,6 @@ export const normalizeSavedTrack = (track: Track): Track => {
     artist = parts[0].trim();
     title = parts[1].trim();
   }
-  const color = ["#d7ff3f", "#64e4b3", "#38d9a9"].includes(track.color.toLowerCase()) ? "#8b5cf6" : track.color;
-  return { ...track, title: title || track.title, artist: artist || track.artist, color };
+  const color = ["#d7ff3f", "#64e4b3", "#38d9a9"].includes(savedTrack.color.toLowerCase()) ? "#8b5cf6" : savedTrack.color;
+  return { ...savedTrack, title: title || savedTrack.title, artist: artist || savedTrack.artist, color };
 };

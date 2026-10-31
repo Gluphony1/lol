@@ -106,7 +106,7 @@ export const downloadTrack = async (track: Track, onBytes?: (loaded: number, tot
   // Use the exact endpoint used by the player. It is range-aware and already
   // proven by normal playback, while a browser's download endpoint may turn a
   // response into a managed file download before IndexedDB can save it.
-  const response = await fetch(streamUrl(track.videoId), {
+  const response = await fetch(streamUrl(track.videoId, track), {
     mode: "cors",
     cache: "no-store",
     headers: { Accept: "audio/*,video/*;q=0.9,*/*;q=0.1" },

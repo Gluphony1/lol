@@ -48,4 +48,5 @@ __pycache__/
 /outputs/
 /work/
 /local-backend/luma-profile.local.json
+/local-backend/luma-reports.local.json
 /local-backend/luma-profile.tmp

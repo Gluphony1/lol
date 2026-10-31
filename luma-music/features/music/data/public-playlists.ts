@@ -11,6 +11,7 @@ type PublicPlaylistResponse = {
 async function requestPublicPlaylists(url: string, init?: RequestInit) {
   const response = await fetch(url, {
     cache: "no-store",
+    credentials: "same-origin",
     ...init,
     headers: {
       "x-luma-device-id": getListenerDeviceId(),

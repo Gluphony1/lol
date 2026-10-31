@@ -57,6 +57,35 @@ CREATE TABLE IF NOT EXISTS luma_google_sessions (
 
 CREATE INDEX IF NOT EXISTS luma_google_sessions_expiry_idx ON luma_google_sessions(expires_at);
 
+-- Reports are private to the Luma operators. Screenshots are size-limited by
+-- the API and stored separately from listener profile payloads.
+CREATE TABLE IF NOT EXISTS luma_user_reports (
+    id uuid PRIMARY KEY,
+    category text NOT NULL CHECK (category IN ('bug', 'suggestion', 'preference')),
+    title text NOT NULL CHECK (char_length(title) BETWEEN 8 AND 100),
+    description text NOT NULL CHECK (char_length(description) BETWEEN 20 AND 2400),
+    page_path text NOT NULL DEFAULT '/',
+    submitter_profile_id uuid REFERENCES listening_profiles(id) ON DELETE SET NULL,
+    submitter_name text NOT NULL DEFAULT 'Listener',
+    screenshot_mime text,
+    screenshot_data bytea,
+    status text NOT NULL DEFAULT 'new' CHECK (status IN ('new', 'reviewing', 'accepted', 'duplicate', 'rejected', 'resolved')),
+    admin_note text NOT NULL DEFAULT '' CHECK (char_length(admin_note) <= 500),
+    claimed_by text,
+    claimed_at timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK ((screenshot_data IS NULL) = (screenshot_mime IS NULL)),
+    CHECK (screenshot_data IS NULL OR octet_length(screenshot_data) <= 286720)
+);
+
+ALTER TABLE luma_user_reports ADD COLUMN IF NOT EXISTS claimed_by text;
+ALTER TABLE luma_user_reports ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
+ALTER TABLE luma_user_reports ADD COLUMN IF NOT EXISTS resolved_by text NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS luma_user_reports_status_created_idx ON luma_user_reports(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS luma_user_reports_claimed_by_idx ON luma_user_reports(claimed_by) WHERE claimed_by IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS luma_tracks (
     video_id text PRIMARY KEY,
     title text NOT NULL DEFAULT 'Unknown track',
@@ -77,10 +106,19 @@ CREATE TABLE IF NOT EXISTS luma_profile_settings (
     volume integer NOT NULL DEFAULT 68 CHECK (volume BETWEEN 0 AND 100),
     dark_mode boolean NOT NULL DEFAULT true,
     notifications_read boolean NOT NULL DEFAULT false,
+    public_profile_enabled boolean NOT NULL DEFAULT false,
     current_track_id text REFERENCES luma_tracks(video_id) ON DELETE SET NULL,
     history_cursor integer NOT NULL DEFAULT 0,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+CREATE TABLE IF NOT EXISTS luma_system_settings (
+    setting_key text PRIMARY KEY,
+    setting_value jsonb NOT NULL DEFAULT '{}'::jsonb,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE luma_profile_settings ADD COLUMN IF NOT EXISTS public_profile_enabled boolean NOT NULL DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS luma_likes (
     profile_id text NOT NULL REFERENCES luma_profiles(profile_id) ON DELETE CASCADE,
@@ -119,13 +157,41 @@ CREATE TABLE IF NOT EXISTS luma_playlist_tracks (
     PRIMARY KEY (playlist_id, video_id)
 );
 
+-- Playlist IDs may be copied between listener profiles. Scope playlist track
+-- ownership to the profile so identical IDs on different devices cannot block
+-- a profile sync. This migration preserves existing rows and is safe on restart.
+ALTER TABLE luma_playlist_tracks ADD COLUMN IF NOT EXISTS profile_id text;
+UPDATE luma_playlist_tracks AS item
+SET profile_id = playlist.profile_id
+FROM luma_playlists AS playlist
+WHERE item.playlist_id = playlist.playlist_id
+  AND item.profile_id IS DISTINCT FROM playlist.profile_id;
+ALTER TABLE luma_playlist_tracks ALTER COLUMN profile_id SET NOT NULL;
+ALTER TABLE luma_playlist_tracks DROP CONSTRAINT IF EXISTS luma_playlist_tracks_playlist_id_fkey;
+ALTER TABLE luma_playlist_tracks DROP CONSTRAINT IF EXISTS luma_playlist_tracks_playlist_profile_fkey;
+ALTER TABLE luma_playlist_tracks DROP CONSTRAINT IF EXISTS luma_playlist_tracks_pkey;
+ALTER TABLE luma_playlists DROP CONSTRAINT IF EXISTS luma_playlists_pkey;
+ALTER TABLE luma_playlists ADD CONSTRAINT luma_playlists_pkey PRIMARY KEY (profile_id, playlist_id);
+ALTER TABLE luma_playlist_tracks ADD CONSTRAINT luma_playlist_tracks_playlist_profile_fkey
+    FOREIGN KEY (profile_id, playlist_id)
+    REFERENCES luma_playlists(profile_id, playlist_id) ON DELETE CASCADE;
+ALTER TABLE luma_playlist_tracks ADD CONSTRAINT luma_playlist_tracks_pkey
+    PRIMARY KEY (profile_id, playlist_id, video_id);
+
 CREATE TABLE IF NOT EXISTS luma_listening_history (
     profile_id text NOT NULL REFERENCES luma_profiles(profile_id) ON DELETE CASCADE,
     video_id text NOT NULL REFERENCES luma_tracks(video_id) ON DELETE CASCADE,
-    play_count integer NOT NULL DEFAULT 1 CHECK (play_count >= 0),
+    play_count bigint NOT NULL DEFAULT 1 CHECK (play_count >= 0),
     last_played_ms bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (profile_id, video_id)
 );
+
+-- Older installations stored millisecond timestamps in a 32-bit integer.
+-- Upgrade both counters in place so syncing an existing listening history
+-- cannot fail with PostgreSQL's "integer out of range" error.
+ALTER TABLE luma_listening_history
+    ALTER COLUMN play_count TYPE bigint USING play_count::bigint,
+    ALTER COLUMN last_played_ms TYPE bigint USING last_played_ms::bigint;
 
 CREATE TABLE IF NOT EXISTS luma_playback_history (
     profile_id text NOT NULL REFERENCES luma_profiles(profile_id) ON DELETE CASCADE,

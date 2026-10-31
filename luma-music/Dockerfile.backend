@@ -5,7 +5,7 @@ WORKDIR /app
 COPY local-backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt "psycopg[binary]>=3.2,<4"
 
-COPY local-backend/server.py local-backend/postgres-schema.sql ./
+COPY local-backend/server.py local-backend/reporting.py local-backend/postgres-schema.sql ./
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

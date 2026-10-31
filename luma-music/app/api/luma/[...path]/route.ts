@@ -9,6 +9,7 @@ const ALLOWED_ENDPOINTS = new Set([
   "artwork",
   "catalog",
   "download",
+  "google-session",
   "health",
   "lyrics",
   "mood-playlists",
@@ -17,10 +18,14 @@ const ALLOWED_ENDPOINTS = new Set([
   "profile",
   "profiles",
   "public-playlists",
+  "public-profiles",
   "recommend",
   "refresh",
+  "reports",
   "search",
+  "suggest",
   "stream",
+  "system",
 ]);
 
 const REQUEST_HEADERS = ["accept", "content-type", "range"];
@@ -28,17 +33,28 @@ const HOP_BY_HOP_HEADERS = ["connection", "keep-alive", "transfer-encoding", "up
 
 type RouteContext = { params: Promise<{ path: string[] }> };
 
+const REPORT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 function json(status: number, error: string) {
   return Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
 }
 
 async function forward(request: NextRequest, context: RouteContext) {
   const { path } = await context.params;
-  if (path.length !== 1 || !ALLOWED_ENDPOINTS.has(path[0])) {
+  const isBaseEndpoint = path.length === 1 && ALLOWED_ENDPOINTS.has(path[0]);
+  const isReportDetail = path.length === 2 && path[0] === "reports" && REPORT_ID_PATTERN.test(path[1]);
+  const isReportAdminAction = path.length === 2 && path[0] === "reports" && path[1] === "admin" && request.method === "POST";
+  const isSystemAction = path.length === 2 && path[0] === "system" &&
+    ((path[1] === "status" && ["GET", "HEAD"].includes(request.method)) ||
+      (path[1] === "maintenance" && request.method === "POST"));
+  if (!isBaseEndpoint && !isReportDetail && !isReportAdminAction && !isSystemAction) {
     return json(404, "Luma endpoint not found.");
   }
+  if (path[0] === "reports" && !["GET", "HEAD", "POST"].includes(request.method)) {
+    return json(405, "Method not allowed.");
+  }
 
-  const target = new URL(`/${path[0]}`, `${lumaBackendOrigin()}/`);
+  const target = new URL(`/${path.join("/")}`, `${lumaBackendOrigin()}/`);
   target.search = request.nextUrl.search;
 
   const headers = new Headers();
@@ -71,7 +87,11 @@ async function forward(request: NextRequest, context: RouteContext) {
         body = JSON.stringify(profilePayload);
         if (!headers.has("content-type")) headers.set("content-type", "application/json");
       } else {
-        body = await request.arrayBuffer();
+        const requestBody = await request.arrayBuffer();
+        if (path[0] === "reports" && requestBody.byteLength > 512 * 1024) {
+          return json(413, "The report is too large. Compress the screenshot and try again.");
+        }
+        body = requestBody;
       }
     }
     const upstream = await fetch(target, {

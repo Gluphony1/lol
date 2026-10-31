@@ -3,47 +3,72 @@ class Track {
   final String title;
   final String artist;
   final String album;
+  final String albumId;
   final String cover;
   final String source;
   final String uri;
   final int durationSeconds;
+  final int modifiedAtSeconds;
 
   const Track({
     required this.id,
     required this.title,
     required this.artist,
     required this.album,
+    this.albumId = '',
     required this.cover,
     required this.source,
     required this.uri,
     required this.durationSeconds,
+    this.modifiedAtSeconds = 0,
   });
 
-  bool get isLocal => source == 'device' || source == 'offline' || id.startsWith('local:');
+  bool get isLocal =>
+      source == 'device' || source == 'offline' || id.startsWith('local:');
   bool get isOffline => source == 'offline';
 
-  Track copyWith({String? source, String? uri}) => Track(
+  Track copyWith({
+    String? source,
+    String? uri,
+    String? cover,
+    int? modifiedAtSeconds,
+  }) => Track(
     id: id,
     title: title,
     artist: artist,
     album: album,
-    cover: cover,
+    albumId: albumId,
+    cover: cover ?? this.cover,
     source: source ?? this.source,
     uri: uri ?? this.uri,
     durationSeconds: durationSeconds,
+    modifiedAtSeconds: modifiedAtSeconds ?? this.modifiedAtSeconds,
   );
 
   factory Track.fromJson(Map<String, dynamic> json) {
     final id = '${json['videoId'] ?? json['id'] ?? ''}';
+    final rawDuration = json['durationSeconds'];
+    final durationSeconds = rawDuration is num
+        ? rawDuration.round()
+        : _durationFromText('${json['duration'] ?? ''}');
     return Track(
       id: id,
       title: '${json['title'] ?? 'Sin título'}',
-      artist: '${json['artist'] ?? 'Artista desconocido'}'.replaceAll('<unknown>', 'Artista desconocido'),
+      artist: '${json['artist'] ?? 'Artista desconocido'}'.replaceAll(
+        '<unknown>',
+        'Artista desconocido',
+      ),
       album: '${json['album'] ?? ''}',
-      cover: '${json['cover'] ?? (id.length == 11 ? 'https://i.ytimg.com/vi/$id/hqdefault.jpg' : '')}',
+      albumId: '${json['albumId'] ?? ''}',
+      cover:
+          '${json['cover'] ?? (id.length == 11 ? 'https://i.ytimg.com/vi/$id/hqdefault.jpg' : '')}',
       source: '${json['source'] ?? 'online'}',
       uri: '${json['uri'] ?? ''}',
-      durationSeconds: (json['durationSeconds'] as num?)?.round() ?? 0,
+      durationSeconds: durationSeconds,
+      modifiedAtSeconds:
+          (json['modifiedAtSeconds'] as num?)?.toInt() ??
+          (json['dateModified'] as num?)?.toInt() ??
+          0,
     );
   }
 
@@ -52,9 +77,17 @@ class Track {
     'title': title,
     'artist': artist,
     'album': album,
+    'albumId': albumId,
     'cover': cover,
     'source': source,
     'uri': uri,
     'durationSeconds': durationSeconds,
+    'modifiedAtSeconds': modifiedAtSeconds,
   };
+
+  static int _durationFromText(String value) {
+    final parts = value.split(':').map(int.tryParse).toList();
+    if (parts.isEmpty || parts.any((part) => part == null)) return 0;
+    return parts.fold<int>(0, (total, part) => total * 60 + part!);
+  }
 }

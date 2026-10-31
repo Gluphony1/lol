@@ -84,6 +84,12 @@ class GoogleAccountPersistenceTests(unittest.TestCase):
         self.assertEqual(server.read_profile(first_id)["liked"], ["first-track"])
         self.assertEqual(server.read_profile(second_id)["liked"], ["second-track"])
 
+        # A linked household profile must keep syncing after the initial join,
+        # even when later saves do not repeat the explicit join flag.
+        server.write_listener_profile(second_id, "Second listener renamed", "", "192.0.2.5", identity, device_id)
+        self.assertEqual(server.read_profile(second_id)["liked"], ["second-track"])
+        self.assertEqual(server.google_account_profile_ids(identity["sub"]), {first_id, second_id})
+
     def test_public_playlist_can_be_read_by_everyone_and_unpublished_by_its_owner(self):
         owner_id = str(uuid.uuid4())
         other_id = str(uuid.uuid4())

@@ -10,12 +10,20 @@ type ApiListenerProfile = {
 };
 
 type ProfilesResponse = { profiles?: ApiListenerProfile[]; error?: string };
+export type GoogleSession = { authenticated: boolean; email: string | null; profileId: string | null };
 
 export class ListenerProfileRequestError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
     this.name = "ListenerProfileRequestError";
   }
+}
+
+export async function fetchGoogleSession(signal?: AbortSignal): Promise<GoogleSession> {
+  const response = await fetch(`${localAudioApi()}/google-session`, { cache: "no-store", credentials: "same-origin", signal });
+  const payload = await response.json() as GoogleSession & { error?: string };
+  if (!response.ok) throw new Error(payload.error || "Could not check the Google session.");
+  return { authenticated: Boolean(payload.authenticated), email: payload.email || null, profileId: payload.profileId || null };
 }
 
 export async function fetchListenerProfiles(signal?: AbortSignal): Promise<ListenerProfile[]> {
