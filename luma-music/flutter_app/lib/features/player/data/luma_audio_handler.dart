@@ -16,6 +16,10 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
   VoidCallback? _skipNext;
   StreamSubscription<void>? _stateSubscription;
   StreamSubscription<Duration>? _positionSubscription;
+  Timer? _positionPublishTimer;
+  final Stopwatch _positionClock = Stopwatch()..start();
+  Duration? _lastPositionPublish;
+  static const _positionPublishInterval = Duration(seconds: 1);
 
   void bind({
     required AudioPlaybackService playback,
@@ -24,12 +28,14 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
   }) {
     _stateSubscription?.cancel();
     _positionSubscription?.cancel();
+    _positionPublishTimer?.cancel();
+    _positionPublishTimer = null;
     _playback = playback;
     _skipPrevious = onPrevious;
     _skipNext = onNext;
     _stateSubscription = playback.stateChanges.listen((_) => _publishState());
     _positionSubscription = playback.positionStream.listen(
-      (_) => _publishState(),
+      (_) => _schedulePositionPublish(),
     );
     _publishState();
   }
@@ -93,9 +99,30 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
     _skipNext?.call();
   }
 
+  void _schedulePositionPublish() {
+    final last = _lastPositionPublish;
+    if (last == null) {
+      _publishState();
+      return;
+    }
+    final elapsed = _positionClock.elapsed - last;
+    if (elapsed >= _positionPublishInterval) {
+      _publishState();
+      return;
+    }
+    if (_positionPublishTimer != null) return;
+    _positionPublishTimer = Timer(_positionPublishInterval - elapsed, () {
+      _positionPublishTimer = null;
+      _publishState();
+    });
+  }
+
   void _publishState() {
     final playback = _playback;
     if (playback == null) return;
+    _positionPublishTimer?.cancel();
+    _positionPublishTimer = null;
+    _lastPositionPublish = _positionClock.elapsed;
 
     final processingState = switch (playback.activeProcessingState) {
       ProcessingState.idle => AudioProcessingState.idle,

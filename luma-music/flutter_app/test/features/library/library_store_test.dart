@@ -34,6 +34,27 @@ void main() {
     expect(restored.queueIndex, 1);
     expect(restored.queue.last.uri, '/app/luma-downloads/next.mp3');
   });
+
+  test(
+    'dismissed queue recommendations persist per listener profile',
+    () async {
+      final store = LibraryStore();
+      final dismissedAt = DateTime.now().millisecondsSinceEpoch;
+
+      await store.save(
+        liked: const [],
+        recent: const [],
+        playlists: const [],
+        dismissedRecommendationAt: {'popped-track': dismissedAt},
+        profileId: 'listener-one',
+      );
+
+      final restored = await store.load(profileId: 'listener-one');
+      final otherProfile = await store.load(profileId: 'listener-two');
+      expect(restored.dismissedRecommendationAt, {'popped-track': dismissedAt});
+      expect(otherProfile.dismissedRecommendationAt, isEmpty);
+    },
+  );
 }
 
 Track _offlineTrack(String id) => Track(

@@ -14,12 +14,14 @@ class QueueSnapshot {
     required this.queue,
     required this.currentIndex,
     required this.recent,
+    this.recommendationContext = 'Picked from your listening',
   });
 
   final Track? current;
   final List<Track> queue;
   final int currentIndex;
   final List<Track> recent;
+  final String recommendationContext;
 }
 
 class QueueSheet extends StatefulWidget {
@@ -122,12 +124,16 @@ class _QueueSheetState extends State<QueueSheet> {
     }
     setState(() => _queue.removeAt(absoluteIndex));
     widget.onRemove(absoluteIndex);
+    setState(() => _loadMoreMessage = 'Removed from the sequence.');
   }
 
   void _clear() {
     final keepThrough = _currentIndex + 1;
     setState(() {
       _queue = keepThrough <= 0 ? <Track>[] : _queue.take(keepThrough).toList();
+      _loadMoreMessage = _current?.isLocal == true
+          ? 'Sequence cleared. Add music from this device when you’re ready.'
+          : 'Sequence cleared. Removed tracks are snoozed for 24 hours.';
     });
     widget.onClear();
   }
@@ -147,6 +153,9 @@ class _QueueSheetState extends State<QueueSheet> {
         _currentIndex = _queue.indexWhere((item) => item.id == _current?.id);
         if (added.isEmpty) {
           _loadMoreMessage = 'No new recommendations right now.';
+        } else {
+          _loadMoreMessage =
+              'Added ${added.length} songs · ${_snapshot.recommendationContext}';
         }
       });
     } catch (_) {
@@ -272,16 +281,64 @@ class _QueueSheetState extends State<QueueSheet> {
                   },
                 ),
                 if (_loadMoreMessage != null)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
+                  AnimatedSwitcher(
+                    duration: LumaMotion.duration(context, LumaMotion.ui),
+                    switchInCurve: LumaMotion.enterCurve,
+                    switchOutCurve: LumaMotion.exitCurve,
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: animation.drive(
+                          Tween<Offset>(
+                            begin: const Offset(0, .12),
+                            end: Offset.zero,
+                          ),
+                        ),
+                        child: child,
+                      ),
+                    ),
+                    child: Padding(
+                      key: ValueKey(_loadMoreMessage),
+                      padding: const EdgeInsets.only(bottom: 4),
+                      child: Text(
+                        _loadMoreMessage!,
+                        style: const TextStyle(
+                          color: LumaColors.muted,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                  ),
+                AnimatedSwitcher(
+                  duration: LumaMotion.duration(context, LumaMotion.ui),
+                  switchInCurve: LumaMotion.enterCurve,
+                  switchOutCurve: LumaMotion.exitCurve,
+                  transitionBuilder: (child, animation) => FadeTransition(
+                    opacity: animation,
+                    child: SlideTransition(
+                      position: animation.drive(
+                        Tween<Offset>(
+                          begin: const Offset(0, .08),
+                          end: Offset.zero,
+                        ),
+                      ),
+                      child: child,
+                    ),
+                  ),
+                  child: Padding(
+                    key: ValueKey(_snapshot.recommendationContext),
+                    padding: const EdgeInsets.only(bottom: 5),
                     child: Text(
-                      _loadMoreMessage!,
+                      _snapshot.recommendationContext,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: LumaColors.muted,
                         fontSize: 11,
                       ),
                     ),
                   ),
+                ),
                 const Padding(
                   padding: EdgeInsets.only(bottom: 5),
                   child: Text(
@@ -291,57 +348,78 @@ class _QueueSheetState extends State<QueueSheet> {
                 ),
                 const SizedBox(height: 6),
                 Expanded(
-                  child: upcoming.isEmpty
-                      ? const Center(
-                          child: Padding(
-                            padding: EdgeInsets.all(24),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(
-                                  Icons.queue_music_rounded,
-                                  size: 34,
-                                  color: LumaColors.muted,
-                                ),
-                                SizedBox(height: 10),
-                                Text('No songs are lined up yet.'),
-                                SizedBox(height: 4),
-                                Text(
-                                  'Luma will keep adding recommendations while you listen.',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
+                  child: AnimatedSwitcher(
+                    duration: LumaMotion.duration(context, LumaMotion.ui),
+                    switchInCurve: LumaMotion.enterCurve,
+                    switchOutCurve: LumaMotion.exitCurve,
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: animation,
+                      child: SlideTransition(
+                        position: animation.drive(
+                          Tween<Offset>(
+                            begin: const Offset(0, .025),
+                            end: Offset.zero,
+                          ),
+                        ),
+                        child: child,
+                      ),
+                    ),
+                    child: upcoming.isEmpty
+                        ? Center(
+                            key: const ValueKey('queue-empty'),
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.queue_music_rounded,
+                                    size: 34,
                                     color: LumaColors.muted,
-                                    fontSize: 12,
+                                  ),
+                                  const SizedBox(height: 10),
+                                  const Text('No songs are lined up yet.'),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _current?.isLocal == true
+                                        ? 'Add music from this device to keep local playback going.'
+                                        : 'Add songs here, or let autoplay find a related track when this one ends.',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: LumaColors.muted,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        : ReorderableListView.builder(
+                            key: const ValueKey('queue-list'),
+                            itemCount: upcoming.length,
+                            onReorderItem: (oldIndex, newIndex) {
+                              _reorder(oldIndex, newIndex);
+                            },
+                            itemBuilder: (context, index) {
+                              final track = upcoming[index];
+                              final queueIndex = upcomingStart + index;
+                              return _UpcomingTrackTile(
+                                key: ValueKey('queue-${track.id}'),
+                                track: track,
+                                position: index + 1,
+                                onPlay: () => _play(track),
+                                onRemove: () => _remove(queueIndex),
+                                dragHandle: ReorderableDragStartListener(
+                                  index: index,
+                                  child: const Icon(
+                                    Icons.drag_indicator_rounded,
+                                    color: LumaColors.muted,
                                   ),
                                 ),
-                              ],
-                            ),
+                              );
+                            },
                           ),
-                        )
-                      : ReorderableListView.builder(
-                          itemCount: upcoming.length,
-                          onReorderItem: (oldIndex, newIndex) {
-                            _reorder(oldIndex, newIndex);
-                          },
-                          itemBuilder: (context, index) {
-                            final track = upcoming[index];
-                            final queueIndex = upcomingStart + index;
-                            return _UpcomingTrackTile(
-                              key: ValueKey('queue-${track.id}'),
-                              track: track,
-                              position: index + 1,
-                              onPlay: () => _play(track),
-                              onRemove: () => _remove(queueIndex),
-                              dragHandle: ReorderableDragStartListener(
-                                index: index,
-                                child: const Icon(
-                                  Icons.drag_indicator_rounded,
-                                  color: LumaColors.muted,
-                                ),
-                              ),
-                            );
-                          },
-                        ),
+                  ),
                 ),
                 if (earlier.isNotEmpty) ...[
                   const SizedBox(height: 8),

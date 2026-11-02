@@ -17,6 +17,8 @@ class LibraryStore {
   static const _queueIndexKey = 'luma-flutter-queue-index';
   static const _currentKey = 'luma-flutter-current';
   static const _playedKey = 'luma-flutter-played-ids';
+  static const _dismissedRecommendationsKey =
+      'luma-flutter-dismissed-recommendations';
   static const _profileNameKey = 'luma-flutter-profile-name';
   static const _profileAvatarKey = 'luma-flutter-profile-avatar';
   static const _profileAccentKey = 'luma-flutter-profile-accent';
@@ -51,6 +53,9 @@ class LibraryStore {
       current: await _readTrack(scoped(_currentKey)),
       playedIds: (prefs.getStringList(scoped(_playedKey)) ?? const <String>[])
           .toSet(),
+      dismissedRecommendationAt: await _readTimestamps(
+        scoped(_dismissedRecommendationsKey),
+      ),
       profileName: prefs.getString(scoped(_profileNameKey)) ?? 'Luma listener',
       profileAvatar: prefs.getString(scoped(_profileAvatarKey)) ?? '',
       profileAccent: prefs.getString(scoped(_profileAccentKey)) ?? '#6f66df',
@@ -74,6 +79,7 @@ class LibraryStore {
     int queueIndex = -1,
     Track? current,
     Set<String> playedIds = const {},
+    Map<String, int> dismissedRecommendationAt = const {},
     String? profileId,
     String profileName = 'Luma listener',
     String profileAvatar = '',
@@ -121,6 +127,12 @@ class LibraryStore {
     await prefs.setStringList(
       _scopedKey(_playedKey, profileId),
       playedIds.take(150).toList(),
+    );
+    final recentDismissals = dismissedRecommendationAt.entries.toList()
+      ..sort((first, second) => second.value.compareTo(first.value));
+    await prefs.setString(
+      _scopedKey(_dismissedRecommendationsKey, profileId),
+      jsonEncode(Map.fromEntries(recentDismissals.take(300))),
     );
     await prefs.setString(_scopedKey(_profileNameKey, profileId), profileName);
     await prefs.setString(
@@ -192,6 +204,16 @@ class LibraryStore {
     }
   }
 
+  Future<Map<String, int>> _readTimestamps(String key) async {
+    final prefs = await SharedPreferences.getInstance();
+    try {
+      final decoded = jsonDecode(prefs.getString(key) ?? '{}') as Map;
+      return decoded.map((id, raw) => MapEntry('$id', (raw as num).toInt()));
+    } catch (_) {
+      return {};
+    }
+  }
+
   Future<Track?> _readTrack(String key) async {
     final prefs = await SharedPreferences.getInstance();
     final value = prefs.getString(key);
@@ -217,6 +239,7 @@ class LibrarySnapshot {
   final int queueIndex;
   final Track? current;
   final Set<String> playedIds;
+  final Map<String, int> dismissedRecommendationAt;
   final String profileName;
   final String profileAvatar;
   final String profileAccent;
@@ -234,6 +257,7 @@ class LibrarySnapshot {
     required this.queueIndex,
     required this.current,
     required this.playedIds,
+    required this.dismissedRecommendationAt,
     required this.profileName,
     required this.profileAvatar,
     required this.profileAccent,

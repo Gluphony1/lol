@@ -128,6 +128,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   List<SearchEntity> _searchArtists = [];
   List<SearchEntity> _searchAlbums = [];
   List<Track> _suggestedTracks = [];
+  List<Track> _queueRecommendations = [];
+  String? _queueRecommendationsKey;
   List<Track> _queue = [];
   int _queueIndex = -1;
   final ValueNotifier<QueueSnapshot> _queueSnapshot =
@@ -143,6 +145,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   Timer? _recommendationRefreshTimer;
   Timer? _maintenanceTimer;
   final Set<String> _playedTrackIds = {};
+  Map<String, int> _dismissedRecommendationAt = {};
   List<Track> _liked = [];
   Set<String> _removedLikedIds = {};
   Map<String, Map<String, dynamic>> _likedChanges = {};
@@ -351,6 +354,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _profileAvatar = snapshot.profileAvatar;
     _profileAccent = snapshot.profileAccent;
     _publicProfileEnabled = snapshot.publicProfileEnabled;
+    _dismissedRecommendationAt = Map.of(snapshot.dismissedRecommendationAt);
+    _pruneDismissedRecommendations();
     _playedTrackIds.addAll(_recent.map((track) => track.id));
     _playedTrackIds.addAll(snapshot.playedIds);
     _playlists = snapshot.playlists;
@@ -421,6 +426,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     final profileAccent = _profileAccent;
     final publicProfileEnabled = _publicProfileEnabled;
     final playedIds = Set<String>.of(_playedTrackIds);
+    final dismissedRecommendationAt = Map<String, int>.of(
+      _dismissedRecommendationAt,
+    );
     final save = _librarySaveTail.then(
       (_) => _libraryStore.save(
         liked: liked,
@@ -433,6 +441,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         queueIndex: queueIndex,
         current: current,
         playedIds: playedIds,
+        dismissedRecommendationAt: dismissedRecommendationAt,
         profileId: profileId,
         profileName: profileName,
         profileAvatar: profileAvatar,
@@ -779,6 +788,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _likedChanges = snapshot.likedChanges;
       _recent = snapshot.recent;
       _listeningHistory = snapshot.listeningHistory;
+      _dismissedRecommendationAt = Map.of(snapshot.dismissedRecommendationAt);
+      _pruneDismissedRecommendations();
       _profileName = snapshot.profileName;
       _profileAvatar = snapshot.profileAvatar;
       _profileAccent = snapshot.profileAccent;
@@ -809,6 +820,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _likedChanges = snapshot.likedChanges;
       _recent = snapshot.recent;
       _listeningHistory = snapshot.listeningHistory;
+      _dismissedRecommendationAt = Map.of(snapshot.dismissedRecommendationAt);
+      _pruneDismissedRecommendations();
       _profileName = snapshot.profileName;
       _profileAvatar = snapshot.profileAvatar;
       _profileAccent = snapshot.profileAccent;
@@ -943,6 +956,60 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         .toList(growable: false);
   }
 
+  static const _recommendationSnoozeDuration = Duration(hours: 24);
+
+  Set<String> get _dismissedRecommendationIds {
+    final cutoff = DateTime.now()
+        .subtract(_recommendationSnoozeDuration)
+        .millisecondsSinceEpoch;
+    return _dismissedRecommendationAt.entries
+        .where((entry) => entry.value >= cutoff)
+        .map((entry) => entry.key)
+        .toSet();
+  }
+
+  void _pruneDismissedRecommendations() {
+    final cutoff = DateTime.now()
+        .subtract(_recommendationSnoozeDuration)
+        .millisecondsSinceEpoch;
+    _dismissedRecommendationAt.removeWhere(
+      (_, timestamp) => timestamp < cutoff,
+    );
+  }
+
+  void _snoozeRemovedTracks(Iterable<Track> tracks) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    for (final track in tracks) {
+      if (!track.isLocal && track.id.isNotEmpty) {
+        _dismissedRecommendationAt[track.id] = now;
+      }
+    }
+    _pruneDismissedRecommendations();
+    final dismissedIds = _dismissedRecommendationIds;
+    _suggestedTracks = _suggestedTracks
+        .where((track) => !dismissedIds.contains(track.id))
+        .toList(growable: false);
+  }
+
+  List<Track> get _queueSeedTracks {
+    final current = _current;
+    if (current == null || current.isLocal) return _tasteSeedTracks;
+    return [current];
+  }
+
+  String get _queueRecommendationContext {
+    final current = _current;
+    if (current == null) return 'Picked from your listening';
+    if (current.source == 'offline') return 'From your Luma downloads';
+    if (current.isLocal) return 'From this device';
+    if (_activeGenre != null &&
+        _genreTracks.any((track) => track.id == current.id)) {
+      return 'More ${_activeGenre!.toLowerCase()} picks';
+    }
+    final artist = current.artist.trim();
+    return artist.isEmpty ? 'Similar to this track' : 'Around $artist';
+  }
+
   String _genreKey(String value) =>
       value.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), ' ').trim();
 
@@ -1074,15 +1141,17 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       final incoming = await LumaApi(_client, _baseUrl).recommend(
         seeds: seeds,
         excluded: [..._suggestedTracks, ..._queue, ..._recent],
-        excludedIds: _playedTrackIds,
+        excludedIds: {..._playedTrackIds, ..._dismissedRecommendationIds},
       );
       if (!mounted || requestId != _recommendationRequestId) return;
       final unique = <String>{};
+      final dismissedIds = _dismissedRecommendationIds;
       final recommendations = incoming
           .where(
             (track) =>
                 !track.isLocal &&
                 track.id != _current?.id &&
+                !dismissedIds.contains(track.id) &&
                 unique.add(track.id),
           )
           .take(24)
@@ -1136,10 +1205,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       final incoming = await LumaApi(_client, _baseUrl).recommend(
         seeds: seeds,
         excluded: [..._genreTracks, ..._queue, ..._recent, ..._liked],
-        excludedIds: _playedTrackIds,
+        excludedIds: {..._playedTrackIds, ..._dismissedRecommendationIds},
       );
       if (!mounted || _activeGenre != genre) return const <Track>[];
-      final seen = {...genreIds, ..._queue.map((track) => track.id)};
+      final seen = {
+        ...genreIds,
+        ..._queue.map((track) => track.id),
+        ..._dismissedRecommendationIds,
+      };
       final fresh = incoming
           .where((track) => seen.add(track.id))
           .take(maxAppends)
@@ -1204,12 +1277,20 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         maxAppends: maxAppends,
       );
     }
+    final seeds = _queueSeedTracks;
+    final recommendationKey = seeds.map((track) => track.id).join('|');
+    if (_queueRecommendationsKey != recommendationKey) {
+      _queueRecommendations = const <Track>[];
+      _queueRecommendationsKey = recommendationKey;
+    }
     final alreadyQueued = _queue.map((track) => track.id).toSet();
-    final stockedRecommendations = _suggestedTracks
+    final dismissedIds = _dismissedRecommendationIds;
+    final stockedRecommendations = _queueRecommendations
         .where(
           (track) =>
               !alreadyQueued.contains(track.id) &&
-              !_playedTrackIds.contains(track.id),
+              !_playedTrackIds.contains(track.id) &&
+              !dismissedIds.contains(track.id),
         )
         .take(maxAppends)
         .toList(growable: false);
@@ -1230,22 +1311,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
       return stockedRecommendations;
     }
-    if (_suggestedTracks.isEmpty && !quiet && !autoplay) {
-      await _loadPersonalizedRecommendations(force: true);
-      if (_suggestedTracks.isNotEmpty) {
-        final fresh = _suggestedTracks
-            .where((track) => !_queue.any((item) => item.id == track.id))
-            .take(maxAppends)
-            .toList(growable: false);
-        if (fresh.isNotEmpty) {
-          setState(() => _queue = [..._queue, ...fresh].take(150).toList());
-          _publishQueueSnapshot();
-          _saveLibrary();
-          return fresh;
-        }
-      }
-    }
-    final seeds = _tasteSeedTracks;
     if (seeds.isEmpty && _current == null && _online.isEmpty) {
       await _searchOnline(_lastDiscoverQuery);
       return const <Track>[];
@@ -1257,19 +1322,26 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       final incoming =
           (await LumaApi(_client, _baseUrl).recommend(
                 seeds: seeds,
-                excluded: [..._queue, ..._suggestedTracks, ..._recent],
+                excluded: [..._queue, ..._recent],
                 excludedIds: {
                   ..._playedTrackIds,
+                  ..._dismissedRecommendationIds,
                   ..._queue.map((track) => track.id),
                 },
               ))
               .where(
                 (track) =>
                     !_playedTrackIds.contains(track.id) &&
+                    !_dismissedRecommendationIds.contains(track.id) &&
                     !_queue.any((existing) => existing.id == track.id),
               )
               .toList();
-      if (!mounted) return const <Track>[];
+      final activeRecommendationKey = _queueSeedTracks
+          .map((track) => track.id)
+          .join('|');
+      if (!mounted || activeRecommendationKey != recommendationKey) {
+        return const <Track>[];
+      }
       final appended = <Track>[];
       for (final track in incoming) {
         if (_queue.every((existing) => existing.id != track.id) &&
@@ -1283,11 +1355,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       addedTracks = boundedAdds;
       setState(() {
         _queue = [..._queue, ...boundedAdds].take(150).toList();
-        _suggestedTracks = [
-          ..._suggestedTracks,
+        final queuedRecommendationIds = _queueRecommendations
+            .map((track) => track.id)
+            .toSet();
+        _queueRecommendations = [
+          ..._queueRecommendations,
           ...boundedAdds.where(
-            (track) =>
-                _suggestedTracks.every((existing) => existing.id != track.id),
+            (track) => queuedRecommendationIds.add(track.id),
           ),
         ].take(120).toList();
         if (_navIndex == 1 && _search.text.trim().isNotEmpty) {
@@ -1487,6 +1561,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       queue: List.unmodifiable(_queue),
       currentIndex: _currentQueueIndex,
       recent: List.unmodifiable(_recent),
+      recommendationContext: _queueRecommendationContext,
     );
   }
 
@@ -1750,6 +1825,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     if (index <= _currentQueueIndex || index < 0 || index >= _queue.length) {
       return;
     }
+    _snoozeRemovedTracks([_queue[index]]);
     setState(() => _queue.removeAt(index));
     _publishQueueSnapshot();
     _saveLibrary();
@@ -1758,6 +1834,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   void _clearUpcoming() {
     final index = _currentQueueIndex;
+    final removed = index < 0
+        ? List<Track>.of(_queue)
+        : _queue.skip(index + 1).toList(growable: false);
+    _snoozeRemovedTracks(removed);
     setState(() {
       _queue = index < 0 ? <Track>[] : _queue.take(index + 1).toList();
       _queueIndex = index < 0 ? -1 : index;
