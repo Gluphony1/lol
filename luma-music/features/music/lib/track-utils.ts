@@ -33,6 +33,43 @@ export const discoveryScore = (value: string, salt: string) => {
   return hash >>> 0;
 };
 
+const recordingText = (value: string) => value
+  .normalize("NFD")
+  .replace(/[\u0300-\u036f]/g, "")
+  .toLocaleLowerCase()
+  // Provider results often differ only by a delivery label. Keep meaningful
+  // edits such as remix, live, acoustic, slowed, and sped-up in the identity.
+  .replace(/\s*(?:\(|\[|-|–|—)?\s*(?:official\s+)?(?:music\s+)?(?:video|audio|lyrics?(?:\s+video)?|visuali[sz]er|mv|4k|hd)\s*(?:\)|\])?\s*$/i, " ")
+  .replace(/[^a-z0-9]+/g, " ")
+  .trim()
+  .replace(/\s+/g, " ");
+
+/** Stable key for the same catalog recording when providers expose different video IDs. */
+export const trackRecordingKey = (track: Pick<Track, "videoId" | "title" | "artist" | "localUrl">) => {
+  if (track.localUrl || track.videoId.startsWith("local-")) return `local:${track.videoId}`;
+  const title = recordingText(track.title);
+  const artists = track.artist
+    .split(/,|\s+&\s+|\s+feat(?:uring)?\.?\s+|\s+with\s+/i)
+    .map(recordingText)
+    .filter(Boolean)
+    .sort();
+  return title && artists.length
+    ? `online:${title}|${artists.join("|")}`
+    : `id:${track.videoId}`;
+};
+
+export const uniqueRecordingTracks = (tracks: Track[], excluded: Track[] = []) => {
+  const seen = new Set(excluded.map(trackRecordingKey));
+  const unique: Track[] = [];
+  for (const track of tracks) {
+    const key = trackRecordingKey(track);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(track);
+  }
+  return unique;
+};
+
 export const mapApiTracks = (items: ApiTrack[]): Track[] => items.map((track, index) => ({
   id: track.videoId,
   videoId: track.videoId,

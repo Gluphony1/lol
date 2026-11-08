@@ -86,6 +86,23 @@ ALTER TABLE luma_user_reports ADD COLUMN IF NOT EXISTS resolved_by text NOT NULL
 CREATE INDEX IF NOT EXISTS luma_user_reports_status_created_idx ON luma_user_reports(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS luma_user_reports_claimed_by_idx ON luma_user_reports(claimed_by) WHERE claimed_by IS NOT NULL;
 
+-- Public, private-to-the-reporter activity feed. Maintainer notes and emails
+-- never enter this table; it only records safe state-change metadata.
+CREATE TABLE IF NOT EXISTS luma_user_report_events (
+    id uuid PRIMARY KEY,
+    report_id uuid NOT NULL REFERENCES luma_user_reports(id) ON DELETE CASCADE,
+    submitter_profile_id uuid NOT NULL REFERENCES listening_profiles(id) ON DELETE CASCADE,
+    event_type text NOT NULL CHECK (event_type IN ('claimed', 'released', 'status_changed', 'updated')),
+    status text NOT NULL CHECK (status IN ('new', 'reviewing', 'accepted', 'duplicate', 'rejected', 'resolved')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    read_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS luma_user_report_events_profile_created_idx
+    ON luma_user_report_events(submitter_profile_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS luma_user_report_events_unread_idx
+    ON luma_user_report_events(submitter_profile_id, created_at DESC) WHERE read_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS luma_tracks (
     video_id text PRIMARY KEY,
     title text NOT NULL DEFAULT 'Unknown track',

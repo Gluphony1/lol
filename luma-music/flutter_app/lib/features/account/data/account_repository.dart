@@ -147,12 +147,16 @@ class AccountRepository {
     required String id,
     required String name,
     required String avatarUrl,
+    String? profileAccent,
     String? googleAccessToken,
     bool joinGoogleGroup = false,
   }) async {
     final tokenFields = googleAccessToken == null
         ? null
         : {'googleAccessToken': googleAccessToken};
+    final accentFields = profileAccent == null
+        ? const <String, String>{}
+        : {'profileAccent': profileAccent};
     await _request(
       'POST',
       '/profiles',
@@ -160,6 +164,7 @@ class AccountRepository {
         'id': id,
         'displayName': name,
         'avatarId': avatarUrl,
+        ...accentFields,
         ...?tokenFields,
         if (joinGoogleGroup) 'joinGoogleGroup': true,
       },
@@ -197,7 +202,9 @@ class AccountRepository {
 
   Future<Map<String, dynamic>> systemStatus() async {
     final payload = await _request('GET', '/system/status');
-    return Map<String, dynamic>.from(payload['maintenance'] as Map? ?? const {});
+    return Map<String, dynamic>.from(
+      payload['maintenance'] as Map? ?? const {},
+    );
   }
 
   Future<Map<String, dynamic>> publicPlaylist(String playlistId) async {
@@ -372,6 +379,7 @@ class ListenerProfile {
     required this.avatarUrl,
     required this.createdAt,
     this.familySynced = false,
+    this.profileAccent = '#606B78',
   });
 
   final String id;
@@ -379,6 +387,7 @@ class ListenerProfile {
   final String avatarUrl;
   final int createdAt;
   final bool familySynced;
+  final String profileAccent;
 
   factory ListenerProfile.fromJson(Map<String, dynamic> json) =>
       ListenerProfile(
@@ -387,6 +396,7 @@ class ListenerProfile {
         avatarUrl: '${json['avatarDataUrl'] ?? ''}',
         createdAt: (json['createdAt'] as num?)?.toInt() ?? 0,
         familySynced: json['familySynced'] == true,
+        profileAccent: '${json['profileAccent'] ?? '#606B78'}',
       );
 }
 

@@ -7,6 +7,7 @@ type ApiListenerProfile = {
   avatarDataUrl: string;
   createdAt: number;
   familySynced?: boolean;
+  profileAccent?: string;
 };
 
 type ProfilesResponse = { profiles?: ApiListenerProfile[]; error?: string };
@@ -32,11 +33,11 @@ export async function fetchListenerProfiles(signal?: AbortSignal): Promise<Liste
   if (!response.ok) throw new ListenerProfileRequestError(payload.error || "Could not load listener profiles.", response.status, payload.code);
   return Array.isArray(payload.profiles)
     ? payload.profiles.filter((profile) => profile && typeof profile.id === "string" && typeof profile.name === "string")
-      .map((profile) => ({ ...profile, avatarDataUrl: profile.avatarDataUrl || "", createdAt: Number(profile.createdAt) || Date.now(), deviceId: getListenerDeviceId(), syncPending: false }))
+      .map((profile) => ({ ...profile, avatarDataUrl: profile.avatarDataUrl || "", createdAt: Number(profile.createdAt) || Date.now(), profileAccent: profile.profileAccent || "#606B78", deviceId: getListenerDeviceId(), syncPending: false }))
     : [];
 }
 
-export async function saveListenerProfileRemote(profile: Pick<ListenerProfile, "id" | "name" | "avatarDataUrl">, googleAccessToken?: string, joinGoogleGroup = false): Promise<void> {
+export async function saveListenerProfileRemote(profile: Pick<ListenerProfile, "id" | "name" | "avatarDataUrl"> & Partial<Pick<ListenerProfile, "profileAccent">>, googleAccessToken?: string, joinGoogleGroup = false): Promise<void> {
   const response = await fetch(`${localAudioApi()}/profiles`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-luma-device-id": getListenerDeviceId() },
@@ -44,6 +45,7 @@ export async function saveListenerProfileRemote(profile: Pick<ListenerProfile, "
       id: profile.id,
       displayName: profile.name,
       avatarId: profile.avatarDataUrl,
+      ...(profile.profileAccent ? { profileAccent: profile.profileAccent } : {}),
       ...(googleAccessToken ? { googleAccessToken } : {}),
       ...(joinGoogleGroup ? { joinGoogleGroup: true } : {}),
     }),

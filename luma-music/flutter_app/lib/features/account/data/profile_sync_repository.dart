@@ -348,6 +348,7 @@ class ProfileSyncRepository {
     Map<String, Map<String, dynamic>> likedChanges = const {},
     required List<Track> recent,
     required List<Playlist> playlists,
+    Iterable<String> removedPlaylistIds = const [],
     required List<Map<String, dynamic>> listeningHistory,
     required List<Track> queue,
     required int queueIndex,
@@ -382,6 +383,10 @@ class ProfileSyncRepository {
       'likedChanges': likedChanges,
       'likedTracks': liked
           .map((track) => track.toJson())
+          .toList(growable: false),
+      'removedPlaylistIds': removedPlaylistIds
+          .toSet()
+          .take(1000)
           .toList(growable: false),
       if (current != null && !current.isLocal) 'current': current.toJson(),
       'volume': volume,
@@ -534,10 +539,16 @@ Map<String, dynamic> mergeProfileSnapshots(
   result['removedLikedIds'] = effectiveRemovedLikedIds.toList(growable: false);
   result['likedChanges'] = likedChanges;
   result['likedTracks'] = likedTracks;
-  result['playlists'] = _mergePlaylists(
-    local['playlists'],
-    remote['playlists'],
-  );
+  final removedPlaylistIds = <String>{
+    ..._stringList(local['removedPlaylistIds']),
+    ..._stringList(remote['removedPlaylistIds']),
+  }.take(1000).toSet();
+  result['removedPlaylistIds'] = removedPlaylistIds.toList(growable: false);
+  result['playlists'] = _mergePlaylists(local['playlists'], remote['playlists'])
+      .where(
+        (playlist) => !removedPlaylistIds.contains('${playlist['id'] ?? ''}'),
+      )
+      .toList(growable: false);
   result['playbackHistory'] = _mergeTracks(
     _trackList(local['playbackHistory']),
     _trackList(remote['playbackHistory']),

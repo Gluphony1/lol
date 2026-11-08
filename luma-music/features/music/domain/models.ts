@@ -42,6 +42,7 @@ export type PublicListenerProfile = {
   id: string;
   displayName: string;
   avatarUrl: string;
+  profileAccent: string;
   sharesListeningStats: boolean;
   publicPlaylists: PublicPlaylistSummary[];
   topSongs: { videoId: string; title: string; artist: string; album: string; cover: string; duration: string; plays: number }[];
@@ -85,6 +86,7 @@ export type SavedProfile = {
   playbackHistory?: Track[];
   historyCursor?: number;
   playlists?: Playlist[];
+  removedPlaylistIds?: string[];
   profileName?: string;
   profileEmail?: string;
   profileAvatar?: string;

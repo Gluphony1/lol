@@ -88,14 +88,19 @@ class LumaApi {
         .toList(growable: false);
   }
 
-  Future<List<Track>> moodPlaylistTracks(String params) async {
+  Future<({List<Track> tracks, bool hasMore})> moodPlaylistTracks(
+    String params, {
+    int page = 0,
+  }) async {
     final payload = await _get('/mood-playlists', {
       'params': params,
+      'page': '$page',
     }, timeout: const Duration(seconds: 45));
-    return (payload['tracks'] as List<dynamic>? ?? const [])
+    final tracks = (payload['tracks'] as List<dynamic>? ?? const [])
         .map((item) => Track.fromJson(Map<String, dynamic>.from(item as Map)))
         .where((track) => track.id.isNotEmpty)
         .toList(growable: false);
+    return (tracks: tracks, hasMore: payload['hasMore'] == true);
   }
 
   Future<Map<String, dynamic>> _get(
@@ -173,18 +178,22 @@ class LumaApi {
       ...excluded.map((track) => track.id),
       ...excludedIds,
       ...seeds.map((track) => track.id),
-    }.join(',');
+    }.toList(growable: false);
     final response = await _client
-        .get(
-          Uri.parse('$baseUrl/recommend').replace(
-            queryParameters: {
-              if (seeds.isNotEmpty)
-                'seed': seeds.take(5).map((track) => track.artist).join('|'),
-              if (seeds.isNotEmpty)
-                'seedId': seeds.take(5).map((track) => track.id).join(','),
-              'exclude': allExcludedIds,
-            },
-          ),
+        .post(
+          Uri.parse('$baseUrl/recommend'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({
+            'seedArtists': seeds
+                .take(5)
+                .map((track) => track.artist)
+                .toList(growable: false),
+            'seedIds': seeds
+                .take(5)
+                .map((track) => track.id)
+                .toList(growable: false),
+            'exclude': allExcludedIds,
+          }),
         )
         .timeout(const Duration(seconds: 30));
     final data =

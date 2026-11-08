@@ -59,6 +59,9 @@ class AudioPlaybackService {
   bool get isTransitioning => _transitioning;
   bool get hasPreparedTrack => _preparedTrack != null;
   String? get preparedTrackId => _preparedTrack?.id;
+  bool isPreparedFor(Track track, {required String baseUrl}) =>
+      _samePreparedSource(track, baseUrl) &&
+      _incomingPlayer.processingState == ProcessingState.ready;
   bool get isPlaying =>
       _transitioning ? _incomingPlayer.playing : player.playing;
   Duration? get activeDuration =>
@@ -141,7 +144,10 @@ class AudioPlaybackService {
     required String baseUrl,
   }) async {
     if (_transitioning) return;
-    if (_preparedTrack?.id == track.id && _preparedBaseUrl == baseUrl) return;
+    if (_samePreparedSource(track, baseUrl) &&
+        _incomingPlayer.processingState == ProcessingState.ready) {
+      return;
+    }
     final generation = ++_standbyGeneration;
     final timer = Stopwatch()..start();
     try {
@@ -190,10 +196,7 @@ class AudioPlaybackService {
     required String baseUrl,
     required Future<void> Function() onTransitionStarted,
   }) async {
-    if (_transitioning ||
-        _preparedTrack?.id != track.id ||
-        _preparedBaseUrl != baseUrl ||
-        _incomingPlayer.processingState != ProcessingState.ready) {
+    if (_transitioning || !isPreparedFor(track, baseUrl: baseUrl)) {
       return false;
     }
     final timer = Stopwatch()..start();
@@ -288,9 +291,7 @@ class AudioPlaybackService {
   }
 
   Future<bool> _playPreparedTrack(Track track, String baseUrl) async {
-    if (_preparedTrack?.id != track.id ||
-        _preparedBaseUrl != baseUrl ||
-        _incomingPlayer.processingState != ProcessingState.ready) {
+    if (!isPreparedFor(track, baseUrl: baseUrl)) {
       return false;
     }
     if (!await activate()) {
@@ -430,6 +431,12 @@ class AudioPlaybackService {
         .replace(queryParameters: {'id': track.id});
     return AudioSource.uri(streamUri);
   }
+
+  bool _samePreparedSource(Track track, String baseUrl) =>
+      _preparedTrack?.id == track.id &&
+      _preparedTrack?.source == track.source &&
+      _preparedTrack?.uri == track.uri &&
+      _preparedBaseUrl == baseUrl;
 
   Future<void> dispose() async {
     await _positionSubscription?.cancel();

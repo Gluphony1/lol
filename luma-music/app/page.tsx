@@ -84,11 +84,12 @@ import { AlbumGrid } from "@/features/music/ui/album-grid";
 import { AlbumCard } from "@/features/music/ui/album-card";
 import { MediaLoadingSkeleton } from "@/features/music/ui/media-loading-skeleton";
 import { ProfileSelectionScreen } from "@/components/luma/profile-selection-screen";
+import { isProfileAvatarToken, profileAvatarEmoji } from "@/components/luma/profile-avatar";
 import { CommunityPlaylistsView } from "@/components/luma/community-playlists-view";
 import { PublicListenerProfileView } from "@/components/luma/public-listener-profile-view";
 import { PlaylistPicker } from "@/components/luma/playlist-picker";
 import { ReportCenterDialog } from "@/components/luma/report-center-dialog";
-import { checkReportInboxAccess, listUserReports, type UserReport } from "@/features/music/data/user-reports";
+import { checkReportInboxAccess, listMyReportUpdates, listUserReports, markMyReportUpdatesRead, type UserReport, type UserReportUpdate } from "@/features/music/data/user-reports";
 import { fetchMaintenanceState, saveMaintenanceState, type LumaMaintenanceState } from "@/features/music/data/system-status";
 import { SplashScreen } from "@/components/luma/splash-screen";
 import { Toaster } from "@/components/ui/sonner";
@@ -120,6 +121,7 @@ import type {
   Track,
   Viewer,
 } from "@/features/music/domain/models";
+
 import {
   forkListenerProfileForDevice,
   getListenerDeviceId,
@@ -149,7 +151,24 @@ import {
   durationLabel,
   mapApiTracks,
   normalizeSavedTrack,
+  trackRecordingKey,
+  uniqueRecordingTracks,
 } from "@/features/music/lib/track-utils";
+
+function reportUpdateMessage(update: UserReportUpdate) {
+  if (update.type === "claimed") return "A Luma maintainer picked up your report.";
+  if (update.type === "released") return "Your report is back in the review queue.";
+  if (update.type === "updated") return "A maintainer updated your report.";
+  const statusNames: Record<UserReportUpdate["status"], string> = {
+    new: "New",
+    reviewing: "Reviewing",
+    accepted: "Accepted",
+    duplicate: "Duplicate",
+    rejected: "Rejected",
+    resolved: "Resolved",
+  };
+  return `Your report is now ${statusNames[update.status]}.`;
+}
 
 type ModelContext = {
   registerTool: (tool: {
@@ -190,10 +209,19 @@ type PlaybackReturnContext = {
 };
 
 const tracks = seedTracks;
+const profileMascots = [
+  { id: "fox", emoji: "🦊", label: "Fox" },
+  { id: "bear", emoji: "🐻", label: "Bear" },
+  { id: "panda", emoji: "🐼", label: "Panda" },
+  { id: "frog", emoji: "🐸", label: "Frog" },
+  { id: "cat", emoji: "🐱", label: "Cat" },
+  { id: "rabbit", emoji: "🐰", label: "Rabbit" },
+  { id: "penguin", emoji: "🐧", label: "Penguin" },
+] as const;
 const AUTOPLAY_BATCH_SIZE = 7;
 const AUTOPLAY_SEQUENCE_LIMIT = 60;
 const DJ_MIX_CROSSFADE_SECONDS = 5;
-const RELEASE_VERSION = "2026.10.30";
+const RELEASE_VERSION = "2026.11.02";
 
 function localRecordToTrack(record: LocalAudioRecord, localUrl: string, index: number): Track {
   const pathParts = record.relativePath.split(/[\\/]/).filter(Boolean);
@@ -235,6 +263,9 @@ const publicPlaylistSignature = (playlist: Playlist, ownerName = "") => JSON.str
   tracks: playlist.tracks.filter((track) => !track.localUrl).map(({ videoId, title, artist, album, cover, duration }) => ({ videoId, title, artist, album, cover, duration })),
 });
 
+const communityNotificationKey = (item: import("@/features/music/domain/models").PublicPlaylistSummary) => `${item.id}:${item.publishedAt}`;
+const maintenanceNotificationKey = (notice: { enabled: boolean; updatedAt: string }) => `${notice.updatedAt}:${notice.enabled ? "active" : "complete"}`;
+
 export default function HomePage() {
   const [activeNav, setActiveNav] = useState("Browse");
   const [songsCollection, setSongsCollection] = useState<"for-you" | "recent" | "liked">("for-you");
@@ -264,9 +295,9 @@ export default function HomePage() {
   const [maintenanceMode, setMaintenanceMode] = useState<LumaMaintenanceState>({ enabled: false, message: "", updatedAt: "" });
   const [maintenanceBusy, setMaintenanceBusy] = useState(false);
   const [maintenanceMessageDraft, setMaintenanceMessageDraft] = useState("Luma is being updated. Please wait before starting another online track.");
-  const [maintenanceNotice, setMaintenanceNotice] = useState<LumaMaintenanceState | null>(null);
-  const [maintenanceNoticeRead, setMaintenanceNoticeRead] = useState(true);
-  const [maintenanceNoticeExpanded, setMaintenanceNoticeExpanded] = useState(false);
+  const [maintenanceHistory, setMaintenanceHistory] = useState<NonNullable<LumaMaintenanceState["history"]>>([]);
+  const [maintenanceReadIds, setMaintenanceReadIds] = useState<string[]>([]);
+  const [maintenanceExpandedId, setMaintenanceExpandedId] = useState("");
   const previousMaintenanceEnabledRef = useRef<boolean | null>(null);
   const announcedMaintenanceNoticeRef = useRef("");
   const [listenerProfiles, setListenerProfiles] = useState<ReturnType<typeof readListenerProfiles>>([]);
@@ -274,11 +305,15 @@ export default function HomePage() {
   const [newListenerName, setNewListenerName] = useState("");
   const [notificationsRead, setNotificationsRead] = useState(false);
   const [communityNotifications, setCommunityNotifications] = useState<import("@/features/music/domain/models").PublicPlaylistSummary[]>([]);
+  const [communityNotificationReadKeys, setCommunityNotificationReadKeys] = useState<string[]>([]);
+  const communityReadKeysRef = useRef<Set<string>>(new Set());
   const seenCommunityNotificationsRef = useRef<Set<string>>(new Set());
   const [ticketNotificationView, setTicketNotificationView] = useState<{ email: string; reports: UserReport[] }>({ email: "", reports: [] });
   const ticketNotificationStateRef = useRef<{ email: string; storageKey: string; knownIds: Set<string>; unreadIds: Set<string> } | null>(null);
   const ticketNotificationPollInFlightRef = useRef(false);
+  const [reporterUpdateView, setReporterUpdateView] = useState<{ profileId: string; updates: UserReportUpdate[] }>({ profileId: "", updates: [] });
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
+  const [releaseNoticeRead, setReleaseNoticeRead] = useState(true);
   const [profileName, setProfileName] = useState("");
   const [profileDraft, setProfileDraft] = useState("");
   const [profileEmail, setProfileEmail] = useState("");
@@ -289,6 +324,8 @@ export default function HomePage() {
   const ticketNotifications = canManageReports && ticketNotificationView.email === googleSessionEmail.trim().toLowerCase()
     ? ticketNotificationView.reports
     : [];
+  const reporterProfileId = readSelectedListenerProfileId() || "";
+  const reporterUpdates = reporterUpdateView.profileId === reporterProfileId ? reporterUpdateView.updates : [];
   const router = useRouter();
   const googleAccessTokenRef = useRef("");
   useEffect(() => {
@@ -303,6 +340,46 @@ export default function HomePage() {
       .catch(() => { if (active) { setCanManageReports(false); setCanManageMaintenance(false); } });
     return () => { active = false; };
   }, [googleEmail, googleSessionEmail, profileReady]);
+  useEffect(() => {
+    if (!profileReady || !reporterProfileId || typeof window === "undefined") return;
+    let active = true;
+    let initialized = false;
+    let inFlight = false;
+    const seenIds = new Set<string>();
+    const poll = async () => {
+      if (!active || inFlight) return;
+      inFlight = true;
+      try {
+        const result = await listMyReportUpdates(reporterProfileId);
+        if (!active) return;
+        const fresh = initialized
+          ? result.updates.filter((update) => !seenIds.has(update.id) && !update.readAt)
+          : [];
+        result.updates.forEach((update) => seenIds.add(update.id));
+        initialized = true;
+        setReporterUpdateView({ profileId: reporterProfileId, updates: result.updates });
+        fresh.slice(0, 3).forEach((update) => {
+          toast.info("Your report was updated", {
+            id: `luma-reporter-update-${update.id}`,
+            description: `${update.title} · ${reportUpdateMessage(update)}`,
+            duration: 7000,
+          });
+        });
+      } catch { /* The bell keeps its last server-confirmed updates until Luma reconnects. */ }
+      finally { inFlight = false; }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 30_000);
+    const refreshWhenVisible = () => { if (document.visibilityState === "visible") void poll(); };
+    window.addEventListener("focus", refreshWhenVisible);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshWhenVisible);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [profileReady, reporterProfileId]);
   useEffect(() => {
     if (!profileReady || !canManageReports || !googleSessionEmail || typeof window === "undefined") {
       ticketNotificationStateRef.current = null;
@@ -355,10 +432,14 @@ export default function HomePage() {
         fresh.forEach((report) => state.unreadIds.add(report.id));
         initialized = true;
         persist();
-        setTicketNotificationView({ email, reports: reports.filter((report) => state.unreadIds.has(report.id)).slice(0, 8) });
+        setTicketNotificationView({ email, reports: reports.filter((report) => state.unreadIds.has(report.id)) });
 
         if (fresh.length) {
-          toast.info(fresh.length === 1 ? `New report: ${fresh[0].title}` : `${fresh.length} new Luma reports received.`);
+          toast.info(fresh.length === 1 ? "New report received" : `${fresh.length} new reports received`, {
+            id: "luma-ticket-notification",
+            description: fresh.length === 1 ? `${fresh[0].title} · Open the report desk to review it.` : "Open the report desk to review the new tickets.",
+            duration: 8000,
+          });
           if (
             document.visibilityState === "hidden"
             && window.localStorage.getItem("luma-report-desk-browser-alerts") === "enabled"
@@ -370,7 +451,7 @@ export default function HomePage() {
                 body: fresh[0].title,
                 tag: `luma-ticket-${fresh[0].id}`,
               });
-              notification.onclick = () => { window.focus(); router.push(`/reports?ticket=${encodeURIComponent(fresh[0].id)}`); notification.close(); };
+              notification.onclick = () => { window.open(`/reports?ticket=${encodeURIComponent(fresh[0].id)}`, "_blank", "noopener,noreferrer"); notification.close(); };
             } catch { /* The in-app notification remains available. */ }
           }
         }
@@ -396,33 +477,59 @@ export default function HomePage() {
   }, [canManageReports, googleSessionEmail, profileReady, router]);
   useEffect(() => {
     if (!profileReady || typeof window === "undefined") return;
-    // Keep a shared track visible on first entry instead of covering its
-    // destination with release notes. They remain available on later visits.
-    if (parseAppRouteUrl(window.location.search).trackId) return;
     const releaseKey = `luma-release-seen:${RELEASE_VERSION}:${readSelectedListenerProfileId() || "guest"}`;
-    if (localStorage.getItem(releaseKey) !== "1") setReleaseNotesOpen(true);
+    const isRead = localStorage.getItem(releaseKey) === "1";
+    setReleaseNoticeRead(isRead);
+    // Keep a shared track visible on first entry; the release stays in the bell.
+    if (!isRead && !parseAppRouteUrl(window.location.search).trackId) setReleaseNotesOpen(true);
   }, [profileReady]);
   useEffect(() => {
     if (!profileReady) return;
     let active = true;
-    const storageKey = `luma-community-seen:${googleEmail.toLowerCase() || readSelectedListenerProfileId() || "guest"}`;
+    const identity = googleEmail.trim().toLocaleLowerCase() || readSelectedListenerProfileId() || "guest";
+    const feedStorageKey = `luma-community-feed:${identity}`;
+    const legacyStorageKey = `luma-community-seen:${identity}`;
+    let known = new Set<string>();
+    let feed: import("@/features/music/domain/models").PublicPlaylistSummary[] = [];
+    const readKeys = new Set<string>();
+    try {
+      const saved = JSON.parse(localStorage.getItem(feedStorageKey) || "null") as { knownIds?: unknown; items?: unknown; readIds?: unknown } | null;
+      if (saved) {
+        known = new Set(Array.isArray(saved.knownIds) ? saved.knownIds.filter((id): id is string => typeof id === "string") : []);
+        feed = Array.isArray(saved.items) ? saved.items as typeof feed : [];
+        if (Array.isArray(saved.readIds)) saved.readIds.filter((id): id is string => typeof id === "string").forEach((id) => readKeys.add(id));
+        setCommunityNotifications(feed);
+        setCommunityNotificationReadKeys([...readKeys]);
+      } else {
+        const legacy = JSON.parse(localStorage.getItem(legacyStorageKey) || "[]") as unknown;
+        if (Array.isArray(legacy)) known = new Set(legacy.filter((id): id is string => typeof id === "string"));
+      }
+    } catch { /* A malformed browser cache is rebuilt from the next playlist snapshot. */ }
+    communityReadKeysRef.current = readKeys;
+    seenCommunityNotificationsRef.current = known;
+
     const poll = async () => {
       try {
         const items = await fetchPublicPlaylists();
         if (!active) return;
-        const ids = items.map((item) => `${item.id}:${item.publishedAt}`);
-        const persisted = localStorage.getItem(storageKey);
-        const seen = new Set(persisted ? JSON.parse(persisted) as string[] : ids);
-        const fresh = items.filter((item) => !seen.has(`${item.id}:${item.publishedAt}`));
-        for (const id of ids) seen.add(id);
-        seenCommunityNotificationsRef.current = seen;
-        localStorage.setItem(storageKey, JSON.stringify([...seen].slice(-160)));
-        if (fresh.length) {
-          setCommunityNotifications((current) => [...fresh, ...current].filter((item, index, all) => all.findIndex((candidate) => candidate.id === item.id && candidate.publishedAt === item.publishedAt) === index).slice(0, 8));
-          setNotificationsRead(false);
-          toast.info(fresh.length === 1 ? `${fresh[0].ownerName} published “${fresh[0].name}”.` : `${fresh.length} new community playlists are available.`);
+        const fresh = items.filter((item) => !known.has(communityNotificationKey(item)));
+        items.forEach((item) => known.add(communityNotificationKey(item)));
+        if (!feed.length && !localStorage.getItem(feedStorageKey) && !localStorage.getItem(legacyStorageKey)) {
+          // Existing playlists are not retroactive announcements for a new listener.
+          fresh.forEach((item) => known.add(communityNotificationKey(item)));
+        } else if (fresh.length) {
+          feed = [...fresh, ...feed].filter((item, index, all) => all.findIndex((candidate) => communityNotificationKey(candidate) === communityNotificationKey(item)) === index).slice(0, 80);
+          setCommunityNotifications(feed);
+          toast.info(fresh.length === 1 ? "New community playlist" : `${fresh.length} new community playlists`, {
+            id: "luma-community-notification",
+            description: fresh.length === 1 ? `${fresh[0].ownerName} published “${fresh[0].name}”.` : "Open notifications to explore the latest playlists.",
+            duration: 8000,
+          });
         }
-      } catch { /* Notifications stay quiet when the server is offline. */ }
+        seenCommunityNotificationsRef.current = known;
+        localStorage.setItem(legacyStorageKey, JSON.stringify([...known].slice(-240)));
+        localStorage.setItem(feedStorageKey, JSON.stringify({ knownIds: [...known].slice(-240), items: feed, readIds: [...communityReadKeysRef.current].slice(-160) }));
+      } catch { /* Existing notifications remain available if the server is offline. */ }
     };
     void poll();
     const timer = window.setInterval(() => void poll(), 60_000);
@@ -436,6 +543,7 @@ export default function HomePage() {
         const status = await fetchMaintenanceState();
         if (!active) return;
         setMaintenanceMode(status);
+        setMaintenanceHistory(status.history?.length ? status.history : status.updatedAt ? [{ id: maintenanceNotificationKey(status), enabled: status.enabled, message: status.message, updatedAt: status.updatedAt }] : []);
       } catch { /* Keep the last known state if the service temporarily drops. */ }
     };
     void refresh();
@@ -452,32 +560,36 @@ export default function HomePage() {
       : previouslyEnabled === true;
 
     if (statusChanged) {
-      const noticeId = `${maintenanceMode.updatedAt}:${maintenanceMode.enabled ? "active" : "complete"}`;
-      const storageKey = `luma-maintenance-notice-read:${noticeId}`;
-      const wasRead = localStorage.getItem(storageKey) === "1";
-      setMaintenanceNotice({ ...maintenanceMode });
-      setMaintenanceNoticeRead(wasRead);
-      setMaintenanceNoticeExpanded(false);
+      const noticeId = maintenanceNotificationKey(maintenanceMode);
+      const wasRead = localStorage.getItem(`luma-maintenance-notice-read:${noticeId}`) === "1";
+      setMaintenanceExpandedId("");
       if (!wasRead && announcedMaintenanceNoticeRef.current !== noticeId) {
         announcedMaintenanceNoticeRef.current = noticeId;
         toast.info(maintenanceMode.enabled ? "Maintenance in progress" : "Luma is back online", {
           description: maintenanceMode.enabled
             ? "Please wait while Luma is updated. Local and downloaded music remain available."
             : "The update is complete. Online listening and account features are available again.",
-          id: `luma-maintenance-${noticeId}`,
+          id: "luma-maintenance-state",
           duration: 9000,
         });
       }
     }
     previousMaintenanceEnabledRef.current = maintenanceMode.enabled;
   }, [maintenanceMode.enabled, maintenanceMode.message, maintenanceMode.updatedAt, profileReady]);
+  useEffect(() => {
+    if (!maintenanceHistory.length || typeof window === "undefined") return;
+    const readIds = maintenanceHistory.filter((notice) => localStorage.getItem(`luma-maintenance-notice-read:${notice.id || maintenanceNotificationKey(notice)}`) === "1").map((notice) => notice.id || maintenanceNotificationKey(notice));
+    setMaintenanceReadIds(readIds);
+  }, [maintenanceHistory]);
   const [identityNotice, setIdentityNotice] = useState("");
   const [profileAccent, setProfileAccent] = useState(profileColors[0]);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [darkMode, setDarkMode] = useState(true);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
+  const [removedPlaylistIds, setRemovedPlaylistIds] = useState<string[]>([]);
   const [publishingPlaylistId, setPublishingPlaylistId] = useState<string | null>(null);
   const [communityPlaylistNotice, setCommunityPlaylistNotice] = useState("");
+  const [communityPlaylistNeedsProfileSetup, setCommunityPlaylistNeedsProfileSetup] = useState(false);
   const [communityPlaylistRefresh, setCommunityPlaylistRefresh] = useState(0);
   const [communityPlaylistId, setCommunityPlaylistId] = useState<string | null>(null);
   const [publicProfileId, setPublicProfileId] = useState<string | null>(null);
@@ -601,7 +713,7 @@ export default function HomePage() {
   const djCrossfadeDurationRef = useRef(DJ_MIX_CROSSFADE_SECONDS);
   const djMixTransitionRef = useRef<{ incoming: HTMLAudioElement; outgoing: HTMLAudioElement; startTimeSeconds: number; durationSeconds: number; frameId: number; resume: () => void; onVisibilityChange: () => void } | null>(null);
   const playerVolumeRef = useRef(volume);
-  const stepTrackRef = useRef<(direction: number) => void>(() => undefined);
+  const stepTrackRef = useRef<(direction: number) => boolean>(() => false);
   const attachPrimaryAudio = useCallback((audio: HTMLAudioElement | null) => {
     primaryAudioRef.current = audio;
     if (audio && !audioRef.current) audioRef.current = audio;
@@ -660,11 +772,16 @@ export default function HomePage() {
     setSessionPlayedIds(next);
   }, []);
   const commitAutoplaySequence = useCallback((items: Track[]) => {
-    const unique = items
-      .filter((track, index, all) => all.findIndex((item) => item.videoId === track.videoId) === index)
-      .slice(0, AUTOPLAY_SEQUENCE_LIMIT);
+    const unique = uniqueRecordingTracks(items).slice(0, AUTOPLAY_SEQUENCE_LIMIT);
     autoplaySequenceRef.current = unique;
     setAutoplaySequence(unique);
+  }, []);
+  const commitUpNext = useCallback((items: Track[]) => {
+    const activeTrack = currentRef.current;
+    const unique = uniqueRecordingTracks(items, [activeTrack])
+      .filter((track) => track.videoId !== activeTrack.videoId);
+    upNextRef.current = unique;
+    setUpNext(unique);
   }, []);
   const viewerName = profileName || viewer?.displayName || "";
   const viewerLabel = viewerName || "Add your listener";
@@ -680,7 +797,9 @@ export default function HomePage() {
     }
     return [...unique.values()];
   }, [catalogSections, current, listeningHistory, localFiles, playlists, recommendations, remoteResults, savedLikedTracks, trackSuggestions]);
-  const likedTracks = useMemo(() => catalog.filter((track) => liked.includes(track.id) || liked.includes(track.videoId)), [catalog, liked]);
+  // Keep every liked ID in the profile, but show a single catalog row when
+  // providers expose the same recording under different video IDs.
+  const likedTracks = useMemo(() => uniqueRecordingTracks(catalog.filter((track) => liked.includes(track.id) || liked.includes(track.videoId))), [catalog, liked]);
   const downloadedIds = useMemo(() => new Set(offlineEntries.map((entry) => entry.track.videoId)), [offlineEntries]);
   const offlineStorage = useMemo(() => offlineEntries.reduce((total, entry) => total + (entry.bytes || 0), 0), [offlineEntries]);
   const selectedPlaylist = useMemo(() => playlists.find((playlist) => playlist.id === selectedPlaylistId) || null, [playlists, selectedPlaylistId]);
@@ -733,53 +852,57 @@ export default function HomePage() {
     || catalog.find((track) => track.artist === artist && liked.includes(track.id))
     || catalog.find((track) => track.artist === artist)
   )).filter((track): track is Track => Boolean(track)).slice(0, 5), [catalog, liked, listeningHistory, tasteSeeds]);
-  const tasteTrackKey = JSON.stringify(tasteSeedTracks.map((track) => ({ videoId: track.videoId, artist: track.artist })));
+  const tasteTrackKey = JSON.stringify(tasteSeedTracks.map((track) => ({ videoId: track.videoId, title: track.title, artist: track.artist })));
   const results = useMemo(() => {
     const term = query.trim();
     if (term) return searchResultQuery === term ? remoteResults : [];
     if (activeNav === "Community playlists") return [];
     if (activeNav === "Favorite Songs" || activeNav === "Library") return libraryTracks;
-    if (activeNav === "Recently Played") return listeningHistory.map((item) => item.track);
+    if (activeNav === "Recently Played") return uniqueRecordingTracks(listeningHistory.map((item) => item.track));
     if (activeNav === "Downloads") return offlineEntries.map((entry) => entry.track);
     if (activeNav === "Local Files") return localFiles;
     if (activeNav === "Songs") {
       if (songsCollection === "liked") return likedTracks;
-      if (songsCollection === "recent") return listeningHistory.map((item) => item.track);
+      if (songsCollection === "recent") return uniqueRecordingTracks(listeningHistory.map((item) => item.track));
       const unique = new Map<string, Track>();
       for (const track of [...recommendations, ...catalogSections.flatMap((section) => section.tracks), ...listeningHistory.map((item) => item.track), ...tracks]) {
-        if (!unique.has(track.videoId)) unique.set(track.videoId, track);
+        const identity = trackRecordingKey(track);
+        if (!unique.has(identity)) unique.set(identity, track);
       }
       return [...unique.values()];
     }
-    if (recommendations.length) return recommendations;
+    if (recommendations.length) return uniqueRecordingTracks(recommendations, [current]);
     const catalogTracks = catalogSections.flatMap((section) => section.tracks);
-    return catalogTracks.length ? catalogTracks : tracks;
-  }, [activeNav, catalogSections, libraryTracks, likedTracks, listeningHistory, localFiles, offlineEntries, query, recommendations, remoteResults, searchResultQuery, songsCollection]);
+    return uniqueRecordingTracks(catalogTracks.length ? catalogTracks : tracks, [current]);
+  }, [activeNav, catalogSections, current, libraryTracks, likedTracks, listeningHistory, localFiles, offlineEntries, query, recommendations, remoteResults, searchResultQuery, songsCollection]);
   const searchResultsCurrent = searchResultQuery === query.trim();
   const recentTracks = listeningHistory.length ? listeningHistory.map((item) => item.track) : tracks;
   const dashboardRecentTracks = useMemo(() => {
     const unique = new Map<string, Track>();
     for (const { track } of listeningHistory) {
-      if (!unique.has(track.videoId)) unique.set(track.videoId, track);
+      const identity = trackRecordingKey(track);
+      if (!unique.has(identity)) unique.set(identity, track);
     }
     return [...unique.values()].slice(0, 8);
   }, [listeningHistory]);
   const dashboardSuggestedTracks = useMemo(() => {
-    const recentIds = new Set(dashboardRecentTracks.map((track) => track.videoId));
+    const recentRecordings = new Set(dashboardRecentTracks.map(trackRecordingKey));
     const unique = new Map<string, Track>();
     const candidates = [...recommendations, ...catalogSections.flatMap((section) => section.tracks)];
     for (const track of candidates) {
-      if (track.videoId !== current.videoId && !recentIds.has(track.videoId) && !unique.has(track.videoId)) {
-        unique.set(track.videoId, track);
+      const identity = trackRecordingKey(track);
+      if (identity !== trackRecordingKey(current) && !recentRecordings.has(identity) && !unique.has(identity)) {
+        unique.set(identity, track);
       }
     }
     if (unique.size < 8) {
       for (const track of [...candidates, ...recentTracks]) {
-        if (track.videoId !== current.videoId && !unique.has(track.videoId)) unique.set(track.videoId, track);
+        const identity = trackRecordingKey(track);
+        if (identity !== trackRecordingKey(current) && !unique.has(identity)) unique.set(identity, track);
       }
     }
     return [...unique.values()];
-  }, [catalogSections, current.videoId, dashboardRecentTracks, recentTracks, recommendations]);
+  }, [catalogSections, current, dashboardRecentTracks, recentTracks, recommendations]);
   const topArtist = tasteSeeds[0] || current.artist;
   const signatureArtists = tasteSeeds.slice(0, 4);
   const updateBrowserRoute = useCallback((route: AppRoute, replace = false) => {
@@ -908,37 +1031,45 @@ export default function HomePage() {
   }, [query, recentTracks, remoteResults, searchAlbums, searchArtists, searchResultQuery]);
   const freshAutoplayTracks = useMemo(() => {
     const queuedIds = new Set([current.videoId, ...upNext.map((track) => track.videoId)]);
-    const unique = new Map<string, Track>();
+    const blockedRecordings = new Set([current, ...upNext, ...playbackHistory].map(trackRecordingKey));
+    const unique: Track[] = [];
     for (const track of [...trackSuggestions, ...recommendations, ...results]) {
-      if (!queuedIds.has(track.videoId) && !sessionPlayedIds.has(track.videoId)) unique.set(track.videoId, track);
+      const identity = trackRecordingKey(track);
+      if (queuedIds.has(track.videoId) || sessionPlayedIds.has(track.videoId) || blockedRecordings.has(identity)) continue;
+      blockedRecordings.add(identity);
+      unique.push(track);
     }
-    return [...unique.values()].slice(0, AUTOPLAY_BATCH_SIZE);
-  }, [current.videoId, recommendations, results, sessionPlayedIds, trackSuggestions, upNext]);
+    return unique.slice(0, AUTOPLAY_BATCH_SIZE);
+  }, [current, playbackHistory, recommendations, results, sessionPlayedIds, trackSuggestions, upNext]);
   const autoplayTracks = useMemo(() => {
     const queuedIds = new Set([current.videoId, ...upNext.map((track) => track.videoId)]);
+    const blockedRecordings = new Set([current, ...upNext, ...playbackHistory].map(trackRecordingKey));
     const source = autoplaySequence.length ? autoplaySequence : freshAutoplayTracks;
-    return source.filter((track) => !queuedIds.has(track.videoId) && !sessionPlayedIds.has(track.videoId)).slice(0, AUTOPLAY_SEQUENCE_LIMIT);
-  }, [autoplaySequence, current.videoId, freshAutoplayTracks, sessionPlayedIds, upNext]);
+    const available = uniqueRecordingTracks(source).filter((track) => {
+      const identity = trackRecordingKey(track);
+      if (queuedIds.has(track.videoId) || sessionPlayedIds.has(track.videoId) || blockedRecordings.has(identity)) return false;
+      blockedRecordings.add(identity);
+      return true;
+    });
+    return available.slice(0, AUTOPLAY_SEQUENCE_LIMIT);
+  }, [autoplaySequence, current, freshAutoplayTracks, playbackHistory, sessionPlayedIds, upNext]);
   const djNextTrack = useMemo(() => {
     if (repeatEnabled) return null;
-    if (upNext[0]) return upNext[0];
-    const forward = playbackHistory[historyCursor + 1];
+    const currentRecording = trackRecordingKey(current);
+    if (upNext[0] && trackRecordingKey(upNext[0]) !== currentRecording) return upNext[0];
+    const forward = playbackHistory.slice(historyCursor + 1).find((track) => trackRecordingKey(track) !== currentRecording);
     if (forward) return forward;
-    const available = autoplayTracks.filter((track) => !sessionPlayedIds.has(track.videoId));
+    const available = autoplayTracks.filter((track) => !sessionPlayedIds.has(track.videoId) && trackRecordingKey(track) !== currentRecording);
     if (available.length) {
       const stableIndex = [...current.videoId].reduce((sum, char) => sum + char.charCodeAt(0), 0) % available.length;
       return shuffleEnabled ? available[stableIndex] : available[0];
     }
     const sourceQueue = results.length ? results : tracks;
-    return sourceQueue.find((track) => !sessionPlayedIds.has(track.videoId) && track.videoId !== current.videoId) || null;
-  }, [autoplayTracks, current.videoId, historyCursor, playbackHistory, repeatEnabled, results, sessionPlayedIds, shuffleEnabled, upNext]);
+    return sourceQueue.find((track) => !sessionPlayedIds.has(track.videoId) && trackRecordingKey(track) !== currentRecording) || null;
+  }, [autoplayTracks, current, historyCursor, playbackHistory, repeatEnabled, results, sessionPlayedIds, shuffleEnabled, upNext]);
   const listeningSequence = useMemo(() => {
-    const unique = new Map<string, Track>();
-    for (const track of [...upNext, ...autoplayTracks]) {
-      if (track.videoId !== current.videoId && !unique.has(track.videoId)) unique.set(track.videoId, track);
-    }
-    return [...unique.values()];
-  }, [autoplayTracks, current.videoId, upNext]);
+    return uniqueRecordingTracks([...upNext, ...autoplayTracks], [current]);
+  }, [autoplayTracks, current, upNext]);
   const previousSessionTracks = useMemo(() => {
     const seen = new Set<string>();
     return playbackHistory
@@ -946,12 +1077,13 @@ export default function HomePage() {
       .slice(0, Math.max(0, historyCursor))
       .reverse()
       .filter(({ track }) => {
-        if (track.videoId === current.videoId || seen.has(track.videoId)) return false;
-        seen.add(track.videoId);
+        const identity = trackRecordingKey(track);
+        if (trackRecordingKey(current) === identity || seen.has(identity)) return false;
+        seen.add(identity);
         return true;
       })
       .slice(0, 6);
-  }, [current.videoId, historyCursor, playbackHistory]);
+  }, [current, historyCursor, playbackHistory]);
   const activeLyricIndex = useMemo(() => {
     let active = -1;
     for (let index = 0; index < lyrics.length; index += 1) {
@@ -997,9 +1129,9 @@ export default function HomePage() {
 
   const requestTrackRecommendations = useCallback((track: Track, excludedVideoIds: string[] = []) => {
     const excluded = [...new Set([track.videoId, ...excludedVideoIds])].sort();
+    const excludedSet = new Set(excluded);
     const requestKey = `${track.videoId}:${excluded.join(",")}`;
-    const pending = recommendationRequestRef.current.get(requestKey)
-      || [...recommendationRequestRef.current.entries()].find(([key]) => key.startsWith(`${track.videoId}:`))?.[1];
+    const pending = recommendationRequestRef.current.get(requestKey);
     if (pending) return pending;
 
     const params = new URLSearchParams({
@@ -1011,11 +1143,12 @@ export default function HomePage() {
       .then(async (response) => {
         const payload = await response.json() as { tracks?: ApiTrack[]; error?: string };
         if (!response.ok) throw new Error(payload.error || "Suggestions unavailable.");
-        const mapped = mapApiTracks(payload.tracks || []).filter((item) => item.videoId !== track.videoId);
+        const mapped = mapApiTracks(payload.tracks || []).filter((item) => !excludedSet.has(item.videoId));
         const cached = suggestionCacheRef.current.get(track.videoId) || [];
-        const contextual = [...cached, ...mapped]
-          .filter((item, index, items) => items.findIndex((candidate) => candidate.videoId === item.videoId) === index)
-          .slice(0, AUTOPLAY_SEQUENCE_LIMIT);
+        const contextual = uniqueRecordingTracks(
+          [...cached, ...mapped].filter((item) => !excludedSet.has(item.videoId)),
+          [track],
+        ).slice(0, AUTOPLAY_SEQUENCE_LIMIT);
         suggestionCacheRef.current.set(track.videoId, contextual);
         return contextual;
       })
@@ -1036,7 +1169,17 @@ export default function HomePage() {
       ...sessionPlayedRef.current,
       ...upNextRef.current.map((item) => item.videoId),
     ]);
-    const availableSequence = sequenceBeforePrune.filter((item) => !unavailable.has(item.videoId));
+    const blockedRecordings = new Set([
+      currentRef.current,
+      ...upNextRef.current,
+      ...playbackHistoryRef.current,
+    ].map(trackRecordingKey));
+    const availableSequence = sequenceBeforePrune.filter((item) => {
+      const identity = trackRecordingKey(item);
+      if (unavailable.has(item.videoId) || blockedRecordings.has(identity)) return false;
+      blockedRecordings.add(identity);
+      return true;
+    });
     if (availableSequence.length !== sequenceBeforePrune.length) commitAutoplaySequence(availableSequence);
     const requestKey = `${chainVersion}:${seedTrack.videoId}`;
     if (availableSequence.length >= AUTOPLAY_BATCH_SIZE || autoplayRefillRequestsRef.current.has(requestKey)) return;
@@ -1058,10 +1201,29 @@ export default function HomePage() {
           ...sessionPlayedRef.current,
           ...upNextRef.current.map((item) => item.videoId),
         ]);
-        const latest = autoplaySequenceRef.current.filter((item) => !unavailableNow.has(item.videoId));
+        const blockedRecordingsNow = new Set([
+          currentRef.current,
+          ...upNextRef.current,
+          ...playbackHistoryRef.current,
+        ].map(trackRecordingKey));
+        const latest = autoplaySequenceRef.current.filter((item) => {
+          const identity = trackRecordingKey(item);
+          if (unavailableNow.has(item.videoId) || blockedRecordingsNow.has(identity)) return false;
+          blockedRecordingsNow.add(identity);
+          return true;
+        });
         const blocked = new Set([...unavailableNow, ...latest.map((item) => item.videoId)]);
+        const blockedRecordingKeys = new Set([...blockedRecordingsNow, ...latest.map(trackRecordingKey)]);
         const missing = Math.max(0, AUTOPLAY_BATCH_SIZE - latest.length);
-        const additions = candidates.filter((item) => !blocked.has(item.videoId)).slice(0, missing);
+        const additions: Track[] = [];
+        for (const candidate of candidates) {
+          const identity = trackRecordingKey(candidate);
+          if (blocked.has(candidate.videoId) || blockedRecordingKeys.has(identity)) continue;
+          blocked.add(candidate.videoId);
+          blockedRecordingKeys.add(identity);
+          additions.push(candidate);
+          if (additions.length >= missing) break;
+        }
         if (latest.length !== autoplaySequenceRef.current.length || additions.length) {
           commitAutoplaySequence([...latest, ...additions]);
         }
@@ -1114,8 +1276,21 @@ export default function HomePage() {
         ...upNextRef.current.map((item) => item.videoId),
         ...latest.map((item) => item.videoId),
       ]);
+      const blockedRecordings = new Set([
+        currentRef.current,
+        ...upNextRef.current,
+        ...latest,
+      ].map(trackRecordingKey));
       const room = Math.max(0, AUTOPLAY_SEQUENCE_LIMIT - latest.length);
-      const additions = candidates.filter((item) => !blocked.has(item.videoId)).slice(0, Math.min(AUTOPLAY_BATCH_SIZE, room));
+      const additions: Track[] = [];
+      for (const item of candidates) {
+        const identity = trackRecordingKey(item);
+        if (blocked.has(item.videoId) || blockedRecordings.has(identity)) continue;
+        blocked.add(item.videoId);
+        blockedRecordings.add(identity);
+        additions.push(item);
+        if (additions.length >= Math.min(AUTOPLAY_BATCH_SIZE, room)) break;
+      }
       if (!additions.length) {
         setAutoplayPageExhaustedFor(seedTrack.videoId);
         return;
@@ -1333,8 +1508,12 @@ export default function HomePage() {
     const crossfadeRequested = djCrossfadeTrackRef.current === track.videoId;
     if (!crossfadeRequested && djTransitionInProgressRef.current) finishDjMixTransition();
     if (crossfadeRequested) djCrossfadeTrackRef.current = null;
+    const selectedRecordingKey = trackRecordingKey(track);
     if (autoplayContinuation !== "keep") {
-      const continuation = autoplayContinuation.slice(0, AUTOPLAY_SEQUENCE_LIMIT);
+      const continuation = uniqueRecordingTracks(
+        autoplayContinuation.filter((item) => trackRecordingKey(item) !== selectedRecordingKey),
+        [track],
+      ).slice(0, AUTOPLAY_SEQUENCE_LIMIT);
       // A new manual selection starts a fresh recommendation chain. Selecting
       // another item from autoplay continues the existing chain so in-flight
       // results can still append to its latest tail.
@@ -1344,8 +1523,11 @@ export default function HomePage() {
       }
       commitAutoplaySequence(continuation);
     }
+    if (upNextRef.current.some((item) => trackRecordingKey(item) === selectedRecordingKey)) {
+      commitUpNext(upNextRef.current.filter((item) => trackRecordingKey(item) !== selectedRecordingKey));
+    }
     markTracksPlayed([track.videoId]);
-    if (historyMode === "push" && track.videoId !== currentRef.current.videoId) {
+    if (historyMode === "push" && selectedRecordingKey !== trackRecordingKey(currentRef.current)) {
       const branch = playbackHistoryRef.current.slice(0, historyCursorRef.current + 1);
       const next = [...branch, track].slice(-50);
       playbackHistoryRef.current = next;
@@ -1379,9 +1561,9 @@ export default function HomePage() {
       requestAnimationFrame(() => scrollAreaRef.current?.scrollTo({ top: 0, behavior: "smooth" }));
     }
     setListeningHistory((items) => {
-      const existing = items.find((item) => item.track.videoId === track.videoId);
+      const existing = items.find((item) => trackRecordingKey(item.track) === selectedRecordingKey);
       const next = existing
-        ? items.map((item) => item.track.videoId === track.videoId ? { track, plays: item.plays + 1, lastPlayed: Date.now() } : item)
+        ? items.map((item) => trackRecordingKey(item.track) === selectedRecordingKey ? { track, plays: item.plays + 1, lastPlayed: Date.now() } : item)
         : [{ track, plays: 1, lastPlayed: Date.now() }, ...items];
       return next.sort((a, b) => b.lastPlayed - a.lastPlayed).slice(0, 60);
     });
@@ -1468,20 +1650,17 @@ export default function HomePage() {
     } else {
       void playRequest.catch(() => { setTrackLoading(false); setPlayerError(true); });
     }
-  }, [capturePlaybackReturnContext, commitAutoplaySequence, detailOpen, djMode, downloadedIds, finishDjMixTransition, maintenanceMode.enabled, markTracksPlayed, refillAutoplayBuffer, startDjMixTransition, volume]);
-
-  const commitUpNext = useCallback((items: Track[]) => {
-    const unique = items.filter((track, index, all) => all.findIndex((item) => item.videoId === track.videoId) === index);
-    upNextRef.current = unique;
-    setUpNext(unique);
-  }, []);
+  }, [capturePlaybackReturnContext, commitAutoplaySequence, commitUpNext, detailOpen, djMode, downloadedIds, finishDjMixTransition, maintenanceMode.enabled, markTracksPlayed, refillAutoplayBuffer, startDjMixTransition, volume]);
 
   const playNext = useCallback((track: Track) => {
-    commitUpNext([track, ...upNextRef.current.filter((item) => item.videoId !== track.videoId)]);
+    if (trackRecordingKey(track) === trackRecordingKey(currentRef.current)) return;
+    const identity = trackRecordingKey(track);
+    commitUpNext([track, ...upNextRef.current.filter((item) => trackRecordingKey(item) !== identity)]);
   }, [commitUpNext]);
 
   const addToQueue = useCallback((track: Track) => {
-    if (track.videoId === currentRef.current.videoId || upNextRef.current.some((item) => item.videoId === track.videoId)) return;
+    const identity = trackRecordingKey(track);
+    if (identity === trackRecordingKey(currentRef.current) || upNextRef.current.some((item) => trackRecordingKey(item) === identity)) return;
     commitUpNext([...upNextRef.current, track]);
   }, [commitUpNext]);
 
@@ -1490,18 +1669,21 @@ export default function HomePage() {
     const track = albumTracks[index];
     if (!track) return;
 
-    commitUpNext(albumTracks.slice(index + 1));
+    const identity = trackRecordingKey(track);
+    commitUpNext(albumTracks.slice(index + 1).filter((item) => trackRecordingKey(item) !== identity));
     selectTrack(track);
   }, [albumRelease, commitUpNext, selectTrack]);
 
   const playFromQueue = useCallback((track: Track) => {
-    commitUpNext(upNextRef.current.filter((item) => item.videoId !== track.videoId));
+    const identity = trackRecordingKey(track);
+    commitUpNext(upNextRef.current.filter((item) => trackRecordingKey(item) !== identity));
     selectTrack(track, "push", "keep");
   }, [commitUpNext, selectTrack]);
 
   const playFromAutoplay = useCallback((track: Track) => {
     const index = autoplayTracks.findIndex((item) => item.videoId === track.videoId);
-    selectTrack(track, "push", index >= 0 ? autoplayTracks.slice(index + 1) : [], "open", true);
+    const continuation = index >= 0 ? autoplayTracks.slice(index + 1) : [];
+    selectTrack(track, "push", uniqueRecordingTracks(continuation, [track]), "open", true);
   }, [autoplayTracks, selectTrack]);
 
   const removeFromQueue = useCallback((videoId: string) => {
@@ -1567,71 +1749,80 @@ export default function HomePage() {
     setQueueDropTarget(null);
   };
 
-  const stepTrack = useCallback((direction: number) => {
+  const stepTrack = useCallback((direction: number): boolean => {
     if (direction < 0) {
-      const previousIndex = historyCursorRef.current - 1;
+      const currentRecording = trackRecordingKey(currentRef.current);
+      let previousIndex = historyCursorRef.current - 1;
+      while (previousIndex >= 0 && trackRecordingKey(playbackHistoryRef.current[previousIndex]) === currentRecording) previousIndex -= 1;
       const previous = playbackHistoryRef.current[previousIndex];
       if (previous) {
         historyCursorRef.current = previousIndex;
         setHistoryCursor(previousIndex);
         selectTrack(previous, "history", "keep", "preserve");
       }
-      return;
+      return Boolean(previous);
     }
+    const currentRecording = trackRecordingKey(currentRef.current);
     const djNext = djMode ? djNextTrackRef.current : null;
-    if (djNext && djNext.videoId !== currentRef.current.videoId) {
-      if (upNextRef.current[0]?.videoId === djNext.videoId) {
-        commitUpNext(upNextRef.current.slice(1));
+    if (djNext && trackRecordingKey(djNext) !== currentRecording) {
+      const djNextRecording = trackRecordingKey(djNext);
+      if (upNextRef.current[0] && trackRecordingKey(upNextRef.current[0]) === djNextRecording) {
+        commitUpNext(upNextRef.current.slice(1).filter((track) => trackRecordingKey(track) !== djNextRecording));
         selectTrack(djNext, "push", "keep", "preserve");
-        return;
+        return true;
       }
-      const djForwardIndex = historyCursorRef.current + 1;
-      if (playbackHistoryRef.current[djForwardIndex]?.videoId === djNext.videoId) {
+      const djForwardIndex = playbackHistoryRef.current.findIndex((track, index) => index > historyCursorRef.current && trackRecordingKey(track) === djNextRecording);
+      if (djForwardIndex >= 0) {
         historyCursorRef.current = djForwardIndex;
         setHistoryCursor(djForwardIndex);
         selectTrack(djNext, "history", "keep", "preserve");
-        return;
+        return true;
       }
-      if (autoplayTracks.some((track) => track.videoId === djNext.videoId)) {
-        selectTrack(djNext, "push", autoplayTracks.filter((track) => track.videoId !== djNext.videoId), "preserve", true);
-        return;
+      if (autoplayTracks.some((track) => trackRecordingKey(track) === djNextRecording)) {
+        selectTrack(djNext, "push", autoplayTracks.filter((track) => trackRecordingKey(track) !== djNextRecording), "preserve", true);
+        return true;
       }
       selectTrack(djNext, "push", "keep", "preserve");
-      return;
+      return true;
     }
     // Explicit queue entries (including the remainder of an album) define the
     // next-track order. Playback history is only a fallback after that queue.
     if (upNextRef.current.length) {
       const [next, ...rest] = upNextRef.current;
-      commitUpNext(rest);
+      const nextRecording = trackRecordingKey(next);
+      commitUpNext(rest.filter((track) => trackRecordingKey(track) !== nextRecording));
       selectTrack(next, "push", "keep", "preserve");
-      return;
+      return true;
     }
-    const forwardIndex = historyCursorRef.current + 1;
+    let forwardIndex = historyCursorRef.current + 1;
+    while (forwardIndex < playbackHistoryRef.current.length && trackRecordingKey(playbackHistoryRef.current[forwardIndex]) === currentRecording) forwardIndex += 1;
     const forward = playbackHistoryRef.current[forwardIndex];
     if (forward) {
       historyCursorRef.current = forwardIndex;
       setHistoryCursor(forwardIndex);
       selectTrack(forward, "history", "keep", "preserve");
-      return;
+      return true;
     }
     if (direction > 0 && autoplayTracks.length) {
-      const available = autoplayTracks.filter((track) => !sessionPlayedRef.current.has(track.videoId));
+      const available = autoplayTracks.filter((track) => !sessionPlayedRef.current.has(track.videoId) && trackRecordingKey(track) !== currentRecording);
       if (available.length) {
         const next = shuffleEnabled
           ? available[Math.floor(Math.random() * available.length)]
           : available[0];
-        selectTrack(next, "push", autoplayTracks.filter((track) => track.videoId !== next.videoId), "preserve", true);
-        return;
+        const nextRecording = trackRecordingKey(next);
+        selectTrack(next, "push", autoplayTracks.filter((track) => trackRecordingKey(track) !== nextRecording), "preserve", true);
+        return true;
       }
     }
     const sourceQueue = queueRef.current.length ? queueRef.current : tracks;
-    const queue = sourceQueue.filter((track) => !sessionPlayedRef.current.has(track.videoId));
-    if (!queue.length) return;
+    const queue = uniqueRecordingTracks(sourceQueue, [currentRef.current])
+      .filter((track) => !sessionPlayedRef.current.has(track.videoId));
+    if (!queue.length) return false;
     const nextIndex = shuffleEnabled && direction > 0
       ? Math.floor(Math.random() * queue.length)
       : 0;
     selectTrack(queue[nextIndex], "push", "keep", "preserve");
+    return true;
   }, [autoplayTracks, commitUpNext, djMode, selectTrack, shuffleEnabled]);
 
   const jumpToHistory = useCallback((track: Track, index: number) => {
@@ -1941,22 +2132,25 @@ export default function HomePage() {
 
   const publishOwnPlaylist = async (playlist: Playlist) => {
     if (!backendReady) {
+      setCommunityPlaylistNeedsProfileSetup(false);
       setCommunityPlaylistNotice("Reconnect to Luma before publishing a playlist.");
       return false;
     }
     const activeProfileId = getListenerProfileId();
     const activeProfileIsSynced = listenerProfiles.some((profile) => profile.id === activeProfileId && profile.familySynced);
     if (!googleSessionEmail || !activeProfileIsSynced) {
-      setCommunityPlaylistNotice("Sign in with Google and sync this listener profile before publishing.");
-      setIdentityNotice("Connect Google and sync this profile to publish playlists to the community.");
-      setProfileOpen(true);
+      setCommunityPlaylistNeedsProfileSetup(true);
+      setCommunityPlaylistNotice("To publish, sign in with Google and sync this listener profile.");
+      setIdentityNotice("Connect Google and sync this listener profile to publish playlists to the community.");
       return false;
     }
     if (!playlist.tracks.some((track) => !track.localUrl)) {
+      setCommunityPlaylistNeedsProfileSetup(false);
       setCommunityPlaylistNotice("Add at least one online song before publishing this playlist.");
       return false;
     }
     setPublishingPlaylistId(playlist.id);
+    setCommunityPlaylistNeedsProfileSetup(false);
     setCommunityPlaylistNotice("");
     try {
       await publishPlaylistRemote(getListenerProfileId(), playlist);
@@ -2024,6 +2218,35 @@ export default function HomePage() {
       setCommunityPlaylistNotice("Playlist unpublished. It is private again.");
     } catch (error) {
       setCommunityPlaylistNotice(error instanceof Error ? error.message : "This playlist could not be unpublished.");
+    } finally {
+      setPublishingPlaylistId(null);
+    }
+  };
+
+  const deleteOwnPlaylist = async (playlist: Playlist) => {
+    if (!window.confirm(`Delete “${playlist.name}” and all its saved tracks? This cannot be undone.`)) return;
+    setPublishingPlaylistId(playlist.id);
+    setCommunityPlaylistNotice("");
+    try {
+      if (playlist.published) {
+        if (!backendReady) throw new Error("Reconnect to Luma before deleting a community playlist.");
+        await unpublishPlaylistRemote(getListenerProfileId(), playlist.id);
+        publishedPlaylistSyncRef.current.delete(playlist.id);
+        setCommunityPlaylistRefresh((value) => value + 1);
+      }
+      setRemovedPlaylistIds((current) => [...new Set([...current, playlist.id])].slice(-1000));
+      setPlaylists((items) => items.filter((item) => item.id !== playlist.id));
+      if (selectedPlaylistId === playlist.id) {
+        setSelectedPlaylistId(null);
+        setActiveNav("Library");
+        updateBrowserRoute({ view: "Library" }, true);
+      }
+      setCommunityPlaylistNotice(`“${playlist.name}” was deleted.`);
+      toast.success("Playlist deleted", { description: playlist.name });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "This playlist could not be deleted.";
+      setCommunityPlaylistNotice(message);
+      toast.error("Playlist not deleted", { description: message });
     } finally {
       setPublishingPlaylistId(null);
     }
@@ -2418,17 +2641,86 @@ export default function HomePage() {
     }
   };
 
-  const acknowledgeMaintenanceNotice = () => {
-    if (maintenanceNotice?.updatedAt) {
-      const noticeId = `${maintenanceNotice.updatedAt}:${maintenanceNotice.enabled ? "active" : "complete"}`;
-      try { localStorage.setItem(`luma-maintenance-notice-read:${noticeId}`, "1"); } catch { /* Keep the acknowledgement for this session. */ }
+  const acknowledgeMaintenanceNotice = (notice: NonNullable<LumaMaintenanceState["history"]>[number]) => {
+    const noticeId = notice.id || maintenanceNotificationKey(notice);
+    try { localStorage.setItem(`luma-maintenance-notice-read:${noticeId}`, "1"); } catch { /* Keep the acknowledgement for this session. */ }
+    setMaintenanceReadIds((current) => current.includes(noticeId) ? current : [...current, noticeId]);
+    setMaintenanceExpandedId("");
+  };
+
+  const markCommunityNotificationRead = (item: import("@/features/music/domain/models").PublicPlaylistSummary) => {
+    const key = communityNotificationKey(item);
+    const next = new Set(communityReadKeysRef.current);
+    next.add(key);
+    communityReadKeysRef.current = next;
+    setCommunityNotificationReadKeys([...next]);
+    const identity = googleEmail.trim().toLocaleLowerCase() || readSelectedListenerProfileId() || "guest";
+    try {
+      localStorage.setItem(`luma-community-feed:${identity}`, JSON.stringify({
+        knownIds: [...seenCommunityNotificationsRef.current].slice(-240),
+        items: communityNotifications,
+        readIds: [...next].slice(-160),
+      }));
+    } catch { /* The visible read state remains until this session ends. */ }
+  };
+
+  const markTicketNotificationRead = (reportId: string) => {
+    const state = ticketNotificationStateRef.current;
+    if (!state) return;
+    state.unreadIds.delete(reportId);
+    try {
+      localStorage.setItem(state.storageKey, JSON.stringify({
+        knownIds: [...state.knownIds].slice(-200),
+        unreadIds: [...state.unreadIds].slice(-100),
+      }));
+    } catch { /* Keep the ticket readable in this session if storage is unavailable. */ }
+    setTicketNotificationView((view) => view.email === state.email
+      ? { ...view, reports: view.reports.filter((report) => report.id !== reportId) }
+      : view);
+  };
+
+  const acknowledgeReporterUpdate = async (update: UserReportUpdate) => {
+    if (!reporterProfileId || update.readAt) return;
+    try {
+      await markMyReportUpdatesRead(reporterProfileId, [update.id]);
+      const readAt = new Date().toISOString();
+      setReporterUpdateView((view) => view.profileId === reporterProfileId
+        ? { ...view, updates: view.updates.map((item) => item.id === update.id ? { ...item, readAt } : item) }
+        : view);
+    } catch {
+      toast.error("Could not mark this ticket update as read. Try again when Luma is online.");
     }
-    setMaintenanceNoticeRead(true);
-    setMaintenanceNoticeExpanded(false);
   };
 
   const markAllNotificationsRead = () => {
     setNotificationsRead(true);
+    const communityReadKeys = communityNotifications.map(communityNotificationKey);
+    communityReadKeysRef.current = new Set(communityReadKeys);
+    setCommunityNotificationReadKeys(communityReadKeys);
+    const identity = googleEmail.trim().toLocaleLowerCase() || readSelectedListenerProfileId() || "guest";
+    try {
+      localStorage.setItem(`luma-community-feed:${identity}`, JSON.stringify({
+        knownIds: [...seenCommunityNotificationsRef.current].slice(-240),
+        items: communityNotifications,
+        readIds: communityReadKeys.slice(-160),
+      }));
+    } catch { /* Keep the read state active for this session. */ }
+    setReleaseNoticeRead(true);
+    try { localStorage.setItem(`luma-release-seen:${RELEASE_VERSION}:${readSelectedListenerProfileId() || "guest"}`, "1"); } catch { /* Keep current read state. */ }
+    const allMaintenanceRead = maintenanceHistory.map((notice) => notice.id || maintenanceNotificationKey(notice));
+    allMaintenanceRead.forEach((id) => { try { localStorage.setItem(`luma-maintenance-notice-read:${id}`, "1"); } catch { /* The in-memory read state remains. */ } });
+    setMaintenanceReadIds(allMaintenanceRead);
+    setMaintenanceExpandedId("");
+    const unreadReporterIds = reporterUpdates.filter((update) => !update.readAt).map((update) => update.id);
+    if (reporterProfileId && unreadReporterIds.length) {
+      const readAt = new Date().toISOString();
+      setReporterUpdateView((view) => view.profileId === reporterProfileId
+        ? { ...view, updates: view.updates.map((item) => item.readAt ? item : { ...item, readAt }) }
+        : view);
+      void markMyReportUpdatesRead(reporterProfileId).catch(() => {
+        toast.error("Ticket updates could not be marked as read. They will appear again after reconnecting.");
+      });
+    }
     const reportState = ticketNotificationStateRef.current;
     if (reportState) {
       reportState.unreadIds.clear();
@@ -2440,7 +2732,6 @@ export default function HomePage() {
       } catch { /* The read state remains active for this session. */ }
       setTicketNotificationView({ email: reportState.email, reports: [] });
     }
-    acknowledgeMaintenanceNotice();
   };
 
   const toggleMaintenanceMode = async () => {
@@ -2478,23 +2769,29 @@ export default function HomePage() {
       ...listeningHistory.map((item) => item.track.videoId),
       ...playbackHistory.map((track) => track.videoId),
     ])].slice(-120).join(",");
+    const knownRecordings = new Set([
+      current,
+      ...recommendations,
+      ...listeningHistory.map((item) => item.track),
+      ...playbackHistory,
+    ].map(trackRecordingKey));
     try {
       const response = await fetch(`${localAudioApi()}/recommend?seed=${encodeURIComponent(seed)}&seedId=${encodeURIComponent(seedIds)}&exclude=${encodeURIComponent(excluded)}`);
       const payload = await response.json() as { tracks?: ApiTrack[] };
       if (!response.ok) throw new Error("Recommendations unavailable");
       const incoming = mapApiTracks(payload.tracks || []);
-      const knownIds = new Set([
-        current.videoId,
-        ...recommendations.map((track) => track.videoId),
-        ...listeningHistory.map((item) => item.track.videoId),
-        ...playbackHistory.map((track) => track.videoId),
-      ]);
-      const freshTracks = incoming.filter((track) => !knownIds.has(track.videoId));
+      const freshTracks: Track[] = [];
+      for (const track of incoming) {
+        const identity = trackRecordingKey(track);
+        if (knownRecordings.has(identity)) continue;
+        knownRecordings.add(identity);
+        freshTracks.push(track);
+      }
       if (!freshTracks.length) {
         setRecommendationsExhausted(true);
       } else {
         setRecommendationsExhausted(false);
-        setRecommendations((previous) => [...previous, ...freshTracks].filter((track, index, items) => items.findIndex((item) => item.videoId === track.videoId) === index).slice(0, 120));
+        setRecommendations((previous) => uniqueRecordingTracks([...previous, ...freshTracks]).slice(0, 120));
       }
     } catch {
       // Keep the current carousel intact when the local service is briefly unavailable.
@@ -2853,14 +3150,22 @@ export default function HomePage() {
         if (deviceTheme === "dark" || deviceTheme === "light") setDarkMode(deviceTheme === "dark");
         else if (typeof saved?.darkMode === "boolean") setDarkMode(saved.darkMode);
         if (typeof saved?.notificationsRead === "boolean") setNotificationsRead(saved.notificationsRead);
+        const restoredRemovedPlaylistIds = Array.isArray(saved?.removedPlaylistIds)
+          ? [...new Set(saved.removedPlaylistIds.filter((id) => typeof id === "string" && id.trim()))].slice(-1000)
+          : [];
+        setRemovedPlaylistIds(restoredRemovedPlaylistIds);
         if (Array.isArray(saved?.playlists)) {
-          setPlaylists(saved.playlists.filter((playlist) => playlist?.id && playlist?.name && Array.isArray(playlist.tracks)).map((playlist) => ({
+          const removed = new Set(restoredRemovedPlaylistIds);
+          setPlaylists(saved.playlists.filter((playlist) => playlist?.id && playlist?.name && Array.isArray(playlist.tracks) && !removed.has(playlist.id)).map((playlist) => ({
             ...playlist,
             tracks: playlist.tracks.map(normalizeSavedTrack),
           })));
         }
         if (Array.isArray(saved?.upNext)) {
-          const restoredQueue = saved.upNext.filter((track) => track?.videoId && track?.title).map(normalizeSavedTrack).slice(0, 100);
+          const restoredQueue = uniqueRecordingTracks(
+            saved.upNext.filter((track) => track?.videoId && track?.title).map(normalizeSavedTrack),
+            [restoredCurrent],
+          ).slice(0, 100);
           upNextRef.current = restoredQueue;
           setUpNext(restoredQueue);
         }
@@ -3003,7 +3308,7 @@ export default function HomePage() {
           for (const profile of mergedProfiles) {
             if (!profile.syncPending || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(profile.id)) continue;
             try {
-              await saveListenerProfileRemote(profile);
+              await saveListenerProfileRemote({ ...profile, profileAccent: profileColors[0] });
               markListenerProfileSynced(profile.id);
             } catch (error) {
               if (error instanceof ListenerProfileRequestError && error.code === "profile_device_conflict" && profile.id === listenerId) {
@@ -3402,8 +3707,8 @@ export default function HomePage() {
     }
     const controller = new AbortController();
     queueMicrotask(() => { if (!controller.signal.aborted) setRecommendationsLoading(true); });
-    const storedSeeds = JSON.parse(tasteTrackKey) as Array<{ videoId: string; artist: string }>;
-    const seedTracks = storedSeeds.length ? storedSeeds : [{ videoId: current.videoId, artist: current.artist }];
+    const storedSeeds = JSON.parse(tasteTrackKey) as Array<{ videoId: string; title: string; artist: string }>;
+    const seedTracks = storedSeeds.length ? storedSeeds : [{ videoId: current.videoId, title: current.title, artist: current.artist }];
     const seed = seedTracks.map((track) => track.artist).join("|") || tasteSeedKey || current.artist;
     const seedIds = seedTracks.map((track) => track.videoId).join(",");
     const recentSessionIds = [...sessionPlayedRef.current].slice(-160).reverse();
@@ -3419,10 +3724,15 @@ export default function HomePage() {
         const payload = await response.json() as { tracks?: ApiTrack[]; error?: string };
         if (!response.ok) throw new Error(payload.error || "Recommendations failed.");
         const incoming = mapApiTracks(payload.tracks || []);
-        setRecommendations(incoming
-          .filter((track, index, items) => items.findIndex((item) => item.videoId === track.videoId) === index)
-          .slice(0, 60));
-        setRecommendationsExhausted(incoming.length === 0);
+        const seedRecordingKeys = new Set([
+          current,
+          ...seedTracks,
+          ...listeningHistory.slice(0, 40).map((item) => item.track),
+          ...playbackHistory.slice(-50),
+        ].map(trackRecordingKey));
+        const freshRecommendations = uniqueRecordingTracks(incoming.filter((track) => !seedRecordingKeys.has(trackRecordingKey(track)))).slice(0, 60);
+        setRecommendations(freshRecommendations);
+        setRecommendationsExhausted(freshRecommendations.length === 0);
         setBackendReady(true);
       })
       .catch(() => undefined)
@@ -3439,9 +3749,9 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!backendReady || !startupResolved) return;
-    const queue = results.filter((track) => track.videoId !== current.videoId).slice(0, 3);
+    const queue = uniqueRecordingTracks(results, [current]).slice(0, 3);
     queue.forEach(warmTrack);
-  }, [backendReady, current.videoId, results, startupResolved, warmTrack]);
+  }, [backendReady, current, results, startupResolved, warmTrack]);
 
   useEffect(() => {
     if (!backendReady || !startupResolved) return;
@@ -3464,6 +3774,7 @@ export default function HomePage() {
       playbackHistory: playbackHistory.filter((track) => !track.localUrl),
       historyCursor,
       playlists: playlists.map((playlist) => ({ ...playlist, tracks: playlist.tracks.filter((track) => !track.localUrl) })),
+      removedPlaylistIds,
       profileName,
       profileEmail,
       profileAvatar,
@@ -3525,7 +3836,7 @@ export default function HomePage() {
       if (profileSaveTimeoutRef.current !== null) window.clearTimeout(profileSaveTimeoutRef.current);
       profileSaveTimeoutRef.current = null;
     };
-  }, [current, darkMode, googleEmail, historyCursor, liked, likedChanges, likedTracks, listeningHistory, networkOnline, notificationsRead, playbackHistory, playlists, profileAccent, profileAvatar, profileEmail, profileName, profileReady, publicProfileEnabled, removedLikedIds, startupResolved, upNext, volume]);
+  }, [current, darkMode, googleEmail, historyCursor, liked, likedChanges, likedTracks, listeningHistory, networkOnline, notificationsRead, playbackHistory, playlists, profileAccent, profileAvatar, profileEmail, profileName, profileReady, publicProfileEnabled, removedLikedIds, removedPlaylistIds, startupResolved, upNext, volume]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark-mode", darkMode);
@@ -3604,6 +3915,7 @@ export default function HomePage() {
       playbackHistory: playbackHistory.filter((track) => !track.localUrl),
       historyCursor,
       playlists: playlists.map((playlist) => ({ ...playlist, tracks: playlist.tracks.filter((track) => !track.localUrl) })),
+      removedPlaylistIds,
       profileName: name,
       profileEmail: identity.email,
       profileAvatar: identity.avatarDataUrl,
@@ -3620,7 +3932,7 @@ export default function HomePage() {
       setIdentityNotice("Your listening identity is saved on this device.");
       return;
     }
-    const updatedProfile = { ...currentProfile, name, avatarDataUrl: profileAvatar, syncPending: true };
+    const updatedProfile = { ...currentProfile, name, avatarDataUrl: profileAvatar, profileAccent, syncPending: true };
     const googleFamilyConnected = Boolean(googleEmail || googleAccessTokenRef.current);
     saveListenerProfile(updatedProfile);
     try {
@@ -3698,6 +4010,7 @@ export default function HomePage() {
           playbackHistory: playbackHistory.filter((track) => !track.localUrl),
           historyCursor,
           playlists: playlists.map((playlist) => ({ ...playlist, tracks: playlist.tracks.filter((track) => !track.localUrl) })),
+          removedPlaylistIds,
           profileName: name,
           profileEmail: googleProfile.email,
           profileAvatar: avatar,
@@ -3946,10 +4259,10 @@ export default function HomePage() {
   const activeLibrarySyncedWithGoogle = hasActiveGoogleSession && Boolean(activeListener?.familySynced);
   const googleDisplayEmail = googleSessionEmail || googleEmail;
   const googleSessionMismatch = Boolean(googleSessionEmail && googleEmail && googleSessionEmail.toLocaleLowerCase() !== googleEmail.toLocaleLowerCase());
-  const sharedLibrarySnapshotRef = useRef({ liked, likedTracks, removedLikedIds, likedChanges, playlists, listeningHistory, profileName, profileEmail, profileAvatar, profileAccent, darkMode, notificationsRead, publicProfileEnabled });
+  const sharedLibrarySnapshotRef = useRef({ liked, likedTracks, removedLikedIds, likedChanges, playlists, removedPlaylistIds, listeningHistory, profileName, profileEmail, profileAvatar, profileAccent, darkMode, notificationsRead, publicProfileEnabled });
   useEffect(() => {
-    sharedLibrarySnapshotRef.current = { liked, likedTracks, removedLikedIds, likedChanges, playlists, listeningHistory, profileName, profileEmail, profileAvatar, profileAccent, darkMode, notificationsRead, publicProfileEnabled };
-  }, [darkMode, liked, likedChanges, likedTracks, listeningHistory, notificationsRead, playlists, profileAccent, profileAvatar, profileEmail, profileName, publicProfileEnabled, removedLikedIds]);
+    sharedLibrarySnapshotRef.current = { liked, likedTracks, removedLikedIds, likedChanges, playlists, removedPlaylistIds, listeningHistory, profileName, profileEmail, profileAvatar, profileAccent, darkMode, notificationsRead, publicProfileEnabled };
+  }, [darkMode, liked, likedChanges, likedTracks, listeningHistory, notificationsRead, playlists, profileAccent, profileAvatar, profileEmail, profileName, publicProfileEnabled, removedLikedIds, removedPlaylistIds]);
 
   useEffect(() => {
     const profileId = activeListener?.familySynced ? activeListener.id : "";
@@ -3988,7 +4301,11 @@ export default function HomePage() {
         const nextLiked = (Array.isArray(saved.liked) ? saved.liked.map((id) => legacySeedTrackIds[id] || id) : []).filter((id) => !removedLikedSet.has(id) && nextLikedChanges[id]?.liked !== false);
         for (const [id, change] of Object.entries(nextLikedChanges)) if (change.liked && !removedLikedSet.has(id) && !nextLiked.includes(id)) nextLiked.push(id);
         const nextLikedTracks = (Array.isArray(saved.likedTracks) ? saved.likedTracks.map(normalizeSavedTrack) : []).filter((track) => !removedLikedSet.has(track.id) && !removedLikedSet.has(track.videoId) && nextLikedChanges[track.videoId || track.id]?.liked !== false);
-        const nextPlaylists = Array.isArray(saved.playlists) ? saved.playlists.filter((playlist) => playlist?.id && playlist?.name && Array.isArray(playlist.tracks)).map((playlist) => ({
+        const nextRemovedPlaylistIds = Array.isArray(saved.removedPlaylistIds)
+          ? [...new Set(saved.removedPlaylistIds.filter((id) => typeof id === "string" && id.trim()))].slice(-1000)
+          : [];
+        const removedPlaylistSet = new Set(nextRemovedPlaylistIds);
+        const nextPlaylists = Array.isArray(saved.playlists) ? saved.playlists.filter((playlist) => playlist?.id && playlist?.name && Array.isArray(playlist.tracks) && !removedPlaylistSet.has(playlist.id)).map((playlist) => ({
           ...playlist,
           tracks: playlist.tracks.map(normalizeSavedTrack),
         })) : [];
@@ -4003,6 +4320,7 @@ export default function HomePage() {
         if (JSON.stringify(snapshot.likedChanges) !== JSON.stringify(nextLikedChanges)) setLikedChanges(nextLikedChanges);
         if (JSON.stringify(snapshot.likedTracks) !== JSON.stringify(nextLikedTracks)) setSavedLikedTracks(nextLikedTracks);
         if (JSON.stringify(snapshot.playlists) !== JSON.stringify(nextPlaylists)) setPlaylists(nextPlaylists);
+        if (JSON.stringify(snapshot.removedPlaylistIds) !== JSON.stringify(nextRemovedPlaylistIds)) setRemovedPlaylistIds(nextRemovedPlaylistIds);
         if (JSON.stringify(snapshot.listeningHistory) !== JSON.stringify(nextHistory)) setListeningHistory(nextHistory);
         if (typeof saved.profileName === "string" && saved.profileName !== snapshot.profileName) {
           setProfileName(saved.profileName);
@@ -4072,7 +4390,63 @@ export default function HomePage() {
   const handlePlayerAudioEnded = (audio: HTMLAudioElement) => {
     if (audioRef.current !== audio) return;
     if (repeatEnabled) selectTrack(currentRef.current, "push", "keep", "preserve");
-    else stepTrack(1);
+    else if (!stepTrack(1)) {
+      const endedTrack = currentRef.current;
+      if (endedTrack.localUrl || !backendReady || !navigator.onLine) {
+        toast.info("End of this queue", { description: "Add tracks or connect to Luma to keep listening." });
+        return;
+      }
+      setTrackLoading(true);
+      void (async () => {
+        const hardExclusions = [
+          endedTrack.videoId,
+          ...upNextRef.current.map((item) => item.videoId),
+          ...[...sessionPlayedRef.current].slice(-160),
+        ];
+        try {
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            if (currentRef.current.videoId !== endedTrack.videoId || audioRef.current !== audio) return;
+            const exclude = attempt === 0
+              ? hardExclusions
+              : [endedTrack.videoId, ...upNextRef.current.map((item) => item.videoId), ...[...sessionPlayedRef.current].slice(-18)];
+            let candidates: Track[];
+            try {
+              candidates = await requestTrackRecommendations(endedTrack, exclude);
+            } catch (error) {
+              if (attempt === 0) continue;
+              throw error;
+            }
+            if (currentRef.current.videoId !== endedTrack.videoId || audioRef.current !== audio) return;
+            const blocked = new Set(exclude);
+            const blockedRecordings = new Set([
+              endedTrack,
+              ...upNextRef.current,
+              ...playbackHistoryRef.current,
+              ...listeningHistory.slice(0, 20).map((item) => item.track),
+              ...catalog.filter((track) => sessionPlayedRef.current.has(track.videoId)),
+            ].map(trackRecordingKey));
+            const additions: Track[] = [];
+            for (const item of candidates) {
+              const identity = trackRecordingKey(item);
+              if (blocked.has(item.videoId) || blockedRecordings.has(identity) || item.localUrl) continue;
+              blocked.add(item.videoId);
+              blockedRecordings.add(identity);
+              additions.push(item);
+            }
+            if (!additions.length) continue;
+            const next = shuffleEnabled ? additions[Math.floor(Math.random() * additions.length)] : additions[0];
+            const rest = uniqueRecordingTracks(additions, [next]);
+            selectTrack(next, "push", rest, "preserve", true);
+            return;
+          }
+          toast.info("No more suggestions right now", { description: "The rest of this queue has finished." });
+        } catch {
+          toast.error("Couldn’t load the next song", { description: "Check your connection and try again." });
+        } finally {
+          if (currentRef.current.videoId === endedTrack.videoId && audioRef.current === audio) setTrackLoading(false);
+        }
+      })();
+    }
   };
   const handlePlayerAudioError = (audio: HTMLAudioElement) => {
     if (audioRef.current === audio) {
@@ -4087,15 +4461,13 @@ export default function HomePage() {
     delete audio.dataset.trackId;
   };
 
-  const unreadNotificationCount = (notificationsRead ? 0 : 2 + communityNotifications.length)
+  const unreadCommunityCount = communityNotifications.filter((item) => !communityNotificationReadKeys.includes(communityNotificationKey(item))).length;
+  const unreadMaintenanceCount = maintenanceHistory.filter((notice) => !maintenanceReadIds.includes(notice.id || maintenanceNotificationKey(notice))).length;
+  const unreadNotificationCount = unreadCommunityCount
     + ticketNotifications.length
-    + (maintenanceNotice && !maintenanceNoticeRead ? 1 : 0);
-  const maintenanceNoticeDetails = maintenanceNotice?.enabled
-    ? maintenanceNotice.message && !maintenanceNotice.message.toLowerCase().startsWith("luma is temporarily in maintenance mode")
-      ? maintenanceNotice.message
-      : "Luma is being updated. Please wait before starting another online track. Local and downloaded music remains available."
-    : "The update is complete. You can listen online and use account features again.";
-
+    + reporterUpdates.filter((update) => !update.readAt).length
+    + unreadMaintenanceCount
+    + (releaseNoticeRead ? 0 : 1);
   return (
     <>
     {profileSelectionRequired ? (
@@ -4156,7 +4528,13 @@ export default function HomePage() {
       />
     ) : <TooltipProvider>
       <div className={`app-shell h-screen w-screen overflow-hidden flex flex-col${darkMode ? " dark-mode" : ""}`} style={{ "--track-accent": "#d7ff3f" } as React.CSSProperties}>
-        <Toaster position="bottom-right" />
+        <Toaster
+          position="top-right"
+          offset={{ top: 82, right: 16 }}
+          mobileOffset={{ top: 72, right: 12 }}
+          theme={darkMode ? "dark" : "light"}
+          duration={7500}
+        />
         <div className="app-workspace">
           <aside className="sidebar">
           <div className="brand" aria-label="Luma home">
@@ -4193,7 +4571,7 @@ export default function HomePage() {
           </div>
 
           <button className="sidebar-footer" style={{ "--profile-accent": profileAccent } as React.CSSProperties} onClick={() => { setProfileDraft(viewerName); setProfileOpen(true); }} aria-label="Open profile">
-            <span className="sidebar-profile-art"><Image src={viewerAvatar || artworkUrl(current.cover)} alt="" width={48} height={48} unoptimized /><i>{viewerInitials}</i></span>
+            <span className="sidebar-profile-art">{isProfileAvatarToken(viewerAvatar) ? <span className="profile-mascot-art" style={{ "--profile-accent": profileAccent } as React.CSSProperties}>{profileAvatarEmoji(viewerAvatar) || viewerInitials}</span> : <Image src={viewerAvatar || artworkUrl(current.cover)} alt="" width={48} height={48} unoptimized />}<i>{viewerInitials}</i></span>
             <span className="sidebar-profile-copy"><small>Listening profile</small><strong>{viewerName}</strong><em>{topArtist} leads your sound</em></span>
             <ChevronRight size={16} />
           </button>
@@ -4231,33 +4609,54 @@ export default function HomePage() {
               {activeNav !== "Browse" && detailOpen && <button className={playing ? "resume-playing is-playing" : "resume-playing"} onClick={openNowPlaying}><span aria-hidden="true"><i /><i /><i /></span><span>Now playing</span></button>}
               <Button className="upgrade-button" onClick={handleInstall}><Download /> Install app</Button>
               <Popover>
-                <PopoverTrigger asChild><button className="notification-button relative grid size-8 place-items-center border-0 bg-transparent p-0 text-zinc-400 transition-colors hover:text-white" aria-label={`Notifications: ${unreadNotificationCount} unread`}><Bell size={18} />{unreadNotificationCount > 0 && <span className="notification-count absolute -right-1 -top-1 flex size-4 items-center justify-center rounded-full bg-red-500 font-mono text-[9px] font-bold text-white" aria-hidden="true">{Math.min(9, unreadNotificationCount)}</span>}</button></PopoverTrigger>
+                <PopoverTrigger asChild><button className="notification-button relative grid size-8 place-items-center border-0 bg-transparent p-0 text-zinc-400 transition-colors hover:text-white" aria-label={`Notifications: ${unreadNotificationCount} unread`}><Bell size={18} />{unreadNotificationCount > 0 && <span className="notification-count absolute -right-1 -top-1 flex size-4 items-center justify-center rounded-full bg-red-500 font-mono text-[9px] font-bold text-white" aria-hidden="true">{unreadNotificationCount > 9 ? "9+" : unreadNotificationCount}</span>}</button></PopoverTrigger>
                 <PopoverContent align="end" className={`notification-panel w-80 rounded-md border p-4 shadow-xl ${darkMode ? "is-dark border-zinc-800 bg-zinc-950 text-zinc-200" : "is-light border-zinc-300 bg-white text-zinc-900"}`}>
-                  <div className="notification-heading"><strong>Notifications</strong><button className="notification-mark-read font-mono text-[10px] uppercase" onClick={markAllNotificationsRead}>Mark as read</button></div>
-                  {ticketNotifications.map((report) => <button key={report.id} className="notification-item group" onClick={() => { markAllNotificationsRead(); router.push(`/reports?ticket=${encodeURIComponent(report.id)}`); }}><span className="notification-icon text-zinc-400"><MessageSquareText size={16} /></span><span><strong>New user report</strong><p>{report.title} · {report.submitterName}</p><small className="notification-link text-xs text-zinc-200 group-hover:text-white hover:underline">Open report desk</small></span><ChevronRight size={16} /></button>)}
-                  {maintenanceNotice && <article className={`maintenance-notification${maintenanceNoticeRead ? " is-read" : " is-unread"}`}>
-                    <button type="button" className="notification-item group maintenance-notification-trigger" aria-expanded={maintenanceNoticeExpanded} onClick={() => setMaintenanceNoticeExpanded((expanded) => !expanded)}>
-                      <span className="notification-icon"><Clock3 size={16} /></span>
-                      <span><strong>{maintenanceNotice.enabled ? "Maintenance in progress" : "Luma is back online"}</strong><p>{maintenanceNotice.enabled ? "Online features are paused while Luma is updated." : "Online playback and account features are available again."}</p><small>{maintenanceNoticeRead ? "Read" : "Tap to view update"}</small></span>
-                      <ChevronRight className={maintenanceNoticeExpanded ? "is-expanded" : ""} size={16} />
-                    </button>
-                    {maintenanceNoticeExpanded && <div className="maintenance-notification-detail">
-                      <p>{maintenanceNoticeDetails}</p>
-                      {!maintenanceNoticeRead && <button type="button" onClick={acknowledgeMaintenanceNotice}>I understand</button>}
-                    </div>}
-                  </article>}
-                  {!notificationsRead && <>
-                    {communityNotifications.map((item) => <button key={`${item.id}:${item.publishedAt}`} className="notification-item group" onClick={() => { setNotificationsRead(true); navigate("Community playlists"); setCommunityPlaylistId(item.id); }}><span className="notification-icon text-zinc-400"><ListMusic size={16} /></span><span><strong>New community playlist</strong><p>{item.ownerName} published “{item.name}”.</p><small className="notification-link text-xs text-zinc-200 group-hover:text-white hover:underline">Open playlist</small></span><ChevronRight size={16} /></button>)}
-                    <button className="notification-item group" onClick={() => { setNotificationsRead(true); refreshFeed(); }}><span className="notification-icon text-zinc-400"><ListMusic size={16} /></span><span><strong>Your mix is ready</strong><p>{recommendations.length} songs based on your recent listening.</p><small className="notification-link text-xs text-zinc-200 group-hover:text-white hover:underline">Open your new feed</small></span><ChevronRight size={16} /></button>
-                    <button className="notification-item group" onClick={() => { setNotificationsRead(true); navigate("Favorite Songs"); }}><span className="notification-icon text-zinc-400"><Heart size={16} /></span><span><strong>Library updated</strong><p>{likedTracks.length} liked {likedTracks.length === 1 ? "song" : "songs"} · {playlists.length} {playlists.length === 1 ? "playlist" : "playlists"}.</p><small className="notification-link text-xs text-zinc-200 group-hover:text-white hover:underline">View your library</small></span><ChevronRight size={16} /></button>
-                  </>}
-                  {notificationsRead && !maintenanceNotice && !ticketNotifications.length && <p className="notifications-empty">You&apos;re all caught up.</p>}
+                  <div className="notification-heading"><div><strong>Notifications</strong><span className="notification-unread-summary">{unreadNotificationCount ? `${unreadNotificationCount} unread` : "All caught up"}</span></div><button className="notification-mark-read font-mono text-[10px] uppercase" onClick={markAllNotificationsRead} disabled={!unreadNotificationCount}>Mark all read</button></div>
+                  <div className="notification-scroll">
+                    {ticketNotifications.length > 0 && <section className="notification-section" data-category="reports" aria-label="New reports">
+                      <h3 className="notification-section-heading"><MessageSquareText size={13} />Reports <span>{ticketNotifications.length}</span></h3>
+                      {ticketNotifications.map((report) => <a key={report.id} href={`/reports?ticket=${encodeURIComponent(report.id)}`} target="_blank" rel="noopener noreferrer" className="notification-item group is-unread" data-notification-category="reports" onClick={() => markTicketNotificationRead(report.id)}><span className="notification-icon"><MessageSquareText size={16} /></span><span><strong>New user report</strong><p>{report.title} · {report.submitterName}</p><small className="notification-link">Open report desk</small></span><ChevronRight size={16} /></a>)}
+                    </section>}
+                    {reporterUpdates.some((update) => !update.readAt) && <section className="notification-section" data-category="ticket-updates" aria-label="Your ticket updates">
+                      <h3 className="notification-section-heading"><MessageSquareText size={13} />Your ticket updates <span>{reporterUpdates.filter((update) => !update.readAt).length}</span></h3>
+                      {reporterUpdates.filter((update) => !update.readAt).map((update) => <button key={update.id} type="button" className="notification-item group is-unread" data-notification-category="ticket-updates" onClick={() => void acknowledgeReporterUpdate(update)}><span className="notification-icon"><MessageSquareText size={16} /></span><span><strong>Your report was updated</strong><p>{update.title}</p><small className="notification-link">{reportUpdateMessage(update)} · Mark as read</small></span><ChevronRight size={16} /></button>)}
+                    </section>}
+                    {maintenanceHistory.length > 0 && <section className="notification-section" data-category="maintenance" aria-label="Maintenance updates">
+                      <h3 className="notification-section-heading"><Clock3 size={13} />Maintenance <span>{unreadMaintenanceCount ? `${unreadMaintenanceCount} unread` : maintenanceHistory.length}</span></h3>
+                      {[...maintenanceHistory].reverse().map((notice) => {
+                        const key = notice.id || maintenanceNotificationKey(notice);
+                        const isRead = maintenanceReadIds.includes(key);
+                        const expanded = maintenanceExpandedId === key;
+                        return <article key={key} className={`maintenance-notification${isRead ? " is-read" : " is-unread"}`}>
+                          <button type="button" className="notification-item group maintenance-notification-trigger" aria-expanded={expanded} onClick={() => setMaintenanceExpandedId((current) => current === key ? "" : key)}>
+                            <span className="notification-icon"><Clock3 size={16} /></span>
+                            <span><strong>{notice.enabled ? "Maintenance in progress" : "Luma is back online"}</strong><p>{notice.enabled ? "Online features are paused while Luma is updated." : "Online playback and account features are available again."}</p><small>{isRead ? "Read" : "Tap to view update"} · {new Date(notice.updatedAt).toLocaleString()}</small></span>
+                            <ChevronRight className={expanded ? "is-expanded" : ""} size={16} />
+                          </button>
+                          {expanded && <div className="maintenance-notification-detail"><p>{notice.enabled ? notice.message || "Luma is being updated. Please wait before starting another online track. Local and downloaded music remain available." : "The update is complete. Online playback and account features are available again."}</p>{!isRead && <button type="button" onClick={() => acknowledgeMaintenanceNotice(notice)}>Mark as read</button>}</div>}
+                        </article>;
+                      })}
+                    </section>}
+                    <section className="notification-section" data-category="product-updates" aria-label="Luma updates">
+                      <h3 className="notification-section-heading"><Disc3 size={13} />Luma updates <span>1</span></h3>
+                      <button type="button" className={`notification-item group ${releaseNoticeRead ? "is-read" : "is-unread"}`} data-notification-category="product-updates" onClick={() => setReleaseNotesOpen(true)}><span className="notification-icon"><Disc3 size={16} /></span><span><strong>What’s new in Luma</strong><p>See the improvements in this release.</p><small className="notification-link">{releaseNoticeRead ? "View release notes" : "Read release notes"}</small></span><ChevronRight size={16} /></button>
+                    </section>
+                    {communityNotifications.length > 0 && <section className="notification-section" data-category="community" aria-label="Community playlists">
+                      <h3 className="notification-section-heading"><Globe size={13} />Community playlists <span>{unreadCommunityCount ? `${unreadCommunityCount} new` : communityNotifications.length}</span></h3>
+                      {communityNotifications.map((item) => {
+                        const key = communityNotificationKey(item);
+                        const isRead = communityNotificationReadKeys.includes(key);
+                        return <button key={key} type="button" className={`notification-item group ${isRead ? "is-read" : "is-unread"}`} data-notification-category="community" onClick={() => { markCommunityNotificationRead(item); navigate("Community playlists"); setCommunityPlaylistId(item.id); }}><span className="notification-icon"><ListMusic size={16} /></span><span><strong>New community playlist</strong><p>{item.ownerName} published “{item.name}”.</p><small className="notification-link">{isRead ? "Open playlist" : "Open playlist · New"}</small></span><ChevronRight size={16} /></button>;
+                      })}
+                    </section>}
+                    {!ticketNotifications.length && !reporterUpdates.some((update) => !update.readAt) && !maintenanceHistory.length && releaseNoticeRead && !unreadCommunityCount && <p className="notifications-empty">No new activity. Your latest Luma update remains here for reference.</p>}
+                  </div>
                 </PopoverContent>
               </Popover>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
-                  <button className={viewerAvatar ? "mini-avatar has-photo" : "mini-avatar"} aria-label="Open profile menu" aria-haspopup="menu">
-                    {viewerAvatar ? <Image src={viewerAvatar} alt="" width={32} height={32} unoptimized /> : viewerInitials || "?"}
+                  <button className={viewerAvatar ? "mini-avatar has-photo" : "mini-avatar"} style={{ "--profile-accent": profileAccent } as React.CSSProperties} aria-label={`Open profile menu · ${viewerName}`} aria-haspopup="menu">
+                    {isProfileAvatarToken(viewerAvatar) ? profileAvatarEmoji(viewerAvatar) || viewerInitials : viewerAvatar ? <Image src={viewerAvatar} alt="" width={32} height={32} unoptimized /> : viewerInitials || "?"}
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" sideOffset={8} className={`profile-menu-content w-56 rounded-[6px] border p-1 shadow-none ${darkMode ? "is-dark border-zinc-800 bg-zinc-950 text-zinc-200" : "is-light border-zinc-300 bg-white text-zinc-800"}`}>
@@ -4266,7 +4665,7 @@ export default function HomePage() {
                   <DropdownMenuItem className="profile-menu-item rounded-[4px] px-3 py-2 text-xs font-medium text-zinc-400 transition-colors duration-150 focus:bg-zinc-900 focus:text-white data-[highlighted]:bg-zinc-900 data-[highlighted]:text-white" onSelect={() => { setProfileDraft(viewerName); setIdentityNotice(""); setProfileOpen(true); }}>View profile</DropdownMenuItem>
                   <DropdownMenuItem className="profile-menu-item rounded-[4px] px-3 py-2 text-xs font-medium text-zinc-400 transition-colors duration-150 focus:bg-zinc-900 focus:text-white data-[highlighted]:bg-zinc-900 data-[highlighted]:text-white" onSelect={() => setSettingsOpen(true)}>Settings</DropdownMenuItem>
                   <DropdownMenuItem className="profile-menu-item rounded-[4px] px-3 py-2 text-xs font-medium text-zinc-400 transition-colors duration-150 focus:bg-zinc-900 focus:text-white data-[highlighted]:bg-zinc-900 data-[highlighted]:text-white" onSelect={() => setReportCenterOpen(true)}>Report a problem or idea</DropdownMenuItem>
-                  {canManageReports && <DropdownMenuItem asChild className="profile-menu-item rounded-[4px] px-3 py-2 text-xs font-medium text-zinc-400 transition-colors duration-150 focus:bg-zinc-900 focus:text-white data-[highlighted]:bg-zinc-900 data-[highlighted]:text-white"><a href="/reports">Manage tickets</a></DropdownMenuItem>}
+                  {canManageReports && <DropdownMenuItem asChild className="profile-menu-item rounded-[4px] px-3 py-2 text-xs font-medium text-zinc-400 transition-colors duration-150 focus:bg-zinc-900 focus:text-white data-[highlighted]:bg-zinc-900 data-[highlighted]:text-white"><a href="/reports" target="_blank" rel="noopener noreferrer">Manage tickets</a></DropdownMenuItem>}
                   <DropdownMenuSeparator className="profile-menu-separator my-1 h-px bg-zinc-900" />
                   {viewer ? (
                     <DropdownMenuItem asChild className="profile-menu-item rounded-[4px] px-3 py-2 text-xs font-medium text-zinc-400 transition-colors duration-150 focus:bg-zinc-900 focus:text-white data-[highlighted]:bg-zinc-900 data-[highlighted]:text-white">
@@ -4545,7 +4944,23 @@ export default function HomePage() {
               <section className={`playlist-library${viewingSelectedPlaylist ? " has-selected-playlist" : ""}`}>
                 {viewingSelectedPlaylist && selectedPlaylist && <section className="playlist-detail-hero" aria-label={`${selectedPlaylist.name} playlist details`}>
                   <div className="playlist-detail-cover">{selectedPlaylist.coverUrl || selectedPlaylist.tracks[0]?.cover ? <Image src={artworkUrl(selectedPlaylist.coverUrl || selectedPlaylist.tracks[0]!.cover)} alt={`${selectedPlaylist.name} cover`} width={180} height={180} unoptimized /> : <ListMusic size={34} />}</div>
-                  <div className="playlist-detail-copy"><p>{selectedPlaylist.tracks.length} {selectedPlaylist.tracks.length === 1 ? "TRACK" : "TRACKS"}</p><h1>{selectedPlaylist.name}</h1>{selectedPlaylist.description && <span>{selectedPlaylist.description}</span>}<div className="playlist-detail-actions"><button className="playlist-play-button" disabled={!selectedPlaylist.tracks.length} onClick={playSelectedPlaylist}><Play size={16} fill="currentColor" /> Play</button><button onClick={focusSearchForPlaylist}><Plus size={16} /> Add songs</button><button onClick={() => openPlaylistEditor(selectedPlaylist)}>Edit playlist</button><button type="button" disabled={publishingPlaylistId === selectedPlaylist.id} onClick={() => void shareOwnPlaylist(selectedPlaylist)}><Share2 size={15} /> {selectedPlaylist.published ? "Share" : "Publish & share"}</button><button type="button" disabled={publishingPlaylistId === selectedPlaylist.id} onClick={() => void (selectedPlaylist.published ? unpublishOwnPlaylist(selectedPlaylist) : publishOwnPlaylist(selectedPlaylist))}>{publishingPlaylistId === selectedPlaylist.id ? "Saving…" : selectedPlaylist.published ? "Unpublish" : "Publish"}</button></div></div>
+                  <div className="playlist-detail-copy">
+                    <p>{selectedPlaylist.tracks.length} {selectedPlaylist.tracks.length === 1 ? "TRACK" : "TRACKS"}</p>
+                    <h1>{selectedPlaylist.name}</h1>
+                    {selectedPlaylist.description && <span>{selectedPlaylist.description}</span>}
+                    <div className="playlist-detail-actions">
+                      <button className="playlist-play-button" disabled={!selectedPlaylist.tracks.length} onClick={playSelectedPlaylist}><Play size={16} fill="currentColor" /> Play</button>
+                      <button onClick={focusSearchForPlaylist}><Plus size={16} /> Add songs</button>
+                      <button onClick={() => openPlaylistEditor(selectedPlaylist)}>Edit playlist</button>
+                      <button type="button" disabled={publishingPlaylistId === selectedPlaylist.id} onClick={() => void shareOwnPlaylist(selectedPlaylist)}><Share2 size={15} /> {selectedPlaylist.published ? "Share" : "Publish & share"}</button>
+                      <button type="button" disabled={publishingPlaylistId === selectedPlaylist.id} onClick={() => void (selectedPlaylist.published ? unpublishOwnPlaylist(selectedPlaylist) : publishOwnPlaylist(selectedPlaylist))}>{publishingPlaylistId === selectedPlaylist.id ? "Saving…" : selectedPlaylist.published ? "Unpublish" : "Publish"}</button>
+                      <button type="button" className="delete-playlist-action" disabled={publishingPlaylistId === selectedPlaylist.id} onClick={() => void deleteOwnPlaylist(selectedPlaylist)}><Trash2 size={15} /> Delete playlist</button>
+                    </div>
+                    {communityPlaylistNotice && <div className={`mt-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-xs ${darkMode ? "border-zinc-800 bg-zinc-950 text-zinc-300" : "border-zinc-300 bg-zinc-50 text-zinc-700"}`} role="status">
+                      <span className="min-w-0 flex-1">{communityPlaylistNotice}</span>
+                      {communityPlaylistNeedsProfileSetup && <button type="button" onClick={() => setProfileOpen(true)} className={`min-h-8 shrink-0 rounded border px-2.5 text-xs font-medium transition-colors ${darkMode ? "border-zinc-700 text-zinc-200 hover:bg-zinc-900 hover:text-white" : "border-zinc-300 text-zinc-700 hover:bg-white hover:text-zinc-950"}`}>Open profile settings</button>}
+                    </div>}
+                  </div>
                 </section>}
                 <div className="playlist-library-heading"><div><h2>{activeNav === "Downloads" ? "Saved tracks" : "Your playlists"}</h2></div>{activeNav === "Downloads" ? <span className={networkOnline ? "offline-network online" : "offline-network"}>{networkOnline ? "Online" : "Offline"}</span> : <div className="library-heading-actions"><button className="save-library-offline" aria-label={selectedPlaylist ? `Download ${selectedPlaylist.name} offline` : "Download liked songs offline"} onClick={() => void saveLibraryOffline()} disabled={!networkOnline || offlineCollectionBusy || !(selectedPlaylist?.tracks.length || likedTracks.length)}><Download size={16} /><span className="download-collection-label">{offlineCollectionBusy ? "Saving collection…" : "Download collection"}</span><span className="download-short-label">{offlineCollectionBusy ? "Saving…" : "Download"}</span></button><button onClick={() => openPlaylistEditor()}><Plus size={16} /> New playlist</button></div>}</div>
               {activeNav !== "Downloads" ? <>
@@ -4554,7 +4969,6 @@ export default function HomePage() {
                   <button className="library-summary" onClick={() => navigate("Downloads")}><span className="playlist-tile"><Download size={20} /></span><div><strong>Downloads</strong><p>{offlineEntries.length} ready offline</p></div></button>
                   {playlists.map((playlist) => <button className={selectedPlaylistId === playlist.id ? "library-summary active" : "library-summary"} key={playlist.id} onClick={() => openPlaylist(playlist.id)}><span className="playlist-tile playlist-cover-tile">{playlist.coverUrl || playlist.tracks[0]?.cover ? <Image src={artworkUrl(playlist.coverUrl || playlist.tracks[0].cover)} alt="" width={44} height={44} unoptimized /> : <ListMusic size={20} />}</span><div><strong>{playlist.name}</strong><p>{playlist.tracks.length} {playlist.tracks.length === 1 ? "song" : "songs"}</p></div></button>)}
                 </div>
-                {communityPlaylistNotice && <p className="profile-notice" role="status">{communityPlaylistNotice}</p>}
               </> : <div className="offline-library-summary"><Download size={20} /><div><strong>{offlineEntries.length} {offlineEntries.length === 1 ? "track" : "tracks"} stored on this device{offlineStorage ? ` · ${offlineStorageLabel(offlineStorage)}` : ""}</strong><p>{networkOnline ? "Available without a connection." : "Offline copies stay on this device."}</p></div></div>}
               </section>
             )}
@@ -4918,7 +5332,7 @@ export default function HomePage() {
           <DialogContent className="profile-dialog profile-dialog-redesigned max-w-md" style={{ "--profile-accent": profileAccent } as React.CSSProperties}>
             <div className="profile-layout">
               <section className="profile-identity">
-                <div className="profile-identity-art"><Image src={viewerAvatar || artworkUrl(current.cover, 480)} alt="" width={240} height={240} unoptimized /><span>{viewerInitials}</span></div>
+                <div className="profile-identity-art">{isProfileAvatarToken(viewerAvatar) ? <div className="profile-mascot-large" style={{ "--profile-accent": profileAccent } as React.CSSProperties}>{profileAvatarEmoji(viewerAvatar) || viewerInitials}</div> : <Image src={viewerAvatar || artworkUrl(current.cover, 480)} alt="" width={240} height={240} unoptimized />}<span>{viewerInitials}</span></div>
                 <div className="profile-identity-copy"><small>{profileName ? "Listening as" : "Create your listener"}</small><h2>{viewerName}</h2><p>{topArtist}{tasteSeeds[1] ? `, ${tasteSeeds[1]}` : ""} and more shape your home.</p></div>
                 <div className="profile-stats-line"><span><strong>{likedTracks.length}</strong> liked</span><i /><span><strong>{listeningHistory.length}</strong> played</span></div>
               </section>
@@ -4935,7 +5349,7 @@ export default function HomePage() {
                       return <div className="listener-profile-item" key={listener.id}>
                         <div className={googleEmail && !listener.familySynced ? "listener-profile-controls has-family-sync" : "listener-profile-controls"}>
                           <button className={isActiveListener ? "listener-profile-row active" : "listener-profile-row"} onClick={() => !isActiveListener && activateListenerProfile(listener.id)} aria-current={isActiveListener ? "true" : undefined}>
-                            <span className="listener-profile-avatar" style={{ "--profile-accent": isActiveListener ? profileAccent : "#805475" } as React.CSSProperties}>{listener.avatarDataUrl ? <Image src={listener.avatarDataUrl} alt="" width={38} height={38} unoptimized /> : listener.name.slice(0, 2).toUpperCase()}</span>
+                            <span className="listener-profile-avatar" style={{ "--profile-accent": isActiveListener ? profileAccent : listener.profileAccent || "#606B78" } as React.CSSProperties}>{isProfileAvatarToken(listener.avatarDataUrl) ? profileAvatarEmoji(listener.avatarDataUrl) || listener.name.slice(0, 2).toUpperCase() : listener.avatarDataUrl ? <Image src={listener.avatarDataUrl} alt="" width={38} height={38} unoptimized /> : listener.name.slice(0, 2).toUpperCase()}</span>
                             <span><strong>{listener.name}</strong><small>{isActiveListener ? "Currently listening" : listener.familySynced ? "Google family · synced" : googleEmail ? "This device · not synced" : "Switch profile"}</small></span>
                             {isActiveListener ? <Check size={16} /> : <ChevronRight size={16} />}
                           </button>
@@ -5017,7 +5431,8 @@ export default function HomePage() {
                   </form>
                 </section>
                 <input ref={avatarInputRef} className="profile-avatar-input" type="file" accept="image/*" onChange={(event) => void chooseProfileAvatar(event)} />
-                <div className="profile-photo-row"><div><strong>Profile photo</strong><span>{viewerAvatar ? "Compressed before saving · syncs with your library" : "Images are compressed on this device before saving"}</span></div><div><Button variant="secondary" size="sm" onClick={() => avatarInputRef.current?.click()}><Camera size={15} /> {viewerAvatar ? "Change" : "Add photo"}</Button>{viewerAvatar && <button className="profile-text-button" onClick={() => { setProfileAvatar(""); setIdentityNotice("Photo removed. Save changes to keep it."); }}>Remove</button>}</div></div>
+                <div className="profile-photo-row"><div><strong>Profile photo</strong><span>{viewerAvatar && !isProfileAvatarToken(viewerAvatar) ? "Compressed before saving · syncs with your library" : "Choose a photo or an illustrated avatar"}</span></div><div><Button variant="secondary" size="sm" onClick={() => avatarInputRef.current?.click()}><Camera size={15} /> {viewerAvatar && !isProfileAvatarToken(viewerAvatar) ? "Change" : "Add photo"}</Button>{viewerAvatar && <button className="profile-text-button" onClick={() => { setProfileAvatar(""); setIdentityNotice("Photo removed. Save changes to keep it."); }}>Remove</button>}</div></div>
+                <div className="profile-avatar-presets"><span>Or choose a character</span><div>{profileMascots.map((mascot) => { const value = `luma-avatar:${mascot.id}`; return <button key={mascot.id} type="button" className={profileAvatar === value ? "active" : ""} style={{ "--profile-accent": profileAccent } as React.CSSProperties} aria-label={`Use ${mascot.label} avatar`} aria-pressed={profileAvatar === value} onClick={() => setProfileAvatar(value)}>{mascot.emoji}</button>; })}</div></div>
                 <label className="profile-name-field"><span>Display name</span><input value={profileDraft} maxLength={60} onChange={(event) => setProfileDraft(event.target.value)} placeholder="How should we call you?" /></label>
                 <div className="profile-accent-field"><span>Profile color</span><div>{profileColors.map((color) => <button key={color} style={{ backgroundColor: color }} className={profileAccent === color ? "active" : ""} onClick={() => setProfileAccent(color)} aria-pressed={profileAccent === color} aria-label={`Use ${color} as profile color`}>{profileAccent === color && <Check size={15} />}</button>)}</div></div>
                 <div className="profile-taste"><span>Your sound</span><div>{signatureArtists.map((artist) => <button key={artist} onClick={() => { openArtist(artist); setProfileOpen(false); }}>{artist}</button>)}{signatureArtists.length === 0 && <p>Your top artists will show up after you listen for a while.</p>}</div></div>
@@ -5083,11 +5498,14 @@ export default function HomePage() {
         </Dialog>
         <Dialog open={releaseNotesOpen} onOpenChange={(open) => {
           setReleaseNotesOpen(open);
-          if (!open && typeof window !== "undefined") localStorage.setItem(`luma-release-seen:${RELEASE_VERSION}:${readSelectedListenerProfileId() || "guest"}`, "1");
+          if (!open && typeof window !== "undefined") {
+            setReleaseNoticeRead(true);
+            localStorage.setItem(`luma-release-seen:${RELEASE_VERSION}:${readSelectedListenerProfileId() || "guest"}`, "1");
+          }
         }}>
           <DialogContent className={`w-[calc(100%-2rem)] max-w-md rounded-md border p-5 shadow-2xl ${darkMode ? "border-zinc-800 bg-zinc-950 text-zinc-100" : "border-zinc-300 bg-white text-zinc-900"}`}>
             <DialogHeader className="text-left"><div className="mb-2 grid size-9 place-items-center rounded-md border border-lime-400/30 bg-lime-300/10 text-lime-300"><Disc3 size={18} /></div><DialogTitle className="text-xl tracking-tight">What’s new in Luma</DialogTitle><DialogDescription className={darkMode ? "text-zinc-400" : "text-zinc-600"}>A few improvements before you jump back in.</DialogDescription></DialogHeader>
-            <ul className={`grid gap-3 py-2 text-sm leading-relaxed ${darkMode ? "text-zinc-300" : "text-zinc-700"}`}><li>Shared song links now open the track page directly.</li><li>Ticket progress is easier to review, and resolved reports show who closed them.</li><li>Songs, recently played, and liked songs stay together in the Songs view.</li><li>Your theme preference stays on this device, and new community playlists can appear in notifications.</li><li>Playlist search is clearer, and your collection is easier to scan across screen sizes.</li></ul>
+            <ul className={`grid gap-3 py-2 text-sm leading-relaxed ${darkMode ? "text-zinc-300" : "text-zinc-700"}`}><li>Notifications now stay in their own sections for reports, maintenance, releases, and community playlists.</li><li>Maintenance history remains available after you reconnect or reload Luma.</li><li>Owners and admins can assign tickets to authorized team members.</li><li>Genre discovery can load another batch without repeating the same visible songs.</li><li>Artist profiles and song lists have clearer hierarchy on smaller screens.</li></ul>
             <Button onClick={() => setReleaseNotesOpen(false)} className="w-full">Continue to Luma</Button>
           </DialogContent>
         </Dialog>

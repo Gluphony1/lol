@@ -2,6 +2,7 @@ export type LumaMaintenanceState = {
   enabled: boolean;
   message: string;
   updatedAt: string;
+  history?: { id: string; enabled: boolean; message: string; updatedAt: string }[];
 };
 
 async function parseMaintenance(response: Response) {

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="luma_icon_background">#0B0F0D</color>
+    <color name="luma_launcher_background">#D6FF3F</color>
+    <color name="luma_icon_signal">#09090B</color>
+</resources>

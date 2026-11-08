@@ -233,6 +233,7 @@ class _FakeAccountRepository extends AccountRepository {
     required String id,
     required String name,
     required String avatarUrl,
+    String? profileAccent,
     String? googleAccessToken,
     bool joinGoogleGroup = false,
   }) async {

@@ -34,6 +34,16 @@ export type UserReport = {
   updatedAt: string;
 };
 
+export type UserReportUpdate = {
+  id: string;
+  reportId: string;
+  title: string;
+  type: "claimed" | "released" | "status_changed" | "updated";
+  status: ReportStatus;
+  createdAt: string;
+  readAt: string;
+};
+
 async function parseResponse<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => ({})) as T & { error?: string };
   if (!response.ok) throw new Error(payload.error || "The report service is unavailable. Try again later.");
@@ -57,6 +67,10 @@ async function reportAccessAction(payload: Record<string, string>) {
 
 export function listReportAccessMembers() {
   return reportAccessAction({ action: "access_list" });
+}
+
+export function listReportAssignees() {
+  return reportAccessAction({ action: "assignee_list" });
 }
 
 export function setReportAccessMember(email: string, role: Exclude<ReportAccessRole, "owner">) {
@@ -88,6 +102,24 @@ export async function submitUserReport(payload: {
 export async function listUserReports() {
   const response = await fetch(`${REPORTS_API}?limit=100`, { cache: "no-store", credentials: "same-origin" });
   return parseResponse<{ reports: UserReport[] }>(response);
+}
+
+export async function listMyReportUpdates(profileId: string) {
+  const response = await fetch(`${REPORTS_API}/updates?profile=${encodeURIComponent(profileId)}&limit=50`, {
+    cache: "no-store",
+    credentials: "same-origin",
+  });
+  return parseResponse<{ updates: UserReportUpdate[]; unreadCount: number }>(response);
+}
+
+export async function markMyReportUpdatesRead(profileId: string, eventIds: string[] = []) {
+  const response = await fetch(`${REPORTS_API}/updates/read`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ profileId, eventIds }),
+  });
+  return parseResponse<{ ok: true }>(response);
 }
 
 export async function getUserReport(id: string) {
@@ -131,4 +163,14 @@ export function claimUserReport(id: string) {
 
 export function releaseUserReport(id: string) {
   return reportAssignmentAction(id, "release");
+}
+
+export async function assignUserReport(id: string, assignee: string) {
+  const response = await fetch(`${REPORTS_API}/admin`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "assign", id, assignee }),
+  });
+  return parseResponse<{ ok: true; report: UserReport }>(response);
 }

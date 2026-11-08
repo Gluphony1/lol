@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math';
-import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -86,9 +85,12 @@ String _formatDuration(Duration value) {
   return '$minutes:$seconds';
 }
 
-class _NowPlayingSheetState extends State<NowPlayingSheet> {
+class _NowPlayingSheetState extends State<NowPlayingSheet>
+    with SingleTickerProviderStateMixin {
   bool showLyrics = false;
+  bool _showVolumeControls = false;
   StreamSubscription<void>? _playbackSubscription;
+  late final AnimationController _signalController;
   String? _displayedTrackId;
   String? _optimisticLikedTrackId;
   bool? _optimisticLikedValue;
@@ -99,6 +101,10 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
   @override
   void initState() {
     super.initState();
+    _signalController = AnimationController(
+      vsync: this,
+      duration: LumaMotion.signalCycle,
+    );
     showLyrics = widget.initialLyrics;
     _displayedTrackId = widget.track().id;
     _playbackSubscription = widget.playbackChanges.listen((_) {
@@ -116,12 +122,34 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
           }
         }
       });
+      _updateSignalAnimation();
       if (trackChanged && showLyrics) {
         unawaited(_loadCurrentLyrics());
       }
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _updateSignalAnimation();
+    });
     if (showLyrics) {
       unawaited(_loadCurrentLyrics());
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _updateSignalAnimation();
+  }
+
+  void _updateSignalAnimation() {
+    if (!mounted) return;
+    final shouldAnimate =
+        widget.playing() && !MediaQuery.disableAnimationsOf(context);
+    if (shouldAnimate && !_signalController.isAnimating) {
+      _signalController.repeat();
+    } else if (!shouldAnimate && _signalController.isAnimating) {
+      _signalController.stop();
+      if (!widget.playing()) _signalController.value = 0;
     }
   }
 
@@ -170,6 +198,7 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
   @override
   void dispose() {
     _playbackSubscription?.cancel();
+    _signalController.dispose();
     _lyricsScrollController.dispose();
     super.dispose();
   }
@@ -182,17 +211,36 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
         final lyricLines = widget.lyrics();
         final lyricsLoading = widget.lyricsLoading();
         final lyricsError = widget.lyricsError();
+        final sourceLabel = track.isOffline
+            ? 'Downloaded'
+            : track.source == 'device'
+            ? 'On this device'
+            : track.isLocal
+            ? 'Local audio'
+            : 'Online';
         return Container(
           height: MediaQuery.sizeOf(context).height,
           decoration: const BoxDecoration(color: LumaColors.background),
           child: SafeArea(
             child: LayoutBuilder(
               builder: (context, constraints) {
-                final compact = constraints.maxHeight < 720;
+                final phone = constraints.maxWidth < 460;
+                final compact = phone || constraints.maxHeight < 720;
                 final contentWidth = min(constraints.maxWidth, 620.0);
                 final coverSize = min(
-                  max(180.0, contentWidth - 44),
-                  compact ? constraints.maxHeight * .40 : 390,
+                  max(
+                    180.0,
+                    contentWidth *
+                        (phone
+                            ? LumaLayout.compactPlayerCoverWidthFraction
+                            : LumaLayout.playerCoverWidthFraction),
+                  ),
+                  compact
+                      ? constraints.maxHeight *
+                            (phone
+                                ? LumaLayout.phonePlayerCoverHeightFraction
+                                : LumaLayout.compactPlayerCoverHeightFraction)
+                      : LumaLayout.playerCoverMax,
                 ).toDouble();
                 return Center(
                   child: SizedBox(
@@ -222,19 +270,32 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                                       ),
                                     ),
                                     const SizedBox(height: 3),
-                                    AnimatedSwitcher(
-                                      duration: LumaMotion.duration(
-                                        context,
-                                        LumaMotion.press,
-                                      ),
-                                      child: Text(
-                                        widget.playing() ? 'Playing' : 'Paused',
-                                        key: ValueKey(widget.playing()),
-                                        style: const TextStyle(
-                                          color: LumaColors.muted,
-                                          fontSize: 10,
+                                    Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        if (widget.playing()) ...[
+                                          _PlaybackSignal(
+                                            animation: _signalController,
+                                          ),
+                                          const SizedBox(width: 6),
+                                        ],
+                                        AnimatedSwitcher(
+                                          duration: LumaMotion.duration(
+                                            context,
+                                            LumaMotion.press,
+                                          ),
+                                          child: Text(
+                                            '${widget.playing() ? 'Playing' : 'Paused'} · $sourceLabel',
+                                            key: ValueKey(
+                                              '${track.id}:${widget.playing()}:$sourceLabel',
+                                            ),
+                                            style: const TextStyle(
+                                              color: LumaColors.muted,
+                                              fontSize: 10,
+                                            ),
+                                          ),
                                         ),
-                                      ),
+                                      ],
                                     ),
                                   ],
                                 ),
@@ -246,59 +307,40 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                               ),
                             ],
                           ),
-                          SizedBox(height: compact ? 8 : 24),
+                          SizedBox(height: compact ? 4 : 18),
                           SizedBox.square(
                             dimension: coverSize,
-                            child: Stack(
-                              clipBehavior: Clip.none,
-                              alignment: Alignment.center,
-                              children: [
-                                Positioned.fill(
-                                  child: RepaintBoundary(
-                                    child: Opacity(
-                                      opacity: .16,
-                                      child: ImageFiltered(
-                                        imageFilter: ImageFilter.blur(
-                                          sigmaX: 22,
-                                          sigmaY: 22,
-                                        ),
-                                        child: Transform.scale(
-                                          scale: 1.08,
-                                          child: TrackCover(
-                                            track: track,
-                                            size: coverSize,
-                                            radius: 6,
-                                          ),
+                            child: AnimatedSwitcher(
+                              duration: LumaMotion.duration(
+                                context,
+                                LumaMotion.ui,
+                              ),
+                              switchInCurve: LumaMotion.enterCurve,
+                              switchOutCurve: LumaMotion.exitCurve,
+                              transitionBuilder: (child, animation) =>
+                                  FadeTransition(
+                                    opacity: animation,
+                                    child: SlideTransition(
+                                      position: animation.drive(
+                                        Tween<Offset>(
+                                          begin: LumaMotion.artworkEnterOffset,
+                                          end: Offset.zero,
                                         ),
                                       ),
+                                      child: child,
                                     ),
                                   ),
+                              child: Hero(
+                                key: ValueKey(track.id),
+                                tag: 'cover-${track.id}',
+                                child: TrackCover(
+                                  track: track,
+                                  size: coverSize,
                                 ),
-                                AnimatedSwitcher(
-                                  duration: LumaMotion.duration(
-                                    context,
-                                    LumaMotion.ui,
-                                  ),
-                                  switchInCurve: LumaMotion.enterCurve,
-                                  switchOutCurve: LumaMotion.exitCurve,
-                                  transitionBuilder: (child, animation) =>
-                                      FadeTransition(
-                                        opacity: animation,
-                                        child: child,
-                                      ),
-                                  child: Hero(
-                                    key: ValueKey(track.id),
-                                    tag: 'cover-${track.id}',
-                                    child: TrackCover(
-                                      track: track,
-                                      size: coverSize,
-                                    ),
-                                  ),
-                                ),
-                              ],
+                              ),
                             ),
                           ),
-                          SizedBox(height: compact ? 12 : 24),
+                          SizedBox(height: compact ? 7 : 18),
                           LayoutBuilder(
                             builder: (context, headerConstraints) {
                               final compactWidth =
@@ -306,15 +348,38 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                               final metadata = Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(
-                                    track.title,
-                                    maxLines: compactWidth ? 3 : 2,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: compactWidth ? 22 : 24,
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: -.6,
-                                      height: 1.1,
+                                  AnimatedSwitcher(
+                                    duration: LumaMotion.duration(
+                                      context,
+                                      LumaMotion.ui,
+                                    ),
+                                    switchInCurve: LumaMotion.enterCurve,
+                                    switchOutCurve: LumaMotion.exitCurve,
+                                    transitionBuilder: (child, animation) =>
+                                        FadeTransition(
+                                          opacity: animation,
+                                          child: SlideTransition(
+                                            position: animation.drive(
+                                              Tween<Offset>(
+                                                begin:
+                                                    LumaMotion.titleEnterOffset,
+                                                end: Offset.zero,
+                                              ),
+                                            ),
+                                            child: child,
+                                          ),
+                                        ),
+                                    child: Text(
+                                      track.title,
+                                      key: ValueKey('title-${track.id}'),
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: compactWidth ? 20 : 22,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -.6,
+                                        height: 1.1,
+                                      ),
                                     ),
                                   ),
                                   const SizedBox(height: 5),
@@ -498,22 +563,35 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                               );
                             },
                           ),
-                          const SizedBox(height: 8),
+                          SizedBox(height: compact ? 2 : 8),
                           StreamBuilder<void>(
                             stream: widget.playbackChanges,
                             builder: (_, snapshot) => Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
                                 IconButton(
+                                  tooltip: widget.shuffle()
+                                      ? 'Shuffle is on'
+                                      : 'Turn on shuffle',
                                   onPressed: () {
                                     widget.onShuffle();
                                     refresh(() {});
                                   },
-                                  icon: Icon(
-                                    Icons.shuffle_rounded,
-                                    color: widget.shuffle()
-                                        ? LumaColors.ink
-                                        : LumaColors.muted,
+                                  icon: AnimatedScale(
+                                    scale: widget.shuffle()
+                                        ? LumaMotion.selectedScale
+                                        : 1,
+                                    duration: LumaMotion.duration(
+                                      context,
+                                      LumaMotion.press,
+                                    ),
+                                    curve: LumaMotion.enterCurve,
+                                    child: Icon(
+                                      Icons.shuffle_rounded,
+                                      color: widget.shuffle()
+                                          ? LumaColors.ink
+                                          : LumaColors.muted,
+                                    ),
                                   ),
                                 ),
                                 IconButton(
@@ -568,85 +646,131 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
                               ],
                             ),
                           ),
-                          const SizedBox(height: 8),
-                          _DjMixControl(
-                            enabled: widget.djMix(),
-                            onPressed: () {
-                              widget.onToggleDjMix();
-                              refresh(() {});
-                            },
-                          ),
-                          const SizedBox(height: 12),
-                          SizedBox(
-                            width: double.infinity,
-                            child: OutlinedButton.icon(
-                              onPressed: () async {
-                                await widget.onOpenQueue();
-                                if (mounted) setState(() {});
-                              },
-                              icon: const Icon(
-                                Icons.queue_music_rounded,
-                                size: 18,
-                              ),
-                              label: Text(
-                                'Listening sequence · ${widget.queueCount()} up next',
-                              ),
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: LumaColors.ink,
-                                side: const BorderSide(
-                                  color: LumaColors.border,
-                                ),
-                                alignment: Alignment.centerLeft,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 12,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 8),
+                          SizedBox(height: compact ? 2 : 8),
                           Row(
                             children: [
-                              Icon(
-                                widget.volume() == 0
-                                    ? Icons.volume_off_rounded
-                                    : Icons.volume_down_rounded,
-                                size: 20,
-                                color: LumaColors.muted,
+                              _DjMixControl(
+                                enabled: widget.djMix(),
+                                onPressed: () {
+                                  widget.onToggleDjMix();
+                                  refresh(() {});
+                                },
                               ),
+                              const SizedBox(width: 8),
                               Expanded(
-                                child: Slider(
-                                  value: widget.volume(),
-                                  min: 0,
-                                  max: 1,
-                                  onChanged: (value) {
-                                    widget.onVolume(value);
-                                    refresh(() {});
+                                child: OutlinedButton.icon(
+                                  onPressed: () async {
+                                    await widget.onOpenQueue();
+                                    if (mounted) setState(() {});
                                   },
-                                  activeColor: LumaColors.muted,
-                                  inactiveColor: Colors.white24,
+                                  icon: const Icon(
+                                    Icons.queue_music_rounded,
+                                    size: 17,
+                                  ),
+                                  label: Text(
+                                    'Queue · ${widget.queueCount()}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    foregroundColor: LumaColors.ink,
+                                    side: const BorderSide(
+                                      color: LumaColors.border,
+                                    ),
+                                    minimumSize: const Size(0, 44),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                    ),
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(
+                                        LumaRadii.control,
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
-                              SizedBox(
-                                width: 42,
-                                child: Text(
-                                  '${(widget.volume() * 100).round()}%',
-                                  textAlign: TextAlign.end,
-                                  style: const TextStyle(
-                                    color: LumaColors.muted,
-                                    fontSize: 11,
-                                    fontFeatures: [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
+                              const SizedBox(width: 4),
+                              IconButton(
+                                tooltip: _showVolumeControls
+                                    ? 'Hide volume controls'
+                                    : 'Show volume controls',
+                                onPressed: () => setState(() {
+                                  _showVolumeControls = !_showVolumeControls;
+                                }),
+                                icon: Icon(
+                                  widget.volume() == 0
+                                      ? Icons.volume_off_rounded
+                                      : Icons.volume_up_rounded,
+                                  color: _showVolumeControls
+                                      ? LumaColors.ink
+                                      : LumaColors.muted,
                                 ),
                               ),
                             ],
                           ),
-                          const SizedBox(height: 5),
+                          AnimatedSize(
+                            duration: LumaMotion.duration(
+                              context,
+                              LumaMotion.ui,
+                            ),
+                            curve: LumaMotion.enterCurve,
+                            alignment: Alignment.topCenter,
+                            child: _showVolumeControls
+                                ? Padding(
+                                    padding: const EdgeInsets.only(top: 4),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          widget.volume() == 0
+                                              ? Icons.volume_off_rounded
+                                              : Icons.volume_down_rounded,
+                                          size: 18,
+                                          color: LumaColors.muted,
+                                        ),
+                                        Expanded(
+                                          child: Slider(
+                                            value: widget.volume(),
+                                            min: 0,
+                                            max: 1,
+                                            onChanged: (value) {
+                                              widget.onVolume(value);
+                                              refresh(() {});
+                                            },
+                                            activeColor: LumaColors.ink,
+                                            inactiveColor: LumaColors.border,
+                                          ),
+                                        ),
+                                        SizedBox(
+                                          width: 36,
+                                          child: Text(
+                                            '${(widget.volume() * 100).round()}%',
+                                            textAlign: TextAlign.end,
+                                            style: const TextStyle(
+                                              color: LumaColors.muted,
+                                              fontSize: 11,
+                                              fontFeatures: [
+                                                FontFeature.tabularFigures(),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                        IconButton(
+                                          tooltip: 'Close volume controls',
+                                          visualDensity: VisualDensity.compact,
+                                          onPressed: () => setState(() {
+                                            _showVolumeControls = false;
+                                          }),
+                                          icon: const Icon(
+                                            Icons.close_rounded,
+                                            size: 18,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                : const SizedBox(width: double.infinity),
+                          ),
+                          SizedBox(height: compact ? 0 : 5),
                           ExpansionTile(
                             initiallyExpanded: showLyrics,
                             onExpansionChanged: (open) {
@@ -832,6 +956,58 @@ class _NowPlayingSheetState extends State<NowPlayingSheet> {
   }
 }
 
+class _PlaybackSignal extends StatelessWidget {
+  const _PlaybackSignal({required this.animation});
+
+  final Animation<double> animation;
+
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: AnimatedBuilder(
+      animation: animation,
+      builder: (context, _) => SizedBox(
+        height: LumaLayout.signalBlockHeight,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            for (var index = 0; index < 3; index++)
+              Padding(
+                padding: EdgeInsets.only(
+                  left: index == 0 ? 0 : LumaLayout.signalBarGap,
+                ),
+                child: Transform.scale(
+                  scaleY:
+                      LumaMotion.signalFloorScale +
+                      ((sin(
+                                    animation.value * 2 * pi +
+                                        index * LumaMotion.signalPhaseStep,
+                                  ) +
+                                  1) /
+                              2) *
+                          LumaMotion.signalTravelScale,
+                  alignment: Alignment.bottomCenter,
+                  child: SizedBox(
+                    width: LumaLayout.signalBarWidth,
+                    height: LumaLayout.signalBarHeights[index],
+                    child: const DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: LumaColors.ink,
+                        borderRadius: BorderRadius.all(
+                          Radius.circular(LumaRadii.signalBar),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 class _DjMixControl extends StatelessWidget {
   final bool enabled;
   final VoidCallback onPressed;
@@ -849,111 +1025,53 @@ class _DjMixControl extends StatelessWidget {
         duration: motionDuration,
         curve: LumaMotion.enterCurve,
         decoration: BoxDecoration(
-          color: enabled ? LumaColors.lime.withValues(alpha: .08) : null,
+          color: enabled ? LumaColors.surfaceRaised : LumaColors.surface,
           borderRadius: BorderRadius.circular(LumaRadii.control),
           border: Border.all(
             color: enabled ? LumaColors.lime : LumaColors.border,
           ),
-          boxShadow: enabled
-              ? [
-                  BoxShadow(
-                    color: LumaColors.djGlow.withValues(
-                      alpha: LumaEffects.djGlowOpacity,
-                    ),
-                    blurRadius: LumaEffects.djGlowBlur,
-                  ),
-                ]
-              : const [],
         ),
         child: Material(
           color: Colors.transparent,
           child: InkWell(
             borderRadius: BorderRadius.circular(LumaRadii.control),
             onTap: onPressed,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-              child: Row(
-                children: [
-                  AnimatedContainer(
-                    duration: motionDuration,
-                    curve: LumaMotion.enterCurve,
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: enabled
-                          ? LumaColors.lime.withValues(alpha: .16)
-                          : LumaColors.surfaceRaised,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Center(
-                      child: AnimatedRotation(
-                        turns: enabled ? .25 : 0,
-                        duration: motionDuration,
-                        curve: LumaMotion.enterCurve,
-                        child: Icon(
-                          Icons.graphic_eq_rounded,
-                          size: 19,
-                          color: enabled ? LumaColors.lime : LumaColors.muted,
-                        ),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 84, minHeight: 44),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    AnimatedSwitcher(
+                      duration: motionDuration,
+                      switchInCurve: LumaMotion.enterCurve,
+                      switchOutCurve: LumaMotion.exitCurve,
+                      transitionBuilder: (child, animation) => ScaleTransition(
+                        scale: animation,
+                        child: FadeTransition(opacity: animation, child: child),
+                      ),
+                      child: Icon(
+                        enabled
+                            ? Icons.graphic_eq_rounded
+                            : Icons.equalizer_rounded,
+                        key: ValueKey(enabled),
+                        size: 18,
+                        color: enabled ? LumaColors.lime : LumaColors.muted,
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'DJ Mix',
-                          style: TextStyle(
-                            color: LumaColors.ink,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        AnimatedSwitcher(
-                          duration: motionDuration,
-                          switchInCurve: LumaMotion.enterCurve,
-                          switchOutCurve: LumaMotion.exitCurve,
-                          child: Text(
-                            enabled
-                                ? 'Blending into the next song'
-                                : 'Blend smoothly into the next song',
-                            key: ValueKey(enabled),
-                            style: const TextStyle(
-                              color: LumaColors.muted,
-                              fontSize: 11,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  AnimatedContainer(
-                    duration: motionDuration,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 9,
-                      vertical: 5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: enabled
-                          ? LumaColors.lime
-                          : LumaColors.surfaceRaised,
-                      borderRadius: BorderRadius.circular(LumaRadii.control),
-                    ),
-                    child: Text(
-                      enabled ? 'ON' : 'OFF',
+                    const SizedBox(width: 6),
+                    Text(
+                      'DJ Mix',
                       style: TextStyle(
-                        color: enabled ? Colors.black : LumaColors.muted,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: .6,
+                        color: enabled ? LumaColors.ink : LumaColors.muted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w800,
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),

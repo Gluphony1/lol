@@ -7,9 +7,11 @@ import { ArrowLeft, Bell, Check, Download, LoaderCircle, RefreshCw, Search, Shie
 import { fetchGoogleSession } from "@/features/music/data/listener-profiles";
 import {
   checkReportInboxAccess,
+  assignUserReport,
   claimUserReport,
   getUserReport,
   listReportAccessMembers,
+  listReportAssignees,
   listUserReports,
   removeReportAccessMember,
   releaseUserReport,
@@ -98,11 +100,14 @@ function formatDate(value: string) {
 export function ReportDesk() {
   const [access, setAccess] = useState<AccessState>("checking");
   const [adminEmail, setAdminEmail] = useState("");
+  const [actorRole, setActorRole] = useState<ReportAccessRole | null>(null);
   const [signedInEmail, setSignedInEmail] = useState("");
   const [canManageAccess, setCanManageAccess] = useState(false);
   const [canManageMaintenance, setCanManageMaintenance] = useState(false);
   const [deskView, setDeskView] = useState<DeskView>("tickets");
   const [teamMembers, setTeamMembers] = useState<ReportAccessMember[]>([]);
+  const [assigneeOptions, setAssigneeOptions] = useState<ReportAccessMember[]>([]);
+  const [assignmentDraft, setAssignmentDraft] = useState("");
   const [teamRoleEdits, setTeamRoleEdits] = useState<Record<string, Exclude<ReportAccessRole, "owner">>>({});
   const [teamEmail, setTeamEmail] = useState("");
   const [teamRole, setTeamRole] = useState<Exclude<ReportAccessRole, "owner">>("ticket_manager");
@@ -162,6 +167,7 @@ export function ReportDesk() {
     selectedIdRef.current = report.id;
     setSelected(report);
     setSelectedStatus(report.status);
+    setAssignmentDraft(report.claimedBy || "");
     setPrivateNote(report.adminNote);
     setReports((current) => current.map((item) => item.id === report.id ? report : item));
     setError("");
@@ -173,6 +179,7 @@ export function ReportDesk() {
     setMobilePanel("detail");
     setSelected(report);
     setSelectedStatus(report.status);
+    setAssignmentDraft(report.claimedBy || "");
     setPrivateNote(report.adminNote);
     setLoadingDetail(true);
     setError("");
@@ -258,6 +265,7 @@ export function ReportDesk() {
           return;
         }
         setAdminEmail(inbox.adminEmail);
+        setActorRole(inbox.role);
         setCanManageAccess(inbox.canManageAccess);
         setCanManageMaintenance(inbox.canManageMaintenance);
         setAccess("allowed");
@@ -272,6 +280,17 @@ export function ReportDesk() {
   useEffect(() => {
     if (access === "allowed") void loadReports();
   }, [access, loadReports]);
+
+  useEffect(() => {
+    if (access !== "allowed") return;
+    let active = true;
+    void listReportAssignees().then((result) => {
+      if (active) setAssigneeOptions(result.members);
+    }).catch(() => {
+      if (active) setAssigneeOptions([]);
+    });
+    return () => { active = false; };
+  }, [access]);
 
   useEffect(() => {
     if (access === "allowed" && canManageAccess && deskView === "team" && !teamLoaded) void loadTeamMembers();
@@ -315,6 +334,21 @@ export function ReportDesk() {
   }), [reports]) as Record<StatusFilter, number>;
 
   const ownsSelected = Boolean(selected && selected.claimedBy.toLocaleLowerCase() === adminEmail.toLocaleLowerCase());
+
+  const assignReport = async () => {
+    if (!selected || (actorRole !== "owner" && actorRole !== "admin")) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const result = await assignUserReport(selected.id, assignmentDraft);
+      applyReport(result.report, assignmentDraft ? `Ticket assigned to ${assignmentDraft}.` : "Ticket returned to the unassigned queue.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not assign this ticket.");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const takeReport = async () => {
     if (!selected) return;
@@ -571,10 +605,19 @@ export function ReportDesk() {
                 <button type="button" onClick={() => downloadUserReportMarkdown(selected)} className="inline-flex min-h-8 shrink-0 items-center gap-1.5 rounded-[4px] border border-zinc-700 px-2.5 text-[11px] text-zinc-300 hover:bg-zinc-900 hover:text-white" title="Download this ticket as Markdown"><Download size={13} />Download .md</button>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-zinc-800 bg-[#171d1a] px-3 py-3">
-                <div className="min-w-0"><p className="text-xs font-medium">{selected.claimedBy ? selected.claimedBy.toLocaleLowerCase() === adminEmail.toLocaleLowerCase() ? "You’re handling this ticket" : `Taken by ${selected.claimedBy}` : "This ticket is unassigned"}</p><p className="mt-1 text-[10px] text-zinc-500">{selected.claimedAt ? `Taken ${formatDate(selected.claimedAt)}` : "Take it to reserve it and update its progress."}</p></div>
+              {(actorRole === "owner" || actorRole === "admin") ? <div className="grid gap-3 rounded-md border border-sky-400/20 bg-sky-400/[0.045] px-3 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(250px,auto)] sm:items-center">
+                <div className="min-w-0"><p className="text-xs font-semibold text-sky-100">Ticket assignment</p><p className="mt-1 break-words text-[11px] text-zinc-400">{selected.claimedBy ? `Assigned to ${selected.claimedBy}${selected.claimedAt ? ` · ${formatDate(selected.claimedAt)}` : ""}.` : "This ticket is in the unassigned queue."} Assign it to an active Luma ticket manager.</p></div>
+                <div className="flex min-w-0 flex-wrap gap-2">
+                  <select aria-label="Assign ticket to a team member" value={assignmentDraft} disabled={busy || !assigneeOptions.length} onChange={(event) => setAssignmentDraft(event.target.value)} className="h-10 min-w-0 flex-1 rounded-[4px] border border-zinc-700 bg-zinc-950 px-3 text-xs text-zinc-100 outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 sm:min-w-52">
+                    <option value="">Unassigned</option>
+                    {assigneeOptions.map((member) => <option key={member.email} value={member.email}>{member.email} · {roleLabel(member.role)}</option>)}
+                  </select>
+                  <button type="button" onClick={() => void assignReport()} disabled={busy || assignmentDraft === (selected.claimedBy || "")} className="inline-flex min-h-10 items-center justify-center gap-2 rounded-[4px] border border-sky-300/30 bg-sky-300/10 px-3 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-300/15 disabled:cursor-not-allowed disabled:opacity-50">{busy ? <LoaderCircle size={14} className="animate-spin" /> : <UserPlus size={14} />}Assign ticket</button>
+                </div>
+              </div> : <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-zinc-800 bg-[#171d1a] px-3 py-3">
+                <div className="min-w-0"><p className="text-xs font-medium">{selected.claimedBy ? selected.claimedBy.toLocaleLowerCase() === adminEmail.toLocaleLowerCase() ? "You’re handling this ticket" : `Assigned to ${selected.claimedBy}` : "This ticket is unassigned"}</p><p className="mt-1 text-[10px] text-zinc-500">{selected.claimedAt ? `Taken ${formatDate(selected.claimedAt)}` : "Take it to reserve it and update its progress."}</p></div>
                 {!selected.claimedBy ? <button type="button" onClick={() => void takeReport()} disabled={busy} className="inline-flex min-h-9 items-center gap-2 rounded-[4px] border border-zinc-600 px-3 text-xs font-semibold hover:bg-zinc-900 disabled:opacity-50">{busy ? <LoaderCircle size={14} className="animate-spin" /> : <Check size={14} />}Take ticket</button> : ownsSelected ? <button type="button" onClick={() => void releaseReport()} disabled={busy} className="inline-flex min-h-9 items-center gap-2 rounded-[4px] border border-zinc-800 px-3 text-xs text-zinc-300 hover:bg-zinc-900 disabled:opacity-50">{busy ? <LoaderCircle size={14} className="animate-spin" /> : <X size={14} />}Release</button> : null}
-              </div>
+              </div>}
 
               <div className="rounded-md border border-zinc-800 bg-[#151a18] px-3 py-3"><p className="mb-2 text-xs font-semibold text-zinc-300">What happened</p><p className="max-w-[72ch] whitespace-pre-wrap break-words text-sm leading-relaxed text-zinc-300">{selected.description}</p></div>
               {selected.screenshot && <a href={selected.screenshot} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-[4px] border border-zinc-800"><Image src={selected.screenshot} alt={`Screenshot attached to ${selected.title}`} width={1200} height={800} unoptimized className="max-h-[420px] w-full object-contain" /></a>}

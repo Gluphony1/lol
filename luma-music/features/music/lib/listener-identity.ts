@@ -4,7 +4,7 @@ const LISTENER_PROFILES_KEY = "luma-listener-profiles-v1";
 const LISTENER_SESSION_KEY = "luma-listener-session-profile-v1";
 const LISTENER_DEVICE_KEY = "luma-listener-device-id-v1";
 
-export type ListenerProfile = { id: string; name: string; avatarDataUrl: string; createdAt: number; syncPending?: boolean; deviceId?: string; familySynced?: boolean };
+export type ListenerProfile = { id: string; name: string; avatarDataUrl: string; createdAt: number; profileAccent?: string; syncPending?: boolean; deviceId?: string; familySynced?: boolean };
 
 const validProfileId = (value: string) => /^[A-Za-z0-9_-]{8,80}$/.test(value);
 

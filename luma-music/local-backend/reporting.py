@@ -155,6 +155,152 @@ class UserReportStore:
         temp_path.write_text(json.dumps(reports, ensure_ascii=False), encoding="utf-8")
         temp_path.replace(self.local_path)
 
+    @property
+    def _local_events_path(self) -> Path:
+        return self.local_path.with_name(f"{self.local_path.stem}.events.json")
+
+    def _read_local_events(self) -> list[dict[str, Any]]:
+        try:
+            value = json.loads(self._local_events_path.read_text(encoding="utf-8")) if self._local_events_path.exists() else []
+        except (OSError, json.JSONDecodeError):
+            return []
+        return value if isinstance(value, list) else []
+
+    def _write_local_events(self, events: list[dict[str, Any]]) -> None:
+        path = self._local_events_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = path.with_suffix(path.suffix + ".tmp")
+        temp_path.write_text(json.dumps(events, ensure_ascii=False), encoding="utf-8")
+        temp_path.replace(path)
+
+    @staticmethod
+    def _event_payload(event: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(event.get("id") or ""),
+            "reportId": str(event.get("reportId") or ""),
+            "title": str(event.get("title") or "Report update"),
+            "type": str(event.get("type") or "updated"),
+            "status": str(event.get("status") or "new"),
+            "createdAt": str(event.get("createdAt") or ""),
+            "readAt": str(event.get("readAt") or ""),
+        }
+
+    def _record_event(
+        self,
+        connection: Any,
+        report_id: str,
+        profile_id: str,
+        title: str,
+        event_type: str,
+        status: str,
+    ) -> None:
+        if not profile_id:
+            return
+        event_id = str(uuid.uuid4())
+        created_at = datetime.now(timezone.utc).isoformat()
+        if connection is not None:
+            connection.execute(
+                """INSERT INTO luma_user_report_events
+                   (id, report_id, submitter_profile_id, event_type, status)
+                   VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s)""",
+                (event_id, report_id, profile_id, event_type, status),
+            )
+            return
+        events = self._read_local_events()
+        events.append({
+            "id": event_id,
+            "reportId": report_id,
+            "submitterProfileId": profile_id,
+            "title": title,
+            "type": event_type,
+            "status": status,
+            "createdAt": created_at,
+            "readAt": "",
+        })
+        self._write_local_events(events)
+
+    def list_updates(
+        self,
+        profile_id: str,
+        limit: int,
+        database_url: str,
+        ensure_database: Callable[[], None],
+    ) -> dict[str, Any]:
+        safe_limit = min(max(int(limit), 1), 50)
+        if database_url:
+            ensure_database()
+            import psycopg
+
+            with psycopg.connect(database_url, connect_timeout=5) as connection:
+                rows = connection.execute(
+                    """SELECT event.id::text, event.report_id::text, report.title, event.event_type,
+                              event.status, event.created_at, event.read_at
+                       FROM luma_user_report_events AS event
+                       JOIN luma_user_reports AS report ON report.id = event.report_id
+                       WHERE event.submitter_profile_id = %s::uuid
+                       ORDER BY event.created_at DESC LIMIT %s""",
+                    (profile_id, safe_limit),
+                ).fetchall()
+            updates = [self._event_payload({
+                "id": row[0], "reportId": row[1], "title": row[2], "type": row[3],
+                "status": row[4], "createdAt": row[5].isoformat(),
+                "readAt": row[6].isoformat() if row[6] else "",
+            }) for row in rows]
+        else:
+            with self._lock:
+                events = self._read_local_events()
+            selected = [event for event in events if str(event.get("submitterProfileId") or "") == profile_id]
+            selected.sort(key=lambda event: str(event.get("createdAt") or ""), reverse=True)
+            updates = [self._event_payload(event) for event in selected[:safe_limit]]
+        return {"updates": updates, "unreadCount": sum(1 for event in updates if not event["readAt"])}
+
+    def mark_updates_read(
+        self,
+        profile_id: str,
+        event_ids: list[str],
+        database_url: str,
+        ensure_database: Callable[[], None],
+    ) -> None:
+        canonical_ids: list[str] = []
+        for event_id in event_ids[:100]:
+            try:
+                canonical_ids.append(str(uuid.UUID(event_id)))
+            except (ValueError, AttributeError, TypeError):
+                continue
+        if database_url:
+            ensure_database()
+            import psycopg
+
+            with psycopg.connect(database_url, connect_timeout=5) as connection:
+                if canonical_ids:
+                    connection.execute(
+                        """UPDATE luma_user_report_events SET read_at = now()
+                           WHERE submitter_profile_id = %s::uuid AND id = ANY(%s::uuid[]) AND read_at IS NULL""",
+                        (profile_id, canonical_ids),
+                    )
+                else:
+                    connection.execute(
+                        """UPDATE luma_user_report_events SET read_at = now()
+                           WHERE submitter_profile_id = %s::uuid AND read_at IS NULL""",
+                        (profile_id,),
+                    )
+                connection.commit()
+            return
+        id_set = set(canonical_ids)
+        with self._lock:
+            events = self._read_local_events()
+            now = datetime.now(timezone.utc).isoformat()
+            changed = False
+            for event in events:
+                if str(event.get("submitterProfileId") or "") != profile_id or event.get("readAt"):
+                    continue
+                if id_set and str(event.get("id") or "") not in id_set:
+                    continue
+                event["readAt"] = now
+                changed = True
+            if changed:
+                self._write_local_events(events)
+
     @staticmethod
     def _database_rows(rows: list[Any]) -> list[dict[str, Any]]:
         return [public_report({
@@ -285,6 +431,16 @@ class UserReportStore:
             import psycopg
 
             with psycopg.connect(database_url, connect_timeout=5) as connection:
+                previous = connection.execute(
+                    """SELECT submitter_profile_id::text, title, status, claimed_by
+                       FROM luma_user_reports WHERE id = %s::uuid FOR UPDATE""",
+                    (canonical_id,),
+                ).fetchone()
+                if not previous:
+                    return None
+                previous_owner = str(previous[3] or "").casefold()
+                if previous_owner and previous_owner != email:
+                    raise ReportAlreadyClaimedError(f"This report is already being handled by {previous[3]}.")
                 row = connection.execute(
                     """UPDATE luma_user_reports
                        SET claimed_by = %s, claimed_at = now(),
@@ -296,13 +452,8 @@ class UserReportStore:
                                  claimed_by, claimed_at, resolved_by""",
                     (email, canonical_id, email),
                 ).fetchone()
-                if not row:
-                    owner = connection.execute(
-                        "SELECT claimed_by FROM luma_user_reports WHERE id = %s::uuid",
-                        (canonical_id,),
-                    ).fetchone()
-                    if owner and owner[0]:
-                        raise ReportAlreadyClaimedError(f"This report is already being handled by {owner[0]}.")
+                if row and (previous_owner != email or previous[2] == "new"):
+                    self._record_event(connection, canonical_id, str(previous[0] or ""), str(previous[1] or ""), "claimed", str(row[8]))
                 connection.commit()
             return self._database_rows([row])[0] if row else None
         with self._lock:
@@ -313,12 +464,81 @@ class UserReportStore:
             owner = str(item.get("claimedBy") or "").casefold()
             if owner and owner != email:
                 raise ReportAlreadyClaimedError(f"This report is already being handled by {item['claimedBy']}.")
+            changed = owner != email or item.get("status") == "new"
             item["claimedBy"] = email
             item["claimedAt"] = datetime.now(timezone.utc).isoformat()
             if item.get("status") == "new":
                 item["status"] = "reviewing"
             item["updatedAt"] = datetime.now(timezone.utc).isoformat()
             self._write_local(reports)
+            if changed:
+                self._record_event(None, canonical_id, str(item.get("submitterProfileId") or ""), str(item.get("title") or ""), "claimed", str(item.get("status") or "new"))
+            return public_report(item)
+
+    def assign(
+        self,
+        report_id: str,
+        assignee_email: str,
+        actor_email: str,
+        database_url: str,
+        ensure_database: Callable[[], None],
+    ) -> dict[str, Any] | None:
+        """Assign a report to an authorized reviewer, or clear its assignment."""
+        try:
+            canonical_id = str(uuid.UUID(report_id))
+        except (ValueError, AttributeError, TypeError):
+            return None
+        target = str(assignee_email or "").strip().casefold()
+        actor = str(actor_email or "").strip().casefold()
+        if not actor:
+            raise ValueError("Sign in with an authorized reviewer account.")
+        if database_url:
+            ensure_database()
+            import psycopg
+
+            with psycopg.connect(database_url, connect_timeout=5) as connection:
+                previous = connection.execute(
+                    """SELECT submitter_profile_id::text, title, status, claimed_by
+                       FROM luma_user_reports WHERE id = %s::uuid FOR UPDATE""",
+                    (canonical_id,),
+                ).fetchone()
+                if not previous:
+                    return None
+                row = connection.execute(
+                    """UPDATE luma_user_reports
+                       SET claimed_by = NULLIF(%s, ''),
+                           claimed_at = CASE WHEN %s = '' THEN NULL ELSE now() END,
+                           status = CASE WHEN %s <> '' AND status = 'new' THEN 'reviewing' ELSE status END,
+                           updated_at = now()
+                       WHERE id = %s::uuid
+                       RETURNING id::text, category, title, description, page_path, submitter_profile_id::text,
+                                 submitter_name, screenshot_mime, status, admin_note, created_at, updated_at,
+                                 claimed_by, claimed_at, resolved_by""",
+                    (target, target, target, canonical_id),
+                ).fetchone()
+                previous_owner = str(previous[3] or "").strip().casefold()
+                if row and previous_owner != target:
+                    event_type = "claimed" if target else "released"
+                    self._record_event(connection, canonical_id, str(previous[0] or ""), str(previous[1] or ""), event_type, str(row[8]))
+                connection.commit()
+            return self._database_rows([row])[0] if row else None
+
+        with self._lock:
+            reports = self._read_local()
+            item = next((value for value in reports if value.get("id") == canonical_id), None)
+            if not item:
+                return None
+            previous_owner = str(item.get("claimedBy") or "").strip().casefold()
+            changed = previous_owner != target
+            item["claimedBy"] = target
+            item["claimedAt"] = datetime.now(timezone.utc).isoformat() if target else ""
+            if target and item.get("status") == "new":
+                item["status"] = "reviewing"
+            item["updatedAt"] = datetime.now(timezone.utc).isoformat()
+            self._write_local(reports)
+            if changed:
+                event_type = "claimed" if target else "released"
+                self._record_event(None, canonical_id, str(item.get("submitterProfileId") or ""), str(item.get("title") or ""), event_type, str(item.get("status") or "new"))
             return public_report(item)
 
     def release(
@@ -340,6 +560,11 @@ class UserReportStore:
             import psycopg
 
             with psycopg.connect(database_url, connect_timeout=5) as connection:
+                previous = connection.execute(
+                    """SELECT submitter_profile_id::text, title
+                       FROM luma_user_reports WHERE id = %s::uuid AND claimed_by = %s FOR UPDATE""",
+                    (canonical_id, email),
+                ).fetchone()
                 row = connection.execute(
                     """UPDATE luma_user_reports SET claimed_by = NULL, claimed_at = NULL, updated_at = now()
                        WHERE id = %s::uuid AND claimed_by = %s
@@ -355,6 +580,8 @@ class UserReportStore:
                     ).fetchone()
                     if owner and owner[0]:
                         raise ReportAlreadyClaimedError(f"This report is assigned to {owner[0]}.")
+                elif previous:
+                    self._record_event(connection, canonical_id, str(previous[0] or ""), str(previous[1] or ""), "released", str(row[8]))
                 connection.commit()
             return self._database_rows([row])[0] if row else None
         with self._lock:
@@ -365,10 +592,13 @@ class UserReportStore:
             owner = str(item.get("claimedBy") or "").casefold()
             if owner and owner != email:
                 raise ReportAlreadyClaimedError(f"This report is assigned to {item['claimedBy']}.")
+            was_claimed = owner == email
             item["claimedBy"] = ""
             item["claimedAt"] = ""
             item["updatedAt"] = datetime.now(timezone.utc).isoformat()
             self._write_local(reports)
+            if was_claimed:
+                self._record_event(None, canonical_id, str(item.get("submitterProfileId") or ""), str(item.get("title") or ""), "released", str(item.get("status") or "new"))
             return public_report(item)
 
     def update(
@@ -395,10 +625,15 @@ class UserReportStore:
             import psycopg
 
             with psycopg.connect(database_url, connect_timeout=5) as connection:
+                previous = connection.execute(
+                    """SELECT status, admin_note, submitter_profile_id::text, title
+                       FROM luma_user_reports WHERE id = %s::uuid FOR UPDATE""",
+                    (canonical_id,),
+                ).fetchone()
                 row = connection.execute(
                     """UPDATE luma_user_reports
                        SET status = %s, admin_note = %s,
-                           resolved_by = CASE WHEN %s = 'resolved' THEN %s ELSE resolved_by END,
+                           resolved_by = CASE WHEN %s = 'resolved' THEN %s ELSE '' END,
                            updated_at = now()
                        WHERE id = %s::uuid AND claimed_by = %s
                        RETURNING id::text, category, title, description, page_path, submitter_profile_id::text,
@@ -415,6 +650,9 @@ class UserReportStore:
                         raise ReportAlreadyClaimedError(f"This report is assigned to {existing[0]}.")
                     if existing:
                         raise ReportAlreadyClaimedError("Take this report before saving a review.")
+                if row and previous and (str(previous[0] or "") != status or str(previous[1] or "") != note):
+                    event_type = "status_changed" if str(previous[0] or "") != status else "updated"
+                    self._record_event(connection, canonical_id, str(previous[2] or ""), str(previous[3] or ""), event_type, status)
                 connection.commit()
             return self._database_rows([row])[0] if row else None
         with self._lock:
@@ -427,9 +665,14 @@ class UserReportStore:
                 if owner:
                     raise ReportAlreadyClaimedError(f"This report is assigned to {item['claimedBy']}.")
                 raise ReportAlreadyClaimedError("Take this report before saving a review.")
+            status_changed = str(item.get("status") or "") != status
+            note_changed = str(item.get("adminNote") or "") != note
             item["status"] = status
             item["adminNote"] = note
-            item["resolvedBy"] = email if status == "resolved" else str(item.get("resolvedBy") or "")
+            item["resolvedBy"] = email if status == "resolved" else ""
             item["updatedAt"] = datetime.now(timezone.utc).isoformat()
             self._write_local(reports)
+            if status_changed or note_changed:
+                event_type = "status_changed" if status_changed else "updated"
+                self._record_event(None, canonical_id, str(item.get("submitterProfileId") or ""), str(item.get("title") or ""), event_type, status)
             return public_report(item)

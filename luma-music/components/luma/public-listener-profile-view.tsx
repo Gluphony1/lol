@@ -50,12 +50,30 @@ export function PublicListenerProfileView({ profileId, onBack, onPlay, onOpenPla
     {loading && <div role="status" className="flex min-h-56 items-center justify-center gap-2 text-sm text-zinc-400"><LoaderCircle size={16} className="animate-spin" />Loading listener profile…</div>}
     {error && !loading && <div role="alert" className="rounded-md border border-zinc-800 p-5 text-sm text-zinc-300">{error}</div>}
     {profile && !loading && <>
-      <header className="flex min-w-0 flex-wrap items-center gap-4 border-b border-zinc-800 pb-5">
-        <ListenerAvatar src={profile.avatarUrl} name={profile.displayName} size={64} />
-        <div className="min-w-0 flex-1">
-          <p className="mb-1 text-[10px] font-medium uppercase tracking-[.14em] text-zinc-500">Luma listener</p>
-          <h1 className="break-words text-2xl font-semibold tracking-tight text-zinc-100 sm:text-3xl">{profile.displayName}</h1>
-          <p className="mt-1 text-xs text-zinc-400">{profile.publicPlaylists.length} public {profile.publicPlaylists.length === 1 ? "playlist" : "playlists"}</p>
+      <header className="grid min-w-0 gap-4 rounded-md border bg-zinc-950 p-4 sm:p-5" style={{ borderColor: `${profile.profileAccent}70`, boxShadow: `inset 3px 0 0 ${profile.profileAccent}` }}>
+        <div className="flex min-w-0 items-center gap-4">
+          <ListenerAvatar src={profile.avatarUrl} name={profile.displayName} size={64} accent={profile.profileAccent} />
+          <div className="min-w-0 flex-1">
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-[.14em] text-zinc-500">Listening profile</p>
+            <h1 className="break-words text-2xl font-semibold tracking-tight text-zinc-100 sm:text-3xl">{profile.displayName}</h1>
+            <p className="mt-1 text-xs text-zinc-400">A look at the music and mixes they share.</p>
+          </div>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap">
+          <div className="grid min-h-14 content-center gap-0.5 rounded-[4px] border border-zinc-800 px-3 py-2 sm:min-w-32">
+            <strong className="font-mono text-sm tabular-nums text-zinc-100">{profile.publicPlaylists.length}</strong>
+            <span className="text-[10px] text-zinc-500">Public {profile.publicPlaylists.length === 1 ? "playlist" : "playlists"}</span>
+          </div>
+          {profile.sharesListeningStats && <>
+            <div className="grid min-h-14 content-center gap-0.5 rounded-[4px] border border-zinc-800 px-3 py-2 sm:min-w-32">
+              <strong className="font-mono text-sm tabular-nums text-zinc-100">{profile.topSongs.length}</strong>
+              <span className="text-[10px] text-zinc-500">Shared songs</span>
+            </div>
+            <div className="grid min-h-14 content-center gap-0.5 rounded-[4px] border border-zinc-800 px-3 py-2 sm:min-w-32">
+              <strong className="font-mono text-sm tabular-nums text-zinc-100">{profile.topArtists.length}</strong>
+              <span className="text-[10px] text-zinc-500">Top artists</span>
+            </div>
+          </>}
         </div>
       </header>
 

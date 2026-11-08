@@ -13,7 +13,8 @@
         android:name="com.chaquo.python.android.PyApplication"
         android:usesCleartextTraffic="true"
         android:banner="@drawable/luma_tv_banner"
-        android:icon="@drawable/luma_icon">
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher">
         <activity
             android:name=".MainActivity"
             android:exported="true"

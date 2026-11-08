@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:http/http.dart' as http;
@@ -10,7 +11,19 @@ import '../../../core/models/lyric_line.dart';
 
 class OfflineLibrary {
   static const _indexKey = 'luma-flutter-offline';
+
+  OfflineLibrary({
+    Future<Directory> Function()? documentsDirectory,
+    this._responseTimeout = const Duration(seconds: 75),
+    this._bodyIdleTimeout = const Duration(seconds: 20),
+  }) : _documentsDirectory =
+           documentsDirectory ?? getApplicationDocumentsDirectory;
+
+  final Future<Directory> Function() _documentsDirectory;
+  final Duration _responseTimeout;
+  final Duration _bodyIdleTimeout;
   final Map<String, Future<Track>> _pendingDownloads = {};
+  Future<void> _indexWriteTail = Future<void>.value();
 
   Future<List<Track>> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -37,12 +50,18 @@ class OfflineLibrary {
     required Track track,
     required String baseUrl,
     required http.Client client,
+    void Function(int receivedBytes, int? totalBytes)? onProgress,
   }) async {
     if (track.isLocal) return track;
     final pending = _pendingDownloads[track.id];
     if (pending != null) return pending;
 
-    final download = _download(track: track, baseUrl: baseUrl, client: client);
+    final download = _download(
+      track: track,
+      baseUrl: baseUrl,
+      client: client,
+      onProgress: onProgress,
+    );
     _pendingDownloads[track.id] = download;
     try {
       return await download;
@@ -57,27 +76,75 @@ class OfflineLibrary {
     required Track track,
     required String baseUrl,
     required http.Client client,
+    void Function(int receivedBytes, int? totalBytes)? onProgress,
   }) async {
-    final request = http.Request(
+    final abort = Completer<void>();
+    final request = http.AbortableRequest(
       'GET',
-      Uri.parse('$baseUrl/stream').replace(queryParameters: {'id': track.id}),
+      Uri.parse('$baseUrl/download').replace(queryParameters: {'id': track.id}),
+      abortTrigger: abort.future,
     );
-    final response = await client
-        .send(request)
-        .timeout(const Duration(minutes: 2));
-    if (response.statusCode != 200) {
-      throw HttpException('No se pudo descargar el audio.');
-    }
-
     final directory = await _downloadDirectory();
     final baseName = _safeName(track.id);
     final temporaryFile = File(
       '${directory.path}${Platform.pathSeparator}$baseName.part',
     );
     if (await temporaryFile.exists()) await temporaryFile.delete();
-    final sink = temporaryFile.openWrite();
+    IOSink? sink;
     try {
-      await response.stream.pipe(sink);
+      final response = await client.send(request).timeout(_responseTimeout);
+      if (response.statusCode != 200) {
+        final responseText = utf8.decode(
+          await response.stream.toBytes(),
+          allowMalformed: true,
+        );
+        Map<String, dynamic> payload = const {};
+        try {
+          final responseBody = jsonDecode(responseText);
+          if (responseBody is Map) {
+            payload = Map<String, dynamic>.from(responseBody);
+          }
+        } on FormatException {
+          // Some reverse proxies return an HTML error page instead of JSON.
+        }
+        final code = '${payload['code'] ?? ''}';
+        final message = '${payload['error'] ?? ''}'.trim();
+        if (code == 'source_download_unavailable' ||
+            code == 'source_rate_limited' ||
+            code == 'source_authentication_required') {
+          final retryAfterSeconds =
+              int.tryParse(response.headers['retry-after'] ?? '') ?? 0;
+          throw OfflineDownloadServiceException(
+            code: code,
+            message: message.isEmpty
+                ? 'Source unavailable for offline download. Try streaming while connected.'
+                : message,
+            retryAfterSeconds: retryAfterSeconds,
+          );
+        }
+        if (response.statusCode == 408 ||
+            response.statusCode == 429 ||
+            response.statusCode >= 500) {
+          throw OfflineDownloadServiceException(
+            code: code,
+            message: message.isEmpty
+                ? 'The audio service could not provide this song.'
+                : message,
+          );
+        }
+        throw HttpException('No se pudo descargar el audio.');
+      }
+
+      final totalBytes = int.tryParse(response.headers['content-length'] ?? '');
+      var receivedBytes = 0;
+      sink = temporaryFile.openWrite();
+      await for (final chunk in response.stream.timeout(_bodyIdleTimeout)) {
+        sink.add(chunk);
+        receivedBytes += chunk.length;
+        onProgress?.call(receivedBytes, totalBytes);
+      }
+      await sink.flush();
+      await sink.close();
       if (!await temporaryFile.exists() || await temporaryFile.length() == 0) {
         throw const FileSystemException('The downloaded audio is empty.');
       }
@@ -91,14 +158,35 @@ class OfflineLibrary {
       if (await file.exists()) await file.delete();
       await temporaryFile.rename(file.path);
       final saved = track.copyWith(source: 'offline', uri: file.path);
-      final entries = await load();
-      await _save([saved, ...entries.where((item) => item.id != saved.id)]);
+      await _upsertIndexEntry(saved);
       return saved;
-    } catch (_) {
-      await sink.close();
+    } catch (error) {
+      if (!abort.isCompleted) abort.complete();
+      try {
+        await sink?.close();
+      } catch (_) {
+        // The stream may already have closed the sink after a write failure.
+      }
       if (await temporaryFile.exists()) await temporaryFile.delete();
+      if (error is OfflineDownloadConnectionException) rethrow;
+      if (error is TimeoutException ||
+          error is SocketException ||
+          error is http.ClientException) {
+        throw const OfflineDownloadConnectionException(
+          'Connection interrupted while downloading audio.',
+        );
+      }
       rethrow;
     }
+  }
+
+  Future<void> _upsertIndexEntry(Track track) {
+    final operation = _indexWriteTail.then((_) async {
+      final entries = await load();
+      await _save([track, ...entries.where((item) => item.id != track.id)]);
+    });
+    _indexWriteTail = operation.catchError((_) {});
+    return operation;
   }
 
   Future<void> remove(Track track) async {
@@ -161,7 +249,7 @@ class OfflineLibrary {
   }
 
   Future<Directory> _downloadDirectory() async {
-    final root = await getApplicationDocumentsDirectory();
+    final root = await _documentsDirectory();
     final directory = Directory(
       '${root.path}${Platform.pathSeparator}luma-downloads',
     );
@@ -259,4 +347,28 @@ class OfflineLibrary {
       'Downloaded data is not a supported audio file.',
     );
   }
+}
+
+class OfflineDownloadConnectionException implements Exception {
+  const OfflineDownloadConnectionException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class OfflineDownloadServiceException implements Exception {
+  const OfflineDownloadServiceException({
+    required this.code,
+    required this.message,
+    this.retryAfterSeconds = 0,
+  });
+
+  final String code;
+  final String message;
+  final int retryAfterSeconds;
+
+  @override
+  String toString() => message;
 }

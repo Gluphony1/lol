@@ -180,8 +180,12 @@ class _QueueSheetState extends State<QueueSheet> {
     final mediaSize = MediaQuery.sizeOf(context);
     final height = mediaSize.height;
     final horizontalInset = min(18.0, max(12.0, mediaSize.width * .045));
+    final bottomInset = max(
+      MediaQuery.paddingOf(context).bottom,
+      MediaQuery.viewPaddingOf(context).bottom,
+    );
     return SizedBox(
-      height: min(height * .9, 900),
+      height: min(height * .94, 900),
       child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 760),
@@ -190,29 +194,28 @@ class _QueueSheetState extends State<QueueSheet> {
               horizontalInset,
               8,
               horizontalInset,
-              16,
+              max(
+                LumaLayout.sheetBottomMin + 8,
+                bottomInset + LumaLayout.sheetBottomGap + 8,
+              ),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(
                   children: [
-                    const Expanded(
+                    Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
                             'Listening sequence',
-                            style: TextStyle(
-                              fontSize: 22,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -.5,
-                            ),
+                            style: Theme.of(context).textTheme.headlineSmall,
                           ),
-                          SizedBox(height: 3),
+                          const SizedBox(height: 3),
                           Text(
                             'Move songs to set what plays next.',
-                            style: TextStyle(
+                            style: const TextStyle(
                               color: LumaColors.muted,
                               fontSize: 12,
                             ),
@@ -426,7 +429,7 @@ class _QueueSheetState extends State<QueueSheet> {
                   const _QueueSectionLabel(label: 'PLAYED EARLIER'),
                   const SizedBox(height: 8),
                   SizedBox(
-                    height: 78,
+                    height: 68,
                     child: ListView.separated(
                       scrollDirection: Axis.horizontal,
                       itemCount: earlier.length,
@@ -440,8 +443,8 @@ class _QueueSheetState extends State<QueueSheet> {
                             borderRadius: BorderRadius.circular(6),
                             child: Row(
                               children: [
-                                TrackCover(track: track, size: 48, radius: 4),
-                                const SizedBox(width: 9),
+                                TrackCover(track: track, size: 42, radius: 4),
+                                const SizedBox(width: 8),
                                 Expanded(
                                   child: Column(
                                     mainAxisAlignment: MainAxisAlignment.center,
@@ -452,19 +455,17 @@ class _QueueSheetState extends State<QueueSheet> {
                                         track.title,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w700,
-                                        ),
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelLarge,
                                       ),
                                       Text(
                                         track.artist,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          color: LumaColors.muted,
-                                          fontSize: 10,
-                                        ),
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall,
                                       ),
                                     ],
                                   ),

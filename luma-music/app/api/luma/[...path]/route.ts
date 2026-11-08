@@ -44,10 +44,12 @@ async function forward(request: NextRequest, context: RouteContext) {
   const isBaseEndpoint = path.length === 1 && ALLOWED_ENDPOINTS.has(path[0]);
   const isReportDetail = path.length === 2 && path[0] === "reports" && REPORT_ID_PATTERN.test(path[1]);
   const isReportAdminAction = path.length === 2 && path[0] === "reports" && path[1] === "admin" && request.method === "POST";
+  const isReportUpdates = path.length === 2 && path[0] === "reports" && path[1] === "updates" && request.method === "GET";
+  const isReportUpdatesRead = path.length === 3 && path[0] === "reports" && path[1] === "updates" && path[2] === "read" && request.method === "POST";
   const isSystemAction = path.length === 2 && path[0] === "system" &&
     ((path[1] === "status" && ["GET", "HEAD"].includes(request.method)) ||
       (path[1] === "maintenance" && request.method === "POST"));
-  if (!isBaseEndpoint && !isReportDetail && !isReportAdminAction && !isSystemAction) {
+  if (!isBaseEndpoint && !isReportDetail && !isReportAdminAction && !isReportUpdates && !isReportUpdatesRead && !isSystemAction) {
     return json(404, "Luma endpoint not found.");
   }
   if (path[0] === "reports" && !["GET", "HEAD", "POST"].includes(request.method)) {

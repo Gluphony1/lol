@@ -12,6 +12,7 @@ class LibraryStore {
   static const _recentKey = 'luma-flutter-recent';
   static const _volumeKey = 'luma-flutter-volume';
   static const _playlistsKey = 'luma-flutter-playlists';
+  static const _removedPlaylistsKey = 'luma-flutter-removed-playlists';
   static const _historyKey = 'luma-flutter-listening-history';
   static const _queueKey = 'luma-flutter-queue';
   static const _queueIndexKey = 'luma-flutter-queue-index';
@@ -47,6 +48,10 @@ class LibraryStore {
       likedChanges: await _readLikedChanges(scoped(_likedChangesKey)),
       recent: await readTracks(scoped(_recentKey)),
       playlists: await _readPlaylists(scoped(_playlistsKey)),
+      removedPlaylistIds:
+          (prefs.getStringList(scoped(_removedPlaylistsKey)) ??
+                  const <String>[])
+              .toSet(),
       listeningHistory: await _readJsonList(scoped(_historyKey)),
       queue: await readTracks(scoped(_queueKey)),
       queueIndex: prefs.getInt(scoped(_queueIndexKey)) ?? -1,
@@ -74,6 +79,7 @@ class LibraryStore {
     Map<String, Map<String, dynamic>> likedChanges = const {},
     required List<Track> recent,
     required List<Playlist> playlists,
+    Set<String> removedPlaylistIds = const {},
     List<Map<String, dynamic>> listeningHistory = const [],
     List<Track> queue = const [],
     int queueIndex = -1,
@@ -105,7 +111,16 @@ class LibraryStore {
     );
     await prefs.setString(
       _scopedKey(_playlistsKey, profileId),
-      jsonEncode(playlists.map((item) => item.toJson()).toList()),
+      jsonEncode(
+        playlists
+            .where((item) => !removedPlaylistIds.contains(item.id))
+            .map((item) => item.toJson())
+            .toList(),
+      ),
+    );
+    await prefs.setStringList(
+      _scopedKey(_removedPlaylistsKey, profileId),
+      removedPlaylistIds.take(1000).toList(growable: false),
     );
     await prefs.setString(
       _scopedKey(_historyKey, profileId),
@@ -234,6 +249,7 @@ class LibrarySnapshot {
   final Map<String, Map<String, dynamic>> likedChanges;
   final List<Track> recent;
   final List<Playlist> playlists;
+  final Set<String> removedPlaylistIds;
   final List<Map<String, dynamic>> listeningHistory;
   final List<Track> queue;
   final int queueIndex;
@@ -252,6 +268,7 @@ class LibrarySnapshot {
     required this.likedChanges,
     required this.recent,
     required this.playlists,
+    required this.removedPlaylistIds,
     required this.listeningHistory,
     required this.queue,
     required this.queueIndex,

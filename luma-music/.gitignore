@@ -50,3 +50,19 @@ __pycache__/
 /local-backend/luma-profile.local.json
 /local-backend/luma-reports.local.json
 /local-backend/luma-profile.tmp
+
+# Checkout-only diagnostics and generated build outputs
+/.luma-*.log
+/.luma-tail-audio.py
+/.local-logs/
+/luma-*.png
+/final-search-final.png
+/playlist-error-log.txt
+/luma-emulator-ui.xml
+/luma-window.xml
+/playlist-fixed-ui.xml
+/flutter_app/android/build/
+/flutter_app/final-search-final.png
+**/build/
+/android/app/build/
+/flutter_app/.dart_tool/

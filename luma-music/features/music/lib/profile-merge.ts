@@ -103,6 +103,10 @@ export function mergeSavedProfiles(primary: SavedProfile, incoming: SavedProfile
   for (const [id, count] of playbackFrequencies(options.includeIncomingPlayback === false ? [] : incoming.playbackHistory || [])) {
     recoveredCounts.set(id, Math.max(recoveredCounts.get(id) || 0, count));
   }
+  const removedPlaylistIds = [...new Set([...(primary.removedPlaylistIds || []), ...(incoming.removedPlaylistIds || [])])]
+    .filter((id) => typeof id === "string" && id.length > 0)
+    .slice(-1000);
+  const removedPlaylists = new Set(removedPlaylistIds);
 
   return {
     ...incoming,
@@ -118,7 +122,8 @@ export function mergeSavedProfiles(primary: SavedProfile, incoming: SavedProfile
     listeningHistory: mergeListeningHistory(primary.listeningHistory, incoming.listeningHistory, options.combinePlayCounts || "max", recoveredCounts),
     playbackHistory,
     historyCursor: playbackHistory.length ? playbackHistory.length - 1 : 0,
-    playlists: mergePlaylists(primary.playlists, incoming.playlists),
+    playlists: mergePlaylists(primary.playlists, incoming.playlists).filter((playlist) => !removedPlaylists.has(playlist.id)),
+    removedPlaylistIds,
     upNext: mergeTracks(primary.upNext, incoming.upNext),
     profileName: primary.profileName || incoming.profileName,
     profileEmail: primary.profileEmail || incoming.profileEmail,
