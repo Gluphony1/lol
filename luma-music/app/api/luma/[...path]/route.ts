@@ -11,6 +11,7 @@ const ALLOWED_ENDPOINTS = new Set([
   "download",
   "google-session",
   "health",
+  "listen-together",
   "lyrics",
   "mood-playlists",
   "moods",
@@ -28,12 +29,13 @@ const ALLOWED_ENDPOINTS = new Set([
   "system",
 ]);
 
-const REQUEST_HEADERS = ["accept", "content-type", "range"];
+const REQUEST_HEADERS = ["accept", "content-type", "range", "x-luma-room-host"];
 const HOP_BY_HOP_HEADERS = ["connection", "keep-alive", "transfer-encoding", "upgrade"];
 
 type RouteContext = { params: Promise<{ path: string[] }> };
 
 const REPORT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const LISTENING_ROOM_CODE_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 
 function json(status: number, error: string) {
   return Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
@@ -42,14 +44,18 @@ function json(status: number, error: string) {
 async function forward(request: NextRequest, context: RouteContext) {
   const { path } = await context.params;
   const isBaseEndpoint = path.length === 1 && ALLOWED_ENDPOINTS.has(path[0]);
+  const isPlaylistImport = path.length === 2 && path[0] === "playlists" && path[1] === "import" && request.method === "POST";
   const isReportDetail = path.length === 2 && path[0] === "reports" && REPORT_ID_PATTERN.test(path[1]);
   const isReportAdminAction = path.length === 2 && path[0] === "reports" && path[1] === "admin" && request.method === "POST";
   const isReportUpdates = path.length === 2 && path[0] === "reports" && path[1] === "updates" && request.method === "GET";
   const isReportUpdatesRead = path.length === 3 && path[0] === "reports" && path[1] === "updates" && path[2] === "read" && request.method === "POST";
+  const isRoomCreate = path.length === 2 && path[0] === "listen-together" && path[1] === "sessions" && request.method === "POST";
+  const isRoomReadOrClose = path.length === 3 && path[0] === "listen-together" && path[1] === "sessions" && LISTENING_ROOM_CODE_PATTERN.test(path[2]) && ["GET", "DELETE"].includes(request.method);
+  const isRoomState = path.length === 4 && path[0] === "listen-together" && path[1] === "sessions" && LISTENING_ROOM_CODE_PATTERN.test(path[2]) && path[3] === "state" && request.method === "POST";
   const isSystemAction = path.length === 2 && path[0] === "system" &&
     ((path[1] === "status" && ["GET", "HEAD"].includes(request.method)) ||
       (path[1] === "maintenance" && request.method === "POST"));
-  if (!isBaseEndpoint && !isReportDetail && !isReportAdminAction && !isReportUpdates && !isReportUpdatesRead && !isSystemAction) {
+  if (!isBaseEndpoint && !isPlaylistImport && !isReportDetail && !isReportAdminAction && !isReportUpdates && !isReportUpdatesRead && !isRoomCreate && !isRoomReadOrClose && !isRoomState && !isSystemAction) {
     return json(404, "Luma endpoint not found.");
   }
   if (path[0] === "reports" && !["GET", "HEAD", "POST"].includes(request.method)) {
@@ -92,6 +98,9 @@ async function forward(request: NextRequest, context: RouteContext) {
         const requestBody = await request.arrayBuffer();
         if (path[0] === "reports" && requestBody.byteLength > 512 * 1024) {
           return json(413, "The report is too large. Compress the screenshot and try again.");
+        }
+        if (isPlaylistImport && requestBody.byteLength > 16 * 1024) {
+          return json(413, "The playlist link is too long.");
         }
         body = requestBody;
       }

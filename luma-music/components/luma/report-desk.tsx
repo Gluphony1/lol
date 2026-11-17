@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Bell, Check, Download, LoaderCircle, RefreshCw, Search, ShieldCheck, Trash2, UserPlus, UserRound, X } from "lucide-react";
 
 import { fetchGoogleSession } from "@/features/music/data/listener-profiles";
+import { ListenerAvatar } from "@/components/luma/listener-avatar";
 import {
   checkReportInboxAccess,
   assignUserReport,
@@ -598,7 +599,7 @@ export function ReportDesk() {
                   <p className="mt-2 break-words text-xs text-zinc-500">{selected.pagePath} · {formatDate(selected.createdAt)}</p>
                   {selected.status === "resolved" && selected.resolvedBy && <p className="mt-2 inline-flex w-fit items-center gap-1.5 rounded-full border border-emerald-900/70 bg-emerald-950/35 px-2.5 py-1 text-[11px] text-emerald-300"><Check size={12} />Resolved by {selected.resolvedBy.toLocaleLowerCase() === adminEmail.toLocaleLowerCase() ? "you" : selected.resolvedBy}</p>}
                   <div className="mt-3 flex flex-wrap items-center gap-2.5">
-                    <span className="grid size-8 shrink-0 place-items-center overflow-hidden rounded-full border border-zinc-700 bg-zinc-900 text-zinc-400">{selected.submitterAvatarUrl ? <Image src={selected.submitterAvatarUrl} alt="" width={32} height={32} unoptimized className="size-full object-cover" /> : <UserRound size={15} />}</span>
+                    <ListenerAvatar src={selected.submitterAvatarUrl} name={selected.submitterName} size={32} accent={selected.submitterProfileAccent} />
                     <span className="text-xs text-zinc-300">Reported by <strong className="font-semibold text-zinc-100">{selected.submitterName}</strong></span>
                   </div>
                 </div>

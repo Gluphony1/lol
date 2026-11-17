@@ -12,7 +12,7 @@ export type Track = {
   localUrl?: string;
 };
 
-export type ListeningRecord = { track: Track; plays: number; lastPlayed: number };
+export type ListeningRecord = { track: Track; plays: number; lastPlayed: number; playsByDevice?: Record<string, number> };
 
 export type Playlist = {
   id: string;
@@ -63,7 +63,7 @@ export type ApiTrack = {
   reason?: string | null;
 };
 
-export type SearchEntity = { type: "artist" | "album"; id: string; title: string; artist: string; cover: string; year?: string };
+export type SearchEntity = { type: "artist" | "album"; id: string; title: string; artist: string; cover: string; year?: string; subtitle?: string };
 
 export type SearchSuggestion =
   | { kind: "track"; label: string; description: string; cover: string; track: Track }

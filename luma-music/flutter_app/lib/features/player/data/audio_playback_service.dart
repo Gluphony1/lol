@@ -21,6 +21,7 @@ class AudioPlaybackService {
       );
 
   static const djCrossfadeDuration = Duration(seconds: 6);
+  static const quickCrossfadeDuration = Duration(milliseconds: 900);
   static const djPrepareLeadTime = Duration(seconds: 45);
   static const _fadeStep = Duration(milliseconds: 100);
 
@@ -194,6 +195,7 @@ class AudioPlaybackService {
   Future<bool> crossfadeTo({
     required Track track,
     required String baseUrl,
+    required Duration crossfadeDuration,
     required Future<void> Function() onTransitionStarted,
   }) async {
     if (_transitioning || !isPreparedFor(track, baseUrl: baseUrl)) {
@@ -213,7 +215,7 @@ class AudioPlaybackService {
       _notify();
 
       var mixedFor = Duration.zero;
-      while (mixedFor < djCrossfadeDuration) {
+      while (mixedFor < crossfadeDuration) {
         if (!_transitioning) return false;
         if (_pausedDuringTransition) {
           await Future<void>.delayed(_fadeStep);
@@ -221,8 +223,10 @@ class AudioPlaybackService {
         }
         final stepClock = Stopwatch()..start();
         _mixProgress =
-            (mixedFor.inMicroseconds / djCrossfadeDuration.inMicroseconds)
-                .clamp(0.0, 1.0);
+            (mixedFor.inMicroseconds / crossfadeDuration.inMicroseconds).clamp(
+              0.0,
+              1.0,
+            );
         final outgoing = _volume * cos(_mixProgress * pi / 2);
         final incoming = _volume * sin(_mixProgress * pi / 2);
         await Future.wait([
@@ -427,8 +431,19 @@ class AudioPlaybackService {
       throw const FormatException('Local audio has no readable URI.');
     }
 
-    final streamUri = Uri.parse('$baseUrl/stream')
-        .replace(queryParameters: {'id': track.id});
+    // The audio service needs the catalog metadata to recover an unavailable
+    // video ID with the exact album recording. Without it /stream can only
+    // retry that same stale ID and playback fails even when the album audio is
+    // available.
+    final streamUri = Uri.parse('$baseUrl/stream').replace(
+      queryParameters: {
+        'id': track.id,
+        'title': track.title,
+        'artist': track.artist,
+        if (track.albumId.isNotEmpty) 'albumId': track.albumId,
+        if (track.durationSeconds > 0) 'duration': '${track.durationSeconds}',
+      },
+    );
     return AudioSource.uri(streamUri);
   }
 

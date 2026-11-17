@@ -57,6 +57,34 @@ CREATE TABLE IF NOT EXISTS luma_google_sessions (
 
 CREATE INDEX IF NOT EXISTS luma_google_sessions_expiry_idx ON luma_google_sessions(expires_at);
 
+-- Short-lived playback snapshots for Listen Together. The host capability is
+-- stored as a one-way hash and never appears in the invite URL or guest reads.
+CREATE TABLE IF NOT EXISTS luma_listening_rooms (
+    room_code text PRIMARY KEY CHECK (char_length(room_code) BETWEEN 16 AND 64),
+    host_token_hash text NOT NULL,
+    track_id text NOT NULL,
+    track jsonb NOT NULL,
+    position_ms bigint NOT NULL DEFAULT 0 CHECK (position_ms >= 0),
+    is_playing boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS luma_listening_rooms_expiry_idx ON luma_listening_rooms(expires_at);
+
+CREATE TABLE IF NOT EXISTS luma_listening_room_participants (
+    room_code text NOT NULL REFERENCES luma_listening_rooms(room_code) ON DELETE CASCADE,
+    participant_id text NOT NULL CHECK (char_length(participant_id) BETWEEN 16 AND 64),
+    display_name text NOT NULL CHECK (char_length(display_name) BETWEEN 1 AND 40),
+    is_host boolean NOT NULL DEFAULT false,
+    joined_at timestamptz NOT NULL DEFAULT now(),
+    last_seen timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (room_code, participant_id)
+);
+
+CREATE INDEX IF NOT EXISTS luma_listening_room_participants_seen_idx
+    ON luma_listening_room_participants(room_code, last_seen DESC);
+
 -- Reports are private to the Luma operators. Screenshots are size-limited by
 -- the API and stored separately from listener profile payloads.
 CREATE TABLE IF NOT EXISTS luma_user_reports (
@@ -202,6 +230,21 @@ CREATE TABLE IF NOT EXISTS luma_listening_history (
     last_played_ms bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (profile_id, video_id)
 );
+
+-- Lifetime listening totals are independent of the short history list that
+-- clients sync for Recently Played. A device can evict old songs from that
+-- list without erasing their profile statistics.
+CREATE TABLE IF NOT EXISTS luma_listening_play_counts (
+    profile_id text NOT NULL REFERENCES luma_profiles(profile_id) ON DELETE CASCADE,
+    video_id text NOT NULL REFERENCES luma_tracks(video_id) ON DELETE CASCADE,
+    device_id text NOT NULL,
+    play_count bigint NOT NULL DEFAULT 0 CHECK (play_count >= 0),
+    last_played_ms bigint NOT NULL DEFAULT 0,
+    PRIMARY KEY (profile_id, video_id, device_id)
+);
+
+CREATE INDEX IF NOT EXISTS luma_play_counts_profile_track_idx
+    ON luma_listening_play_counts(profile_id, video_id);
 
 -- Older installations stored millisecond timestamps in a 32-bit integer.
 -- Upgrade both counters in place so syncing an existing listening history

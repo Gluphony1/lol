@@ -7,6 +7,7 @@ import '../../../core/models/track.dart';
 import '../domain/catalog_details.dart';
 import '../domain/mood_category.dart';
 import '../domain/search_result.dart';
+import '../domain/spotify_catalog.dart';
 
 class LumaApi {
   final http.Client _client;
@@ -33,6 +34,7 @@ class LumaApi {
     String query, {
     int trackLimit = 24,
     int entityLimit = 12,
+    Duration timeout = const Duration(seconds: 30),
   }) async {
     final response = await _client
         .get(
@@ -44,7 +46,7 @@ class LumaApi {
             },
           ),
         )
-        .timeout(const Duration(seconds: 30));
+        .timeout(timeout);
     final data =
         jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     if (response.statusCode != 200) {
@@ -69,6 +71,33 @@ class LumaApi {
       if (name.isNotEmpty) 'name': name,
     }, timeout: const Duration(seconds: 35));
     return ArtistDetails.fromJson(payload);
+  }
+
+  Future<SpotifyArtistDetails> spotifyArtist(String id) async {
+    final payload = await _get(
+      '/spotify-artist',
+      {'id': id},
+      timeout: const Duration(seconds: 35),
+    );
+    return SpotifyArtistDetails.fromJson(payload);
+  }
+
+  Future<SpotifyAlbumDetails> spotifyAlbum(String id) async {
+    final payload = await _get(
+      '/spotify-album',
+      {'id': id},
+      timeout: const Duration(seconds: 35),
+    );
+    return SpotifyAlbumDetails.fromJson(payload);
+  }
+
+  Future<SpotifyCatalogTrack> spotifyTrack(String id) async {
+    final payload = await _get(
+      '/spotify-track',
+      {'id': id},
+      timeout: const Duration(seconds: 45),
+    );
+    return SpotifyCatalogTrack.fromJson(payload);
   }
 
   Future<List<MoodCategory>> moodCategories() async {
@@ -173,6 +202,8 @@ class LumaApi {
     required List<Track> seeds,
     required Iterable<Track> excluded,
     Iterable<String> excludedIds = const [],
+    String? anchorTrackId,
+    Duration timeout = const Duration(seconds: 30),
   }) async {
     final allExcludedIds = <String>{
       ...excluded.map((track) => track.id),
@@ -192,10 +223,12 @@ class LumaApi {
                 .take(5)
                 .map((track) => track.id)
                 .toList(growable: false),
+            if (anchorTrackId != null && anchorTrackId.isNotEmpty)
+              'anchorTrackId': anchorTrackId,
             'exclude': allExcludedIds,
           }),
         )
-        .timeout(const Duration(seconds: 30));
+        .timeout(timeout);
     final data =
         jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     if (response.statusCode != 200) {

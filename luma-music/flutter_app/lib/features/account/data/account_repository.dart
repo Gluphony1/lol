@@ -276,12 +276,43 @@ class AccountRepository {
     _activeProfileId = null;
   }
 
+  Future<Map<String, dynamic>> listeningRoomRequest({
+    required String method,
+    required String path,
+    Map<String, dynamic>? body,
+    Map<String, String> headers = const {},
+  }) {
+    final isCreate = path == '/listen-together/sessions' && method == 'POST';
+    final isRoom = RegExp(r'^/listen-together/sessions/[A-Za-z0-9_-]{16,64}$')
+        .hasMatch(path);
+    final isState = RegExp(
+      r'^/listen-together/sessions/[A-Za-z0-9_-]{16,64}/state$',
+    ).hasMatch(path);
+    final isParticipants = RegExp(
+      r'^/listen-together/sessions/[A-Za-z0-9_-]{16,64}/participants$',
+    ).hasMatch(path);
+    final allowed =
+        isCreate ||
+        isRoom && (method == 'GET' || method == 'DELETE') ||
+        isState && method == 'POST' ||
+        isParticipants && method == 'POST';
+    if (!allowed) {
+      throw ArgumentError.value(
+        path,
+        'path',
+        'Invalid listening room endpoint.',
+      );
+    }
+    return _request(method, path, body: body, extraHeaders: headers);
+  }
+
   Future<Map<String, dynamic>> _request(
     String method,
     String path, {
     Map<String, String> query = const {},
     Map<String, dynamic>? body,
     bool authEndpoint = false,
+    Map<String, String> extraHeaders = const {},
   }) async {
     final base = authEndpoint
         ? '$serverOrigin/api/auth/google'
@@ -292,6 +323,7 @@ class AccountRepository {
       'Accept': 'application/json',
       'X-Luma-Device-ID': await deviceId(),
       if (body != null) 'Content-Type': 'application/json',
+      ...extraHeaders,
     };
     final session = await _secureStorage.read(key: _sessionKey);
     if (session != null && session.isNotEmpty) {
@@ -311,6 +343,10 @@ class AccountRepository {
               headers: headers,
               body: body == null ? null : jsonEncode(body),
             )
+            .timeout(const Duration(seconds: 12));
+      case 'DELETE':
+        response = await _client
+            .delete(uri, headers: headers)
             .timeout(const Duration(seconds: 12));
       default:
         throw ArgumentError.value(method, 'method', 'Unsupported HTTP method');

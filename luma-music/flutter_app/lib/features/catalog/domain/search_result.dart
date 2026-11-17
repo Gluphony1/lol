@@ -8,6 +8,7 @@ class SearchEntity {
     required this.artist,
     required this.cover,
     this.year = '',
+    this.subtitle = '',
   });
 
   final String type;
@@ -16,6 +17,7 @@ class SearchEntity {
   final String artist;
   final String cover;
   final String year;
+  final String subtitle;
 
   factory SearchEntity.fromJson(Map<String, dynamic> json) => SearchEntity(
     type: '${json['type'] ?? ''}',
@@ -24,6 +26,7 @@ class SearchEntity {
     artist: '${json['artist'] ?? ''}',
     cover: '${json['cover'] ?? ''}',
     year: '${json['year'] ?? ''}',
+    subtitle: '${json['subtitle'] ?? ''}',
   );
 }
 

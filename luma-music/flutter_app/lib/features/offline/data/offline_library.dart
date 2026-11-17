@@ -23,6 +23,7 @@ class OfflineLibrary {
   final Duration _responseTimeout;
   final Duration _bodyIdleTimeout;
   final Map<String, Future<Track>> _pendingDownloads = {};
+  final Map<String, Future<Track>> _pendingArtwork = {};
   Future<void> _indexWriteTail = Future<void>.value();
 
   Future<List<Track>> load() async {
@@ -86,6 +87,15 @@ class OfflineLibrary {
     );
     final directory = await _downloadDirectory();
     final baseName = _safeName(track.id);
+    // Fetch artwork while the audio stream is downloading so the image does
+    // not add a second full network wait to a completed song download.
+    final artworkFuture = _cacheArtwork(
+      track.cover,
+      baseName,
+      directory,
+      baseUrl,
+      client,
+    );
     final temporaryFile = File(
       '${directory.path}${Platform.pathSeparator}$baseName.part',
     );
@@ -122,11 +132,21 @@ class OfflineLibrary {
             retryAfterSeconds: retryAfterSeconds,
           );
         }
-        if (response.statusCode == 408 ||
-            response.statusCode == 429 ||
-            response.statusCode >= 500) {
+        if (response.statusCode == 429) {
           throw OfflineDownloadServiceException(
-            code: code,
+            code: 'source_rate_limited',
+            message: message.isEmpty
+                ? 'The audio source is temporarily rate-limiting downloads.'
+                : message,
+            retryAfterSeconds:
+                int.tryParse(response.headers['retry-after'] ?? '') ?? 0,
+          );
+        }
+        if (response.statusCode == 408 || response.statusCode >= 500) {
+          throw OfflineDownloadServiceException(
+            // A failed response for one track should be reported and skipped;
+            // it must not abort the remaining items in a collection download.
+            code: 'source_download_unavailable',
             message: message.isEmpty
                 ? 'The audio service could not provide this song.'
                 : message,
@@ -157,7 +177,12 @@ class OfflineLibrary {
       );
       if (await file.exists()) await file.delete();
       await temporaryFile.rename(file.path);
-      final saved = track.copyWith(source: 'offline', uri: file.path);
+      final artworkPath = await artworkFuture;
+      final saved = track.copyWith(
+        source: 'offline',
+        uri: file.path,
+        cover: artworkPath ?? track.cover,
+      );
       await _upsertIndexEntry(saved);
       return saved;
     } catch (error) {
@@ -168,6 +193,8 @@ class OfflineLibrary {
         // The stream may already have closed the sink after a write failure.
       }
       if (await temporaryFile.exists()) await temporaryFile.delete();
+      // The image request is deliberately non-fatal to the audio download.
+      unawaited(artworkFuture.catchError((_) => null));
       if (error is OfflineDownloadConnectionException) rethrow;
       if (error is TimeoutException ||
           error is SocketException ||
@@ -177,6 +204,172 @@ class OfflineLibrary {
         );
       }
       rethrow;
+    }
+  }
+
+  /// Caches artwork for downloads created by older builds when connectivity
+  /// is available. Failure leaves the track playable and is never fatal.
+  Future<Track> ensureArtwork({
+    required Track track,
+    required String baseUrl,
+    required http.Client client,
+  }) async {
+    if (!track.isOffline || track.cover.trim().isEmpty) return track;
+    return _cacheArtworkForTrack(
+      track: track,
+      baseUrl: baseUrl,
+      client: client,
+      directory: _downloadDirectory,
+      persistInLibrary: true,
+    );
+  }
+
+  /// Gives Android's media notification a local artwork URI. System surfaces
+  /// do not consistently load remote cover URLs, especially after Luma leaves
+  /// the foreground. Temporary storage keeps ordinary streaming from turning
+  /// every played song into an offline download.
+  Future<Track> cacheArtworkForSystem({
+    required Track track,
+    required String baseUrl,
+    required http.Client client,
+  }) async {
+    if (track.cover.trim().isEmpty) return track;
+    return _cacheArtworkForTrack(
+      track: track,
+      baseUrl: baseUrl,
+      client: client,
+      directory: _systemArtworkDirectory,
+      persistInLibrary: false,
+    );
+  }
+
+  Future<Track> _cacheArtworkForTrack({
+    required Track track,
+    required String baseUrl,
+    required http.Client client,
+    required Future<Directory> Function() directory,
+    required bool persistInLibrary,
+  }) async {
+    final existingCover = _fileFromStoredUri(track.cover);
+    if (existingCover != null && await existingCover.exists()) return track;
+    final pending = _pendingArtwork[track.id];
+    if (pending != null) return pending;
+    final operation = () async {
+      final targetDirectory = await directory();
+      final path = await _cacheArtwork(
+        track.cover,
+        _safeName(track.id),
+        targetDirectory,
+        baseUrl,
+        client,
+      );
+      if (path == null) return track;
+      if (!persistInLibrary) {
+        await _pruneSystemArtworkCache(targetDirectory, keepPath: path);
+      }
+      final updated = track.copyWith(cover: path);
+      if (persistInLibrary) await _upsertIndexEntry(updated);
+      return updated;
+    }();
+    _pendingArtwork[track.id] = operation;
+    try {
+      return await operation;
+    } finally {
+      if (identical(_pendingArtwork[track.id], operation)) {
+        _pendingArtwork.remove(track.id);
+      }
+    }
+  }
+
+  Future<Directory> _systemArtworkDirectory() async {
+    // Notification artwork must survive the app leaving memory. Temporary
+    // storage may be cleared by Android before the media session is restored.
+    final root = await getApplicationSupportDirectory();
+    final directory = Directory(
+      '${root.path}${Platform.pathSeparator}luma-artwork',
+    );
+    if (!await directory.exists()) await directory.create(recursive: true);
+    return directory;
+  }
+
+  Future<void> _pruneSystemArtworkCache(
+    Directory directory, {
+    required String keepPath,
+  }) async {
+    try {
+      final entries = <({File file, DateTime modified})>[];
+      await for (final entity in directory.list(followLinks: false)) {
+        if (entity is! File || !entity.path.contains('.cover.')) continue;
+        final stat = await entity.stat();
+        entries.add((file: entity, modified: stat.modified));
+      }
+      if (entries.length <= 120) return;
+      entries.sort((a, b) => b.modified.compareTo(a.modified));
+      var kept = 0;
+      for (final entry in entries) {
+        if (entry.file.path == keepPath || kept < 119) {
+          kept++;
+          continue;
+        }
+        try {
+          await entry.file.delete();
+        } catch (_) {
+          // A stale artwork file is harmless if Android still has it open.
+        }
+      }
+    } catch (_) {
+      // Cache maintenance must never block playback or notification updates.
+    }
+  }
+
+  Future<String?> _cacheArtwork(
+    String coverUrl,
+    String baseName,
+    Directory directory,
+    String baseUrl,
+    http.Client client,
+  ) async {
+    final parsedCover = Uri.tryParse(coverUrl.trim());
+    if (parsedCover == null || parsedCover.scheme != 'https') return null;
+    // The backend validates the upstream host and image response, avoiding an
+    // arbitrary-URL fetch from the app.
+    final request = Uri.parse(baseUrl)
+        .resolve('/artwork')
+        .replace(
+          queryParameters: {'url': parsedCover.toString(), 'size': '512'},
+        );
+    File? temporary;
+    try {
+      final response = await client
+          .get(request)
+          .timeout(const Duration(seconds: 8));
+      if (response.statusCode != 200 ||
+          !(response.headers['content-type'] ?? '').toLowerCase().startsWith(
+            'image/',
+          ) ||
+          response.bodyBytes.isEmpty ||
+          response.bodyBytes.length > 8 * 1024 * 1024) {
+        return null;
+      }
+      final extension = _imageExtension(response.headers['content-type']);
+      final file = File(
+        '${directory.path}${Platform.pathSeparator}$baseName.cover.$extension',
+      );
+      temporary = File('${file.path}.part');
+      await temporary.writeAsBytes(response.bodyBytes, flush: true);
+      if (await file.exists()) await file.delete();
+      await temporary.rename(file.path);
+      return file.path;
+    } catch (_) {
+      return null;
+    } finally {
+      try {
+        if (temporary != null && await temporary.exists()) {
+          await temporary.delete();
+        }
+      } catch (_) {
+        // Artwork cleanup must never fail an otherwise valid audio download.
+      }
     }
   }
 
@@ -193,6 +386,14 @@ class OfflineLibrary {
     final file = _fileFromStoredUri(track.uri);
     if (file != null) {
       if (await file.exists()) await file.delete();
+    }
+    final artwork = _fileFromStoredUri(track.cover);
+    if (track.isOffline && artwork != null) {
+      final directory = await _downloadDirectory();
+      final prefix = '${directory.path}${Platform.pathSeparator}';
+      if (artwork.path.startsWith(prefix) && await artwork.exists()) {
+        await artwork.delete();
+      }
     }
     final lyricsFile = await _lyricsFile(track.id);
     if (await lyricsFile.exists()) await lyricsFile.delete();
@@ -266,6 +467,16 @@ class OfflineLibrary {
 
   String _safeName(String value) =>
       value.replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
+
+  String _imageExtension(String? contentType) {
+    final mime = (contentType ?? '').split(';').first.trim().toLowerCase();
+    return switch (mime) {
+      'image/png' => 'png',
+      'image/webp' => 'webp',
+      'image/gif' => 'gif',
+      _ => 'jpg',
+    };
+  }
 
   File? _fileFromStoredUri(String value) {
     if (value.isEmpty) return null;

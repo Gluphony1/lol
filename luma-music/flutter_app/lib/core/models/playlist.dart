@@ -8,6 +8,7 @@ class Playlist {
   final List<Track> tracks;
   final DateTime createdAt;
   final bool published;
+  final int accentColorIndex;
 
   const Playlist({
     required this.id,
@@ -17,6 +18,7 @@ class Playlist {
     required this.tracks,
     required this.createdAt,
     this.published = false,
+    this.accentColorIndex = -1,
   });
 
   Playlist copyWith({
@@ -25,6 +27,7 @@ class Playlist {
     String? coverUrl,
     List<Track>? tracks,
     bool? published,
+    int? accentColorIndex,
   }) => Playlist(
     id: id,
     name: name ?? this.name,
@@ -33,6 +36,7 @@ class Playlist {
     tracks: tracks ?? this.tracks,
     createdAt: createdAt,
     published: published ?? this.published,
+    accentColorIndex: accentColorIndex ?? this.accentColorIndex,
   );
 
   factory Playlist.fromJson(Map<String, dynamic> json) {
@@ -50,6 +54,7 @@ class Playlist {
           .toList(),
       createdAt: createdAt,
       published: json['published'] == true,
+      accentColorIndex: (json['accentColorIndex'] as num?)?.toInt() ?? -1,
     );
   }
 
@@ -61,5 +66,6 @@ class Playlist {
     'tracks': tracks.map((track) => track.toJson()).toList(),
     'createdAt': createdAt.millisecondsSinceEpoch,
     'published': published,
+    'accentColorIndex': accentColorIndex,
   };
 }

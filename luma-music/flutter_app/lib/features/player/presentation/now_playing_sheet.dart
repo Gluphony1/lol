@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:ui' show ImageFilter;
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -8,6 +10,8 @@ import '../../../core/models/lyric_line.dart';
 import '../../../core/models/track.dart';
 import '../../../core/theme/luma_theme.dart';
 import '../../library/presentation/track_cover.dart';
+
+enum SeekBarStyle { wave, bars, line }
 
 class NowPlayingSheet extends StatefulWidget {
   final Stream<void> playbackChanges;
@@ -20,7 +24,7 @@ class NowPlayingSheet extends StatefulWidget {
   final bool Function() liked;
   final ValueChanged<Track> onLike;
   final ValueChanged<Track> onOpenArtist;
-  final VoidCallback onAddToPlaylist;
+  final VoidCallback? onShare;
   final VoidCallback onPrevious;
   final VoidCallback onNext;
   final bool Function() shuffle;
@@ -30,6 +34,7 @@ class NowPlayingSheet extends StatefulWidget {
   final bool Function() djMix;
   final VoidCallback onToggleDjMix;
   final Future<void> Function() onOpenQueue;
+  final Future<void> Function() onOpenListenTogether;
   final int Function() queueCount;
   final List<LyricLine> Function() lyrics;
   final bool Function() lyricsLoading;
@@ -37,8 +42,8 @@ class NowPlayingSheet extends StatefulWidget {
   final Future<void> Function() loadLyrics;
   final Future<void> Function() retryLyrics;
   final VoidCallback onMore;
-  final double Function() volume;
-  final ValueChanged<double> onVolume;
+  final SeekBarStyle Function() seekBarStyle;
+  final ValueListenable<Color> artworkAccent;
   final bool initialLyrics;
 
   const NowPlayingSheet({
@@ -53,7 +58,7 @@ class NowPlayingSheet extends StatefulWidget {
     required this.liked,
     required this.onLike,
     required this.onOpenArtist,
-    required this.onAddToPlaylist,
+    this.onShare,
     required this.onPrevious,
     required this.onNext,
     required this.shuffle,
@@ -63,6 +68,7 @@ class NowPlayingSheet extends StatefulWidget {
     required this.djMix,
     required this.onToggleDjMix,
     required this.onOpenQueue,
+    required this.onOpenListenTogether,
     required this.queueCount,
     required this.lyrics,
     required this.lyricsLoading,
@@ -70,13 +76,159 @@ class NowPlayingSheet extends StatefulWidget {
     required this.loadLyrics,
     required this.retryLyrics,
     required this.onMore,
-    required this.volume,
-    required this.onVolume,
+    required this.seekBarStyle,
+    required this.artworkAccent,
     required this.initialLyrics,
   });
 
   @override
   State<NowPlayingSheet> createState() => _NowPlayingSheetState();
+}
+
+class _SineScrubberPainter extends CustomPainter {
+  const _SineScrubberPainter({
+    required this.phase,
+    required this.progress,
+    required this.activeColor,
+    required this.inactiveColor,
+    required this.isPlaying,
+  }) : super(repaint: phase);
+
+  final Animation<double> phase;
+  final double progress;
+  final Color activeColor;
+  final Color inactiveColor;
+  final bool isPlaying;
+
+  double get wavePhase => isPlaying ? phase.value : -1;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 32 || size.height <= 0) return;
+    const inset = 16.0;
+    const wavelength = 22.0;
+    const amplitude = 3.5;
+    final width = size.width - inset * 2;
+    final centerY = size.height / 2;
+    final progressX = inset + width * progress.clamp(0.0, 1.0).toDouble();
+    final motionPhase = wavePhase * pi * 2;
+    final playedWave = Path()..moveTo(inset, centerY);
+    if (progressX > inset) {
+      final samples = max(2, ((progressX - inset) / 2).ceil());
+      for (var index = 1; index <= samples; index++) {
+        final x = inset + (progressX - inset) * index / samples;
+        final y = isPlaying
+            ? centerY +
+                  sin(((x - inset) / wavelength) * pi * 2 - motionPhase) *
+                      amplitude
+            : centerY;
+        playedWave.lineTo(x, y);
+      }
+    }
+    final playedPaint = Paint()
+      ..color = activeColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final remainingPaint = Paint()
+      ..color = inactiveColor.withValues(alpha: .62)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.5
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(
+      Offset(progressX, centerY),
+      Offset(inset + width, centerY),
+      remainingPaint,
+    );
+    canvas.drawPath(playedWave, playedPaint);
+    final markerPaint = Paint()
+      ..color = activeColor
+      ..style = PaintingStyle.fill;
+    final marker = RRect.fromRectAndRadius(
+      Rect.fromCenter(
+        center: Offset(progressX, centerY),
+        width: 3.5,
+        height: 18,
+      ),
+      const Radius.circular(99),
+    );
+    canvas.drawRRect(marker, markerPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _SineScrubberPainter oldDelegate) =>
+      oldDelegate.progress != progress ||
+      oldDelegate.wavePhase != wavePhase ||
+      oldDelegate.activeColor != activeColor ||
+      oldDelegate.inactiveColor != inactiveColor ||
+      oldDelegate.isPlaying != isPlaying;
+}
+
+class _WaveformBarsPainter extends CustomPainter {
+  const _WaveformBarsPainter({
+    required this.phase,
+    required this.progress,
+    required this.activeColor,
+    required this.inactiveColor,
+    required this.isPlaying,
+  }) : super(repaint: phase);
+
+  final Animation<double> phase;
+  final double progress;
+  final Color activeColor;
+  final Color inactiveColor;
+  final bool isPlaying;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 32 || size.height <= 0) return;
+    const inset = 16.0;
+    const spacing = 6.0;
+    final centerY = size.height / 2;
+    final width = size.width - inset * 2;
+    final count = max(1, (width / spacing).floor());
+    final playedUntil = inset + width * progress.clamp(0.0, 1.0).toDouble();
+    final inactivePaint = Paint()
+      ..color = inactiveColor.withValues(alpha: .58)
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    final activePaint = Paint()
+      ..color = activeColor
+      ..strokeWidth = 2
+      ..strokeCap = StrokeCap.round;
+    final motion = phase.value * pi * 2;
+    for (var index = 0; index <= count; index++) {
+      final x = inset + width * index / count;
+      final envelope = .2 + .8 * sin((index / count) * pi).abs();
+      final pulse = isPlaying ? .72 + .28 * sin(index * .83 - motion).abs() : 1;
+      final halfHeight = min(8.0, 8 * envelope * pulse);
+      canvas.drawLine(
+        Offset(x, centerY - halfHeight),
+        Offset(x, centerY + halfHeight),
+        x <= playedUntil ? activePaint : inactivePaint,
+      );
+    }
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromCenter(
+          center: Offset(playedUntil, centerY),
+          width: 3.5,
+          height: 18,
+        ),
+        const Radius.circular(99),
+      ),
+      activePaint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _WaveformBarsPainter oldDelegate) =>
+      oldDelegate.progress != progress ||
+      oldDelegate.phase.value != phase.value ||
+      oldDelegate.isPlaying != isPlaying ||
+      oldDelegate.activeColor != activeColor ||
+      oldDelegate.inactiveColor != inactiveColor;
 }
 
 String _formatDuration(Duration value) {
@@ -86,31 +238,36 @@ String _formatDuration(Duration value) {
 }
 
 class _NowPlayingSheetState extends State<NowPlayingSheet>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   bool showLyrics = false;
-  bool _showVolumeControls = false;
   StreamSubscription<void>? _playbackSubscription;
-  late final AnimationController _signalController;
   String? _displayedTrackId;
   String? _optimisticLikedTrackId;
   bool? _optimisticLikedValue;
   Duration? _seekPreview;
   final ScrollController _lyricsScrollController = ScrollController();
+  late final AnimationController _wavePhaseController;
   int _scrolledLyricIndex = -1;
+
+  void _selectionHaptic() => unawaited(HapticFeedback.selectionClick());
+
+  void _commitHaptic() => unawaited(HapticFeedback.lightImpact());
 
   @override
   void initState() {
     super.initState();
-    _signalController = AnimationController(
+    WidgetsBinding.instance.addObserver(this);
+    showLyrics = widget.initialLyrics;
+    _displayedTrackId = widget.track().id;
+    _wavePhaseController = AnimationController(
       vsync: this,
       duration: LumaMotion.signalCycle,
     );
-    showLyrics = widget.initialLyrics;
-    _displayedTrackId = widget.track().id;
     _playbackSubscription = widget.playbackChanges.listen((_) {
       if (!mounted) return;
       final currentId = widget.track().id;
       final trackChanged = currentId != _displayedTrackId;
+      _syncWaveAnimation();
       setState(() {
         _displayedTrackId = currentId;
         if (trackChanged) {
@@ -122,34 +279,38 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
           }
         }
       });
-      _updateSignalAnimation();
       if (trackChanged && showLyrics) {
         unawaited(_loadCurrentLyrics());
       }
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _updateSignalAnimation();
-    });
     if (showLyrics) {
       unawaited(_loadCurrentLyrics());
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _syncWaveAnimation();
+    });
+  }
+
+  void _syncWaveAnimation() {
+    if (!mounted) return;
+    final shouldAnimate =
+        widget.seekBarStyle() != SeekBarStyle.line &&
+        widget.playing() &&
+        !MediaQuery.disableAnimationsOf(context);
+    if (shouldAnimate && !_wavePhaseController.isAnimating) {
+      _wavePhaseController.repeat();
+    } else if (!shouldAnimate && _wavePhaseController.isAnimating) {
+      _wavePhaseController.stop();
+      _wavePhaseController.value = 0;
     }
   }
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _updateSignalAnimation();
-  }
-
-  void _updateSignalAnimation() {
-    if (!mounted) return;
-    final shouldAnimate =
-        widget.playing() && !MediaQuery.disableAnimationsOf(context);
-    if (shouldAnimate && !_signalController.isAnimating) {
-      _signalController.repeat();
-    } else if (!shouldAnimate && _signalController.isAnimating) {
-      _signalController.stop();
-      if (!widget.playing()) _signalController.value = 0;
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncWaveAnimation();
+    } else {
+      _wavePhaseController.stop();
     }
   }
 
@@ -158,6 +319,18 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
     if (mounted) setState(() {});
     await request;
     if (mounted) setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncWaveAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant NowPlayingSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncWaveAnimation();
   }
 
   bool _isLiked(Track track) => _optimisticLikedTrackId == track.id
@@ -183,7 +356,7 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
     _scrolledLyricIndex = index;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_lyricsScrollController.hasClients) return;
-      final target = (index * 44.0 - 44.0).clamp(
+      final target = (index * 56.0 - 56.0).clamp(
         0.0,
         _lyricsScrollController.position.maxScrollExtent,
       );
@@ -195,888 +368,971 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
     });
   }
 
+  Widget _centralLyricsStage({
+    required BuildContext context,
+    required Color accent,
+    required Track track,
+    required List<LyricLine> lines,
+    required bool loading,
+    required String? error,
+    required double width,
+    required double height,
+  }) {
+    return Material(
+      key: ValueKey('lyrics-stage-${track.id}'),
+      color: LumaColors.surfaceRaised,
+      borderRadius: BorderRadius.circular(LumaRadii.playerPanel),
+      clipBehavior: Clip.antiAlias,
+      child: SizedBox(
+        width: width,
+        height: height,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'LYRICS',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: accent,
+                        letterSpacing: 1.5,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Show album cover',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () {
+                      _selectionHaptic();
+                      setState(() => showLyrics = false);
+                    },
+                    icon: const Icon(Icons.photo_rounded, size: 19),
+                  ),
+                ],
+              ),
+              Text(
+                track.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.titleSmall
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              Expanded(
+                child: AnimatedSwitcher(
+                  duration: LumaMotion.duration(context, LumaMotion.ui),
+                  switchInCurve: LumaMotion.enterCurve,
+                  switchOutCurve: LumaMotion.exitCurve,
+                  child: loading
+                      ? const Center(
+                          key: ValueKey('central-lyrics-loading'),
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : error != null
+                      ? Center(
+                          key: const ValueKey('central-lyrics-error'),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                error,
+                                textAlign: TextAlign.center,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                              TextButton.icon(
+                                onPressed: () {
+                                  _selectionHaptic();
+                                  unawaited(widget.retryLyrics());
+                                },
+                                icon: const Icon(Icons.refresh_rounded),
+                                label: const Text('Try again'),
+                              ),
+                            ],
+                          ),
+                        )
+                      : lines.isEmpty
+                      ? const Center(
+                          key: ValueKey('central-lyrics-empty'),
+                          child: Text(
+                            'Lyrics are not available for this track.',
+                            textAlign: TextAlign.center,
+                          ),
+                        )
+                      : StreamBuilder<Duration>(
+                          key: ValueKey('central-lyrics-${track.id}'),
+                          stream: widget.positionStream,
+                          builder: (context, snapshot) {
+                            final activeIndex = _activeLyricIndex(
+                              lines,
+                              snapshot.data ?? Duration.zero,
+                            );
+                            _keepActiveLyricVisible(activeIndex);
+                            return ShaderMask(
+                              shaderCallback: (bounds) => const LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  Colors.transparent,
+                                  Colors.white,
+                                  Colors.white,
+                                  Colors.transparent,
+                                ],
+                                stops: [0, .12, .88, 1],
+                              ).createShader(bounds),
+                              blendMode: BlendMode.dstIn,
+                              child: ListView.builder(
+                                controller: _lyricsScrollController,
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 10,
+                                ),
+                                itemExtent: 56,
+                                itemCount: lines.length,
+                                itemBuilder: (context, index) {
+                                  final line = lines[index];
+                                  final active = index == activeIndex;
+                                  return Semantics(
+                                    button: line.isTimed,
+                                    label: line.isTimed
+                                        ? '${line.text}. Jump to ${_formatDuration(line.start!)}'
+                                        : line.text,
+                                    child: Material(
+                                      color: Colors.transparent,
+                                      child: InkWell(
+                                        onTap: line.isTimed
+                                            ? () {
+                                                widget.onSeek(line.start!);
+                                                _selectionHaptic();
+                                              }
+                                            : null,
+                                        borderRadius: BorderRadius.circular(10),
+                                        child: AnimatedContainer(
+                                          duration: LumaMotion.duration(
+                                            context,
+                                            LumaMotion.press,
+                                          ),
+                                          alignment: Alignment.centerLeft,
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 8,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: active
+                                                ? accent.withValues(alpha: .12)
+                                                : Colors.transparent,
+                                            borderRadius: BorderRadius.circular(
+                                              10,
+                                            ),
+                                          ),
+                                          child: AnimatedDefaultTextStyle(
+                                            duration: LumaMotion.duration(
+                                              context,
+                                              LumaMotion.press,
+                                            ),
+                                            curve: LumaMotion.enterCurve,
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .titleMedium!
+                                                .copyWith(
+                                                  color: active
+                                                      ? LumaColors.ink
+                                                      : LumaColors.muted,
+                                                  fontSize: active ? 17 : 14,
+                                                  fontWeight: active
+                                                      ? FontWeight.w800
+                                                      : FontWeight.w600,
+                                                  height: 1.15,
+                                                ),
+                                            child: Text(
+                                              line.text,
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _playbackSubscription?.cancel();
-    _signalController.dispose();
     _lyricsScrollController.dispose();
+    _wavePhaseController.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return StatefulBuilder(
-      builder: (context, refresh) {
-        final track = widget.track();
-        final lyricLines = widget.lyrics();
-        final lyricsLoading = widget.lyricsLoading();
-        final lyricsError = widget.lyricsError();
-        final sourceLabel = track.isOffline
-            ? 'Downloaded'
-            : track.source == 'device'
-            ? 'On this device'
-            : track.isLocal
-            ? 'Local audio'
-            : 'Online';
-        return Container(
-          height: MediaQuery.sizeOf(context).height,
-          decoration: const BoxDecoration(color: LumaColors.background),
-          child: SafeArea(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final phone = constraints.maxWidth < 460;
-                final compact = phone || constraints.maxHeight < 720;
-                final contentWidth = min(constraints.maxWidth, 620.0);
-                final coverSize = min(
-                  max(
-                    180.0,
-                    contentWidth *
-                        (phone
-                            ? LumaLayout.compactPlayerCoverWidthFraction
-                            : LumaLayout.playerCoverWidthFraction),
+    final track = widget.track();
+    final lyrics = widget.lyrics();
+    final tokens = LumaTokens.of(context);
+    final source = track.isOffline
+        ? 'Downloaded'
+        : track.source == 'device'
+        ? 'On this device'
+        : track.isLocal
+        ? 'Local audio'
+        : 'Online';
+    return Scaffold(
+      backgroundColor: tokens.canvas,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          RepaintBoundary(
+            child: IgnorePointer(
+              child: ClipRect(
+                child: ImageFiltered(
+                  imageFilter: ImageFilter.blur(
+                    sigmaX: tokens.ambientBlurSigma,
+                    sigmaY: tokens.ambientBlurSigma,
                   ),
-                  compact
-                      ? constraints.maxHeight *
-                            (phone
-                                ? LumaLayout.phonePlayerCoverHeightFraction
-                                : LumaLayout.compactPlayerCoverHeightFraction)
-                      : LumaLayout.playerCoverMax,
-                ).toDouble();
-                return Center(
-                  child: SizedBox(
-                    width: contentWidth,
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.fromLTRB(22, 8, 22, 22),
-                      child: Column(
-                        children: [
-                          Row(
-                            children: [
-                              IconButton(
-                                onPressed: () => Navigator.pop(context),
-                                icon: const Icon(
-                                  Icons.keyboard_arrow_down_rounded,
-                                  size: 31,
-                                ),
-                              ),
-                              Expanded(
-                                child: Column(
-                                  children: [
-                                    const Text(
-                                      'NOW PLAYING',
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: 1.6,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 3),
-                                    Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        if (widget.playing()) ...[
-                                          _PlaybackSignal(
-                                            animation: _signalController,
-                                          ),
-                                          const SizedBox(width: 6),
-                                        ],
-                                        AnimatedSwitcher(
-                                          duration: LumaMotion.duration(
-                                            context,
-                                            LumaMotion.press,
-                                          ),
-                                          child: Text(
-                                            '${widget.playing() ? 'Playing' : 'Paused'} · $sourceLabel',
-                                            key: ValueKey(
-                                              '${track.id}:${widget.playing()}:$sourceLabel',
-                                            ),
-                                            style: const TextStyle(
-                                              color: LumaColors.muted,
-                                              fontSize: 10,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                              ),
-                              IconButton(
-                                tooltip: 'More track actions',
-                                onPressed: widget.onMore,
-                                icon: const Icon(Icons.more_vert_rounded),
-                              ),
-                            ],
-                          ),
-                          SizedBox(height: compact ? 4 : 18),
-                          SizedBox.square(
-                            dimension: coverSize,
-                            child: AnimatedSwitcher(
-                              duration: LumaMotion.duration(
-                                context,
-                                LumaMotion.ui,
-                              ),
-                              switchInCurve: LumaMotion.enterCurve,
-                              switchOutCurve: LumaMotion.exitCurve,
-                              transitionBuilder: (child, animation) =>
-                                  FadeTransition(
-                                    opacity: animation,
-                                    child: SlideTransition(
-                                      position: animation.drive(
-                                        Tween<Offset>(
-                                          begin: LumaMotion.artworkEnterOffset,
-                                          end: Offset.zero,
-                                        ),
-                                      ),
-                                      child: child,
-                                    ),
-                                  ),
-                              child: Hero(
-                                key: ValueKey(track.id),
-                                tag: 'cover-${track.id}',
-                                child: TrackCover(
-                                  track: track,
-                                  size: coverSize,
-                                ),
-                              ),
-                            ),
-                          ),
-                          SizedBox(height: compact ? 7 : 18),
-                          LayoutBuilder(
-                            builder: (context, headerConstraints) {
-                              final compactWidth =
-                                  headerConstraints.maxWidth < 390;
-                              final metadata = Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  AnimatedSwitcher(
-                                    duration: LumaMotion.duration(
-                                      context,
-                                      LumaMotion.ui,
-                                    ),
-                                    switchInCurve: LumaMotion.enterCurve,
-                                    switchOutCurve: LumaMotion.exitCurve,
-                                    transitionBuilder: (child, animation) =>
-                                        FadeTransition(
-                                          opacity: animation,
-                                          child: SlideTransition(
-                                            position: animation.drive(
-                                              Tween<Offset>(
-                                                begin:
-                                                    LumaMotion.titleEnterOffset,
-                                                end: Offset.zero,
-                                              ),
-                                            ),
-                                            child: child,
-                                          ),
-                                        ),
-                                    child: Text(
-                                      track.title,
-                                      key: ValueKey('title-${track.id}'),
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: compactWidth ? 20 : 22,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: -.6,
-                                        height: 1.1,
-                                      ),
-                                    ),
-                                  ),
-                                  const SizedBox(height: 5),
-                                  Semantics(
-                                    button: track.artist.trim().isNotEmpty,
-                                    label: 'View artist ${track.artist}',
-                                    child: Material(
-                                      color: Colors.transparent,
-                                      child: InkWell(
-                                        onTap: track.artist.trim().isEmpty
-                                            ? null
-                                            : () => widget.onOpenArtist(track),
-                                        borderRadius: BorderRadius.circular(8),
-                                        child: ConstrainedBox(
-                                          constraints: const BoxConstraints(
-                                            minHeight: 44,
-                                          ),
-                                          child: Padding(
-                                            padding: const EdgeInsets.symmetric(
-                                              vertical: 7,
-                                            ),
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Flexible(
-                                                  child: Text(
-                                                    track.artist,
-                                                    maxLines: 2,
-                                                    overflow:
-                                                        TextOverflow.ellipsis,
-                                                    style: const TextStyle(
-                                                      color: LumaColors.muted,
-                                                      fontSize: 14,
-                                                    ),
-                                                  ),
-                                                ),
-                                                if (track.artist
-                                                    .trim()
-                                                    .isNotEmpty) ...[
-                                                  const SizedBox(width: 3),
-                                                  const Icon(
-                                                    Icons.chevron_right_rounded,
-                                                    size: 17,
-                                                    color: LumaColors.muted,
-                                                  ),
-                                                ],
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              );
-                              final actions = Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  IconButton(
-                                    tooltip: _isLiked(track)
-                                        ? 'Remove from liked songs'
-                                        : 'Like song',
-                                    onPressed: () {
-                                      final nextLiked = !_isLiked(track);
-                                      setState(() {
-                                        _optimisticLikedTrackId = track.id;
-                                        _optimisticLikedValue = nextLiked;
-                                      });
-                                      HapticFeedback.selectionClick();
-                                      widget.onLike(track);
-                                      refresh(() {});
-                                    },
-                                    icon: Icon(
-                                      _isLiked(track)
-                                          ? Icons.favorite_rounded
-                                          : Icons.favorite_border_rounded,
-                                      color: Colors.white,
-                                      size: 25,
-                                    ),
-                                  ),
-                                  IconButton(
-                                    tooltip: 'Add to playlist',
-                                    onPressed: widget.onAddToPlaylist,
-                                    icon: const Icon(
-                                      Icons.playlist_add_rounded,
-                                    ),
-                                  ),
-                                ],
-                              );
-                              if (compactWidth) {
-                                return Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    SizedBox(
-                                      width: double.infinity,
-                                      child: metadata,
-                                    ),
-                                    Align(
-                                      alignment: Alignment.centerRight,
-                                      child: actions,
-                                    ),
-                                  ],
-                                );
-                              }
-                              return Row(
-                                children: [
-                                  Expanded(child: metadata),
-                                  actions,
-                                ],
-                              );
-                            },
-                          ),
-                          StreamBuilder<Duration>(
-                            stream: widget.positionStream,
-                            builder: (_, positionSnapshot) {
-                              final position =
-                                  positionSnapshot.data ?? Duration.zero;
-                              final duration =
-                                  widget.duration() ??
-                                  Duration(seconds: track.durationSeconds);
-                              final maxMs = max(
-                                1,
-                                duration.inMilliseconds,
-                              ).toDouble();
-                              return Column(
-                                children: [
-                                  Slider(
-                                    value: min(
-                                      (_seekPreview ?? position).inMilliseconds
-                                          .toDouble(),
-                                      maxMs,
-                                    ),
-                                    max: maxMs,
-                                    onChangeStart: (value) => setState(() {
-                                      _seekPreview = Duration(
-                                        milliseconds: value.round(),
-                                      );
-                                    }),
-                                    onChanged: (value) => setState(() {
-                                      _seekPreview = Duration(
-                                        milliseconds: value.round(),
-                                      );
-                                    }),
-                                    onChangeEnd: (value) {
-                                      widget.onSeek(
-                                        Duration(milliseconds: value.round()),
-                                      );
-                                      setState(() => _seekPreview = null);
-                                    },
-                                    activeColor: LumaColors.lime,
-                                    inactiveColor: Colors.white24,
-                                  ),
-                                  Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                    ),
-                                    child: Row(
-                                      mainAxisAlignment:
-                                          MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        Text(
-                                          _formatDuration(
-                                            _seekPreview ?? position,
-                                          ),
-                                          style: const TextStyle(
-                                            color: LumaColors.muted,
-                                            fontSize: 10,
-                                          ),
-                                        ),
-                                        Text(
-                                          _formatDuration(duration),
-                                          style: const TextStyle(
-                                            color: LumaColors.muted,
-                                            fontSize: 10,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ],
-                              );
-                            },
-                          ),
-                          SizedBox(height: compact ? 2 : 8),
-                          StreamBuilder<void>(
-                            stream: widget.playbackChanges,
-                            builder: (_, snapshot) => Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                IconButton(
-                                  tooltip: widget.shuffle()
-                                      ? 'Shuffle is on'
-                                      : 'Turn on shuffle',
-                                  onPressed: () {
-                                    widget.onShuffle();
-                                    refresh(() {});
-                                  },
-                                  icon: AnimatedScale(
-                                    scale: widget.shuffle()
-                                        ? LumaMotion.selectedScale
-                                        : 1,
-                                    duration: LumaMotion.duration(
-                                      context,
-                                      LumaMotion.press,
-                                    ),
-                                    curve: LumaMotion.enterCurve,
-                                    child: Icon(
-                                      Icons.shuffle_rounded,
-                                      color: widget.shuffle()
-                                          ? LumaColors.ink
-                                          : LumaColors.muted,
-                                    ),
-                                  ),
-                                ),
-                                IconButton(
-                                  onPressed: widget.onPrevious,
-                                  icon: const Icon(
-                                    Icons.skip_previous_rounded,
-                                    size: 37,
-                                  ),
-                                ),
-                                IconButton.filled(
-                                  onPressed: widget.onTogglePlayback,
-                                  style: IconButton.styleFrom(
-                                    backgroundColor: LumaColors.lime,
-                                    foregroundColor: Colors.black,
-                                    fixedSize: const Size(66, 66),
-                                  ),
-                                  icon: AnimatedSwitcher(
-                                    duration: const Duration(milliseconds: 220),
-                                    transitionBuilder: (child, animation) =>
-                                        ScaleTransition(
-                                          scale: animation,
-                                          child: child,
-                                        ),
-                                    child: Icon(
-                                      widget.playing()
-                                          ? Icons.pause_rounded
-                                          : Icons.play_arrow_rounded,
-                                      key: ValueKey(widget.playing()),
-                                      size: 36,
-                                    ),
-                                  ),
-                                ),
-                                IconButton(
-                                  onPressed: widget.onNext,
-                                  icon: const Icon(
-                                    Icons.skip_next_rounded,
-                                    size: 37,
-                                  ),
-                                ),
-                                IconButton(
-                                  onPressed: () {
-                                    widget.onRepeat();
-                                    refresh(() {});
-                                  },
-                                  icon: Icon(
-                                    Icons.repeat_rounded,
-                                    color: widget.repeat()
-                                        ? LumaColors.ink
-                                        : LumaColors.muted,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          SizedBox(height: compact ? 2 : 8),
-                          Row(
-                            children: [
-                              _DjMixControl(
-                                enabled: widget.djMix(),
-                                onPressed: () {
-                                  widget.onToggleDjMix();
-                                  refresh(() {});
-                                },
-                              ),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: OutlinedButton.icon(
-                                  onPressed: () async {
-                                    await widget.onOpenQueue();
-                                    if (mounted) setState(() {});
-                                  },
-                                  icon: const Icon(
-                                    Icons.queue_music_rounded,
-                                    size: 17,
-                                  ),
-                                  label: Text(
-                                    'Queue · ${widget.queueCount()}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                  style: OutlinedButton.styleFrom(
-                                    foregroundColor: LumaColors.ink,
-                                    side: const BorderSide(
-                                      color: LumaColors.border,
-                                    ),
-                                    minimumSize: const Size(0, 44),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                    ),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(
-                                        LumaRadii.control,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              IconButton(
-                                tooltip: _showVolumeControls
-                                    ? 'Hide volume controls'
-                                    : 'Show volume controls',
-                                onPressed: () => setState(() {
-                                  _showVolumeControls = !_showVolumeControls;
-                                }),
-                                icon: Icon(
-                                  widget.volume() == 0
-                                      ? Icons.volume_off_rounded
-                                      : Icons.volume_up_rounded,
-                                  color: _showVolumeControls
-                                      ? LumaColors.ink
-                                      : LumaColors.muted,
-                                ),
-                              ),
-                            ],
-                          ),
-                          AnimatedSize(
-                            duration: LumaMotion.duration(
-                              context,
-                              LumaMotion.ui,
-                            ),
-                            curve: LumaMotion.enterCurve,
-                            alignment: Alignment.topCenter,
-                            child: _showVolumeControls
-                                ? Padding(
-                                    padding: const EdgeInsets.only(top: 4),
-                                    child: Row(
-                                      children: [
-                                        Icon(
-                                          widget.volume() == 0
-                                              ? Icons.volume_off_rounded
-                                              : Icons.volume_down_rounded,
-                                          size: 18,
-                                          color: LumaColors.muted,
-                                        ),
-                                        Expanded(
-                                          child: Slider(
-                                            value: widget.volume(),
-                                            min: 0,
-                                            max: 1,
-                                            onChanged: (value) {
-                                              widget.onVolume(value);
-                                              refresh(() {});
-                                            },
-                                            activeColor: LumaColors.ink,
-                                            inactiveColor: LumaColors.border,
-                                          ),
-                                        ),
-                                        SizedBox(
-                                          width: 36,
-                                          child: Text(
-                                            '${(widget.volume() * 100).round()}%',
-                                            textAlign: TextAlign.end,
-                                            style: const TextStyle(
-                                              color: LumaColors.muted,
-                                              fontSize: 11,
-                                              fontFeatures: [
-                                                FontFeature.tabularFigures(),
-                                              ],
-                                            ),
-                                          ),
-                                        ),
-                                        IconButton(
-                                          tooltip: 'Close volume controls',
-                                          visualDensity: VisualDensity.compact,
-                                          onPressed: () => setState(() {
-                                            _showVolumeControls = false;
-                                          }),
-                                          icon: const Icon(
-                                            Icons.close_rounded,
-                                            size: 18,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  )
-                                : const SizedBox(width: double.infinity),
-                          ),
-                          SizedBox(height: compact ? 0 : 5),
-                          ExpansionTile(
-                            initiallyExpanded: showLyrics,
-                            onExpansionChanged: (open) {
-                              showLyrics = open;
-                              if (open) {
-                                unawaited(_loadCurrentLyrics());
-                              }
-                            },
-                            tilePadding: EdgeInsets.zero,
-                            childrenPadding: const EdgeInsets.only(bottom: 14),
-                            title: const Text(
-                              'Lyrics',
-                              style: TextStyle(fontWeight: FontWeight.w800),
-                            ),
-                            subtitle: Text(
-                              lyricLines.any((line) => line.isTimed)
-                                  ? 'TAP A LINE TO JUMP'
-                                  : track.isLocal
-                                  ? 'SAVED LYRICS · NO TIMING AVAILABLE'
-                                  : 'LYRICS',
-                              style: TextStyle(
-                                color: LumaColors.muted,
-                                fontSize: 9,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: 1.2,
-                              ),
-                            ),
-                            children: [
-                              SizedBox(
-                                height: 160,
-                                child: AnimatedSwitcher(
-                                  duration: LumaMotion.duration(
-                                    context,
-                                    LumaMotion.ui,
-                                  ),
-                                  child: lyricsLoading
-                                      ? const Center(
-                                          key: ValueKey('lyrics-loading'),
-                                          child: CircularProgressIndicator(
-                                            strokeWidth: 2,
-                                            color: LumaColors.muted,
-                                          ),
-                                        )
-                                      : lyricsError != null
-                                      ? Center(
-                                          key: const ValueKey('lyrics-error'),
-                                          child: Column(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Text(
-                                                lyricsError,
-                                                textAlign: TextAlign.center,
-                                                style: const TextStyle(
-                                                  color: LumaColors.muted,
-                                                  fontSize: 13,
-                                                ),
-                                              ),
-                                              TextButton.icon(
-                                                onPressed: () => unawaited(
-                                                  widget.retryLyrics(),
-                                                ),
-                                                icon: const Icon(
-                                                  Icons.refresh_rounded,
-                                                ),
-                                                label: const Text('Try again'),
-                                              ),
-                                            ],
-                                          ),
-                                        )
-                                      : lyricLines.isEmpty
-                                      ? const Center(
-                                          key: ValueKey('lyrics-empty'),
-                                          child: Text(
-                                            'Lyrics are not available for this track.',
-                                            textAlign: TextAlign.center,
-                                            style: TextStyle(
-                                              color: LumaColors.muted,
-                                              fontSize: 13,
-                                            ),
-                                          ),
-                                        )
-                                      : StreamBuilder<Duration>(
-                                          key: ValueKey('lyrics-${track.id}'),
-                                          stream: widget.positionStream,
-                                          builder: (context, snapshot) {
-                                            final activeIndex =
-                                                _activeLyricIndex(
-                                                  lyricLines,
-                                                  snapshot.data ??
-                                                      Duration.zero,
-                                                );
-                                            _keepActiveLyricVisible(
-                                              activeIndex,
-                                            );
-                                            return ListView.builder(
-                                              controller:
-                                                  _lyricsScrollController,
-                                              itemExtent: 44,
-                                              itemCount: lyricLines.length,
-                                              itemBuilder: (_, index) {
-                                                final active =
-                                                    index == activeIndex;
-                                                final line = lyricLines[index];
-                                                return Semantics(
-                                                  button: line.isTimed,
-                                                  label: line.isTimed
-                                                      ? '${line.text}. Jump to ${_formatDuration(line.start!)}'
-                                                      : line.text,
-                                                  child: InkWell(
-                                                    onTap: line.isTimed
-                                                        ? () {
-                                                            widget.onSeek(
-                                                              line.start!,
-                                                            );
-                                                            HapticFeedback.selectionClick();
-                                                          }
-                                                        : null,
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          LumaRadii.control,
-                                                        ),
-                                                    child: AnimatedContainer(
-                                                      duration:
-                                                          LumaMotion.duration(
-                                                            context,
-                                                            LumaMotion.press,
-                                                          ),
-                                                      alignment:
-                                                          Alignment.centerLeft,
-                                                      padding:
-                                                          const EdgeInsets.symmetric(
-                                                            horizontal: 10,
-                                                          ),
-                                                      decoration: BoxDecoration(
-                                                        color: active
-                                                            ? LumaColors
-                                                                  .surfaceRaised
-                                                            : Colors
-                                                                  .transparent,
-                                                        borderRadius:
-                                                            BorderRadius.circular(
-                                                              LumaRadii.control,
-                                                            ),
-                                                      ),
-                                                      child: Text(
-                                                        line.text,
-                                                        maxLines: 2,
-                                                        overflow: TextOverflow
-                                                            .ellipsis,
-                                                        style: TextStyle(
-                                                          color: active
-                                                              ? LumaColors.ink
-                                                              : LumaColors
-                                                                    .muted,
-                                                          fontSize: 15,
-                                                          fontWeight: active
-                                                              ? FontWeight.w700
-                                                              : FontWeight.w500,
-                                                        ),
-                                                      ),
-                                                    ),
-                                                  ),
-                                                );
-                                              },
-                                            );
-                                          },
-                                        ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _PlaybackSignal extends StatelessWidget {
-  const _PlaybackSignal({required this.animation});
-
-  final Animation<double> animation;
-
-  @override
-  Widget build(BuildContext context) => RepaintBoundary(
-    child: AnimatedBuilder(
-      animation: animation,
-      builder: (context, _) => SizedBox(
-        height: LumaLayout.signalBlockHeight,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            for (var index = 0; index < 3; index++)
-              Padding(
-                padding: EdgeInsets.only(
-                  left: index == 0 ? 0 : LumaLayout.signalBarGap,
-                ),
-                child: Transform.scale(
-                  scaleY:
-                      LumaMotion.signalFloorScale +
-                      ((sin(
-                                    animation.value * 2 * pi +
-                                        index * LumaMotion.signalPhaseStep,
-                                  ) +
-                                  1) /
-                              2) *
-                          LumaMotion.signalTravelScale,
-                  alignment: Alignment.bottomCenter,
-                  child: SizedBox(
-                    width: LumaLayout.signalBarWidth,
-                    height: LumaLayout.signalBarHeights[index],
-                    child: const DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: LumaColors.ink,
-                        borderRadius: BorderRadius.all(
-                          Radius.circular(LumaRadii.signalBar),
-                        ),
+                  child: Opacity(
+                    opacity: tokens.ambientArtworkOpacity,
+                    child: Transform.scale(
+                      scale: tokens.ambientArtworkScale,
+                      child: TrackCover(
+                        track: track,
+                        size: tokens.ambientArtworkSize,
+                        radius: 0,
                       ),
                     ),
                   ),
                 ),
               ),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
-class _DjMixControl extends StatelessWidget {
-  final bool enabled;
-  final VoidCallback onPressed;
-
-  const _DjMixControl({required this.enabled, required this.onPressed});
-
-  @override
-  Widget build(BuildContext context) {
-    final motionDuration = LumaMotion.duration(context, LumaMotion.ui);
-    return Semantics(
-      button: true,
-      selected: enabled,
-      label: enabled ? 'DJ Mix on' : 'Turn on DJ Mix',
-      child: AnimatedContainer(
-        duration: motionDuration,
-        curve: LumaMotion.enterCurve,
-        decoration: BoxDecoration(
-          color: enabled ? LumaColors.surfaceRaised : LumaColors.surface,
-          borderRadius: BorderRadius.circular(LumaRadii.control),
-          border: Border.all(
-            color: enabled ? LumaColors.lime : LumaColors.border,
+            ),
           ),
-        ),
-        child: Material(
-          color: Colors.transparent,
-          child: InkWell(
-            borderRadius: BorderRadius.circular(LumaRadii.control),
-            onTap: onPressed,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 84, minHeight: 44),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    AnimatedSwitcher(
-                      duration: motionDuration,
-                      switchInCurve: LumaMotion.enterCurve,
-                      switchOutCurve: LumaMotion.exitCurve,
-                      transitionBuilder: (child, animation) => ScaleTransition(
-                        scale: animation,
-                        child: FadeTransition(opacity: animation, child: child),
-                      ),
-                      child: Icon(
-                        enabled
-                            ? Icons.graphic_eq_rounded
-                            : Icons.equalizer_rounded,
-                        key: ValueKey(enabled),
-                        size: 18,
-                        color: enabled ? LumaColors.lime : LumaColors.muted,
-                      ),
+          IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    tokens.canvas.withValues(
+                      alpha: tokens.ambientScrimTopOpacity,
                     ),
-                    const SizedBox(width: 6),
-                    Text(
-                      'DJ Mix',
-                      style: TextStyle(
-                        color: enabled ? LumaColors.ink : LumaColors.muted,
-                        fontSize: 11,
-                        fontWeight: FontWeight.w800,
-                      ),
+                    tokens.canvas.withValues(
+                      alpha: tokens.ambientScrimBottomOpacity,
                     ),
                   ],
                 ),
               ),
             ),
           ),
-        ),
+          SafeArea(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final compact = constraints.maxHeight < 690;
+                final padding = constraints.maxWidth < 380 ? 16.0 : 22.0;
+                final duration =
+                    widget.duration() ??
+                    Duration(seconds: track.durationSeconds);
+                final maxMs = max(1, duration.inMilliseconds).toDouble();
+
+                Widget action(
+                  String label,
+                  IconData icon,
+                  VoidCallback? onPressed, {
+                  Color color = LumaColors.ink,
+                  Color? background,
+                }) => SizedBox(
+                  width: 44,
+                  height: 44,
+                  child: IconButton(
+                    tooltip: label,
+                    onPressed: onPressed,
+                    padding: EdgeInsets.zero,
+                    style: IconButton.styleFrom(
+                      foregroundColor: color,
+                      backgroundColor: background,
+                      minimumSize: const Size(44, 44),
+                      maximumSize: const Size(44, 44),
+                    ),
+                    icon: Icon(icon, size: 21),
+                  ),
+                );
+                Widget pill(
+                  String label,
+                  IconData icon,
+                  VoidCallback onPressed, {
+                  bool selected = false,
+                }) => Expanded(
+                  child: SizedBox(
+                    height: 44,
+                    child: FilledButton.icon(
+                      onPressed: onPressed,
+                      icon: Icon(icon, size: 17),
+                      label: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        foregroundColor: selected
+                            ? widget.artworkAccent.value
+                            : LumaColors.ink,
+                        backgroundColor: selected
+                            ? widget.artworkAccent.value.withValues(alpha: .14)
+                            : LumaColors.surfaceRaised,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+
+                return Padding(
+                  padding: EdgeInsets.symmetric(horizontal: padding),
+                  child: Column(
+                    children: [
+                      // 1. Top bar.
+                      SizedBox(
+                        height: 48,
+                        child: Row(
+                          children: [
+                            action(
+                              'Minimize player',
+                              Icons.keyboard_arrow_down_rounded,
+                              () {
+                                _selectionHaptic();
+                                Navigator.of(context).maybePop();
+                              },
+                            ),
+                            Expanded(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  const Text(
+                                    'PLAYING FROM',
+                                    style: TextStyle(
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: 1.45,
+                                      color: LumaColors.muted,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    track.album.trim().isEmpty
+                                        ? 'Your music'
+                                        : track.album,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                  Text(
+                                    '${widget.playing() ? 'Playing' : 'Paused'} · $source',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: LumaColors.muted,
+                                      fontSize: 9,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            action(
+                              'More track actions',
+                              Icons.more_vert_rounded,
+                              () {
+                                _selectionHaptic();
+                                widget.onMore();
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+
+                      // 2. Artwork or the interactive lyrics stage.
+                      Expanded(
+                        child: LayoutBuilder(
+                          builder: (context, stage) {
+                            final width = stage.maxWidth;
+                            final height = stage.maxHeight;
+                            final coverSize = min(
+                              width,
+                              height,
+                            ).clamp(1.0, LumaLayout.playerCoverMax);
+                            return Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                Positioned.fill(
+                                  child: IgnorePointer(
+                                    child: AnimatedScale(
+                                      scale: widget.playing() ? 1.1 : 1,
+                                      duration: LumaMotion.duration(
+                                        context,
+                                        LumaMotion.ui,
+                                      ),
+                                      child: ValueListenableBuilder<Color>(
+                                        valueListenable: widget.artworkAccent,
+                                        builder: (context, accent, _) =>
+                                            DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                gradient: RadialGradient(
+                                                  radius: LumaEffects
+                                                      .playerGlowRadius,
+                                                  colors: [
+                                                    accent.withValues(
+                                                      alpha: tokens
+                                                          .playerGlowOpacity,
+                                                    ),
+                                                    accent.withValues(alpha: 0),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                                Positioned.fill(
+                                  child: AnimatedSwitcher(
+                                    duration: LumaMotion.duration(
+                                      context,
+                                      LumaMotion.artworkSwap,
+                                    ),
+                                    switchInCurve: LumaMotion.enterCurve,
+                                    switchOutCurve: LumaMotion.exitCurve,
+                                    transitionBuilder: (child, animation) =>
+                                        FadeTransition(
+                                          opacity: animation,
+                                          child: ScaleTransition(
+                                            scale: Tween<double>(
+                                              begin: .97,
+                                              end: 1,
+                                            ).animate(animation),
+                                            child: child,
+                                          ),
+                                        ),
+                                    child: showLyrics
+                                        ? ValueListenableBuilder<Color>(
+                                            valueListenable:
+                                                widget.artworkAccent,
+                                            builder: (context, accent, _) =>
+                                                _centralLyricsStage(
+                                                  context: context,
+                                                  accent: accent,
+                                                  track: track,
+                                                  lines: lyrics,
+                                                  loading: widget
+                                                      .lyricsLoading(),
+                                                  error: widget.lyricsError(),
+                                                  width: width,
+                                                  height: height,
+                                                ),
+                                          )
+                                        : Center(
+                                            key: ValueKey(
+                                              'cover-stage-${track.id}',
+                                            ),
+                                            child: Semantics(
+                                              button: true,
+                                              label:
+                                                  'Show lyrics for ${track.title}',
+                                              child: GestureDetector(
+                                                onTap: () {
+                                                  _selectionHaptic();
+                                                  setState(
+                                                    () => showLyrics = true,
+                                                  );
+                                                  unawaited(
+                                                    _loadCurrentLyrics(),
+                                                  );
+                                                },
+                                                child: Hero(
+                                                  tag: 'cover-${track.id}',
+                                                  child: TrackCover(
+                                                    track: track,
+                                                    size: coverSize,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                  ),
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+
+                      // 3. Title, artist, Listen Together, Share, and Like.
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                AnimatedSwitcher(
+                                  duration: LumaMotion.duration(
+                                    context,
+                                    LumaMotion.artworkSwap,
+                                  ),
+                                  child: Text(
+                                    track.title,
+                                    key: ValueKey('title-${track.id}'),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: compact ? 20 : 24,
+                                      fontWeight: FontWeight.w800,
+                                      letterSpacing: -.5,
+                                      height: 1.08,
+                                    ),
+                                  ),
+                                ),
+                                InkWell(
+                                  onTap: track.artist.trim().isEmpty
+                                      ? null
+                                      : () {
+                                          _selectionHaptic();
+                                          widget.onOpenArtist(track);
+                                        },
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 4,
+                                      horizontal: 2,
+                                    ),
+                                    child: Text(
+                                      '${track.artist}  ›',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: LumaColors.muted,
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          action(
+                            'Listen together',
+                            Icons.radio_rounded,
+                            () async {
+                              _selectionHaptic();
+                              await widget.onOpenListenTogether();
+                              if (mounted) setState(() {});
+                            },
+                            color: widget.artworkAccent.value,
+                            background: widget.artworkAccent.value.withValues(
+                              alpha: .12,
+                            ),
+                          ),
+                          action(
+                            widget.onShare == null
+                                ? 'Sharing unavailable'
+                                : 'Share track',
+                            Icons.ios_share_rounded,
+                            widget.onShare == null
+                                ? null
+                                : () {
+                                    _commitHaptic();
+                                    widget.onShare!();
+                                  },
+                            color: widget.onShare == null
+                                ? LumaColors.muted.withValues(alpha: .45)
+                                : LumaColors.ink,
+                          ),
+                          action(
+                            _isLiked(track)
+                                ? 'Remove from liked songs'
+                                : 'Like song',
+                            _isLiked(track)
+                                ? Icons.favorite_rounded
+                                : Icons.favorite_border_rounded,
+                            () {
+                              final liked = !_isLiked(track);
+                              setState(() {
+                                _optimisticLikedTrackId = track.id;
+                                _optimisticLikedValue = liked;
+                              });
+                              _commitHaptic();
+                              widget.onLike(track);
+                            },
+                            color: _isLiked(track)
+                                ? widget.artworkAccent.value
+                                : LumaColors.ink,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+
+                      // 4. Scrubber, times, and five transport controls.
+                      StreamBuilder<Duration>(
+                        stream: widget.positionStream,
+                        builder: (context, snapshot) {
+                          final position =
+                              _seekPreview ?? snapshot.data ?? Duration.zero;
+                          final style = widget.seekBarStyle();
+                          final progress = (position.inMilliseconds / maxMs)
+                              .clamp(0.0, 1.0)
+                              .toDouble();
+                          return Column(
+                            children: [
+                              SizedBox(
+                                height: 40,
+                                child: Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    if (style != SeekBarStyle.line)
+                                      Positioned.fill(
+                                        child: RepaintBoundary(
+                                          child: CustomPaint(
+                                            painter: style == SeekBarStyle.wave
+                                                ? _SineScrubberPainter(
+                                                    phase: _wavePhaseController,
+                                                    progress: progress,
+                                                    activeColor: widget
+                                                        .artworkAccent
+                                                        .value,
+                                                    inactiveColor:
+                                                        LumaColors.border,
+                                                    isPlaying: widget.playing(),
+                                                  )
+                                                : _WaveformBarsPainter(
+                                                    phase: _wavePhaseController,
+                                                    progress: progress,
+                                                    activeColor: widget
+                                                        .artworkAccent
+                                                        .value,
+                                                    inactiveColor:
+                                                        LumaColors.border,
+                                                    isPlaying: widget.playing(),
+                                                  ),
+                                          ),
+                                        ),
+                                      ),
+                                    SliderTheme(
+                                      data: Theme.of(context).sliderTheme
+                                          .copyWith(
+                                            trackHeight: 2,
+                                            thumbShape:
+                                                style == SeekBarStyle.line
+                                                ? const RoundSliderThumbShape(
+                                                    enabledThumbRadius: 7,
+                                                  )
+                                                : SliderComponentShape.noThumb,
+                                            overlayShape:
+                                                const RoundSliderOverlayShape(
+                                                  overlayRadius: 16,
+                                                ),
+                                            activeTrackColor:
+                                                style == SeekBarStyle.line
+                                                ? widget.artworkAccent.value
+                                                : Colors.transparent,
+                                            inactiveTrackColor:
+                                                style == SeekBarStyle.line
+                                                ? LumaColors.border
+                                                : Colors.transparent,
+                                            thumbColor:
+                                                widget.artworkAccent.value,
+                                          ),
+                                      child: Slider(
+                                        value: position.inMilliseconds
+                                            .clamp(0, maxMs.toInt())
+                                            .toDouble(),
+                                        max: maxMs,
+                                        onChangeStart: (value) => setState(() {
+                                          _seekPreview = Duration(
+                                            milliseconds: value.round(),
+                                          );
+                                        }),
+                                        onChanged: (value) => setState(() {
+                                          _seekPreview = Duration(
+                                            milliseconds: value.round(),
+                                          );
+                                        }),
+                                        onChangeEnd: (value) {
+                                          widget.onSeek(
+                                            Duration(
+                                              milliseconds: value.round(),
+                                            ),
+                                          );
+                                          _selectionHaptic();
+                                          setState(() => _seekPreview = null);
+                                        },
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                ),
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      _formatDuration(position),
+                                      style: const TextStyle(
+                                        color: LumaColors.muted,
+                                        fontSize: 11,
+                                        fontFeatures:
+                                            LumaTypography.tabularFigures,
+                                      ),
+                                    ),
+                                    Text(
+                                      _formatDuration(duration),
+                                      style: const TextStyle(
+                                        color: LumaColors.muted,
+                                        fontSize: 11,
+                                        fontFeatures:
+                                            LumaTypography.tabularFigures,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                      SizedBox(height: compact ? 1 : 4),
+                      StreamBuilder<void>(
+                        stream: widget.playbackChanges,
+                        builder: (context, _) {
+                          final accent = widget.artworkAccent.value;
+                          Widget transport(
+                            IconData icon,
+                            String tooltip,
+                            VoidCallback callback, {
+                            bool selected = false,
+                            double size = 25,
+                          }) => SizedBox(
+                            width: 48,
+                            height: 48,
+                            child: IconButton(
+                              tooltip: tooltip,
+                              onPressed: callback,
+                              style: IconButton.styleFrom(
+                                foregroundColor: selected
+                                    ? accent
+                                    : LumaColors.muted,
+                                minimumSize: const Size(48, 48),
+                              ),
+                              icon: Icon(icon, size: size),
+                            ),
+                          );
+                          return Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              transport(
+                                Icons.shuffle_rounded,
+                                widget.shuffle() ? 'Shuffle on' : 'Shuffle',
+                                () {
+                                  widget.onShuffle();
+                                  _selectionHaptic();
+                                },
+                                selected: widget.shuffle(),
+                              ),
+                              transport(
+                                Icons.skip_previous_rounded,
+                                'Previous track',
+                                () {
+                                  widget.onPrevious();
+                                  _selectionHaptic();
+                                },
+                                size: 34,
+                              ),
+                              _PlayerPressScale(
+                                child: AnimatedContainer(
+                                  duration: LumaMotion.duration(
+                                    context,
+                                    LumaMotion.ui,
+                                  ),
+                                  curve: LumaMotion.playbackMorphCurve,
+                                  width: 64,
+                                  height: 64,
+                                  decoration: BoxDecoration(
+                                    color: accent,
+                                    borderRadius: BorderRadius.circular(
+                                      widget.playing() ? 20 : 999,
+                                    ),
+                                  ),
+                                  child: Material(
+                                    color: Colors.transparent,
+                                    child: InkWell(
+                                      onTap: () {
+                                        _selectionHaptic();
+                                        widget.onTogglePlayback();
+                                      },
+                                      borderRadius: BorderRadius.circular(
+                                        widget.playing() ? 20 : 999,
+                                      ),
+                                      child: Center(
+                                        child: AnimatedSwitcher(
+                                          duration: LumaMotion.duration(
+                                            context,
+                                            LumaMotion.ui,
+                                          ),
+                                          child: Icon(
+                                            widget.playing()
+                                                ? Icons.pause_rounded
+                                                : Icons.play_arrow_rounded,
+                                            key: ValueKey(widget.playing()),
+                                            size: 34,
+                                            color: LumaColors.background,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              transport(
+                                Icons.skip_next_rounded,
+                                'Next track',
+                                () {
+                                  widget.onNext();
+                                  _selectionHaptic();
+                                },
+                                size: 34,
+                              ),
+                              transport(
+                                Icons.repeat_rounded,
+                                widget.repeat() ? 'Repeat on' : 'Repeat',
+                                () {
+                                  widget.onRepeat();
+                                  _selectionHaptic();
+                                },
+                                selected: widget.repeat(),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 6),
+
+                      // 5. Equal quick-action pills.
+                      Row(
+                        children: [
+                          pill('Lyrics', Icons.lyrics_rounded, () {
+                            final next = !showLyrics;
+                            setState(() => showLyrics = next);
+                            _selectionHaptic();
+                            if (next) unawaited(_loadCurrentLyrics());
+                          }, selected: showLyrics),
+                          const SizedBox(width: 8),
+                          pill('DJ Mix', Icons.graphic_eq_rounded, () {
+                            widget.onToggleDjMix();
+                            _selectionHaptic();
+                          }, selected: widget.djMix()),
+                          const SizedBox(width: 8),
+                          pill(
+                            'Queue · ${widget.queueCount()}',
+                            Icons.queue_music_rounded,
+                            () async {
+                              _selectionHaptic();
+                              await widget.onOpenQueue();
+                              if (mounted) setState(() {});
+                            },
+                          ),
+                        ],
+                      ),
+                      SizedBox(height: compact ? 5 : 10),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }
+}
+
+class _PlayerPressScale extends StatefulWidget {
+  const _PlayerPressScale({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_PlayerPressScale> createState() => _PlayerPressScaleState();
+}
+
+class _PlayerPressScaleState extends State<_PlayerPressScale>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+  late final Animation<double> _scale;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: LumaMotion.press,
+      reverseDuration: LumaMotion.press,
+    );
+    _scale = Tween<double>(begin: 1, end: LumaMotion.pressScale).animate(
+      CurvedAnimation(
+        parent: _controller,
+        curve: LumaMotion.enterCurve,
+        reverseCurve: LumaMotion.exitCurve,
+      ),
+    );
+  }
+
+  void _press(PointerDownEvent _) {
+    if (MediaQuery.disableAnimationsOf(context)) return;
+    _controller.forward();
+  }
+
+  void _release(PointerEvent _) => _controller.reverse();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final duration = LumaMotion.duration(context, LumaMotion.press);
+    _controller
+      ..duration = duration
+      ..reverseDuration = duration;
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    behavior: HitTestBehavior.translucent,
+    onPointerDown: _press,
+    onPointerUp: _release,
+    onPointerCancel: _release,
+    child: ScaleTransition(scale: _scale, child: widget.child),
+  );
 }

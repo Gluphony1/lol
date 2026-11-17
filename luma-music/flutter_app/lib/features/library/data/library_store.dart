@@ -10,6 +10,7 @@ class LibraryStore {
   static const _removedLikedKey = 'luma-flutter-removed-liked';
   static const _likedChangesKey = 'luma-flutter-liked-changes';
   static const _recentKey = 'luma-flutter-recent';
+  static const _recentSearchesKey = 'luma-flutter-recent-searches';
   static const _volumeKey = 'luma-flutter-volume';
   static const _playlistsKey = 'luma-flutter-playlists';
   static const _removedPlaylistsKey = 'luma-flutter-removed-playlists';
@@ -47,6 +48,8 @@ class LibraryStore {
               .toSet(),
       likedChanges: await _readLikedChanges(scoped(_likedChangesKey)),
       recent: await readTracks(scoped(_recentKey)),
+      recentSearches:
+          prefs.getStringList(scoped(_recentSearchesKey)) ?? const <String>[],
       playlists: await _readPlaylists(scoped(_playlistsKey)),
       removedPlaylistIds:
           (prefs.getStringList(scoped(_removedPlaylistsKey)) ??
@@ -78,6 +81,7 @@ class LibraryStore {
     Set<String> removedLikedIds = const {},
     Map<String, Map<String, dynamic>> likedChanges = const {},
     required List<Track> recent,
+    List<String> recentSearches = const [],
     required List<Playlist> playlists,
     Set<String> removedPlaylistIds = const {},
     List<Map<String, dynamic>> listeningHistory = const [],
@@ -108,6 +112,14 @@ class LibraryStore {
     await prefs.setString(
       _scopedKey(_recentKey, profileId),
       jsonEncode(recent.map((item) => item.toJson()).toList()),
+    );
+    await prefs.setStringList(
+      _scopedKey(_recentSearchesKey, profileId),
+      recentSearches
+          .map((query) => query.trim())
+          .where((query) => query.length >= 2)
+          .take(12)
+          .toList(growable: false),
     );
     await prefs.setString(
       _scopedKey(_playlistsKey, profileId),
@@ -248,6 +260,7 @@ class LibrarySnapshot {
   final Set<String> removedLikedIds;
   final Map<String, Map<String, dynamic>> likedChanges;
   final List<Track> recent;
+  final List<String> recentSearches;
   final List<Playlist> playlists;
   final Set<String> removedPlaylistIds;
   final List<Map<String, dynamic>> listeningHistory;
@@ -267,6 +280,7 @@ class LibrarySnapshot {
     required this.removedLikedIds,
     required this.likedChanges,
     required this.recent,
+    required this.recentSearches,
     required this.playlists,
     required this.removedPlaylistIds,
     required this.listeningHistory,

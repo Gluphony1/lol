@@ -9,6 +9,8 @@ class Track {
   final String uri;
   final int durationSeconds;
   final int modifiedAtSeconds;
+  final String year;
+  final String genre;
 
   const Track({
     required this.id,
@@ -21,6 +23,8 @@ class Track {
     required this.uri,
     required this.durationSeconds,
     this.modifiedAtSeconds = 0,
+    this.year = '',
+    this.genre = '',
   });
 
   bool get isLocal =>
@@ -32,6 +36,8 @@ class Track {
     String? uri,
     String? cover,
     int? modifiedAtSeconds,
+    String? year,
+    String? genre,
   }) => Track(
     id: id,
     title: title,
@@ -43,6 +49,8 @@ class Track {
     uri: uri ?? this.uri,
     durationSeconds: durationSeconds,
     modifiedAtSeconds: modifiedAtSeconds ?? this.modifiedAtSeconds,
+    year: year ?? this.year,
+    genre: genre ?? this.genre,
   );
 
   factory Track.fromJson(Map<String, dynamic> json) {
@@ -51,6 +59,7 @@ class Track {
     final durationSeconds = rawDuration is num
         ? rawDuration.round()
         : _durationFromText('${json['duration'] ?? ''}');
+    final rawGenre = json['genre'];
     return Track(
       id: id,
       title: '${json['title'] ?? 'Sin título'}',
@@ -69,6 +78,10 @@ class Track {
           (json['modifiedAtSeconds'] as num?)?.toInt() ??
           (json['dateModified'] as num?)?.toInt() ??
           0,
+      year: '${json['year'] ?? json['releaseYear'] ?? ''}',
+      genre: rawGenre is List
+          ? rawGenre.map((item) => '$item').join(', ')
+          : '${rawGenre ?? ''}',
     );
   }
 
@@ -83,6 +96,8 @@ class Track {
     'uri': uri,
     'durationSeconds': durationSeconds,
     'modifiedAtSeconds': modifiedAtSeconds,
+    'year': year,
+    'genre': genre,
   };
 
   static int _durationFromText(String value) {

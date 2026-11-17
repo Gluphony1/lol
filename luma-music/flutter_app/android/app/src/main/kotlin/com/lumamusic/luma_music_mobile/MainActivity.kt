@@ -248,6 +248,8 @@ class MainActivity : AudioServiceActivity() {
             val artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
                 ?.takeIf(String::isNotBlank) ?: "Unknown artist"
             val album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty()
+            val year = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_YEAR).orEmpty()
+            val genre = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE).orEmpty()
             val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             val artworkPath = saveArtwork(id, retriever.embeddedPicture)
             return mapOf(
@@ -258,6 +260,8 @@ class MainActivity : AudioServiceActivity() {
                 "title" to title,
                 "artist" to artist,
                 "album" to album,
+                "year" to year,
+                "genre" to genre,
                 "cover" to artworkPath.orEmpty(),
                 "durationSeconds" to duration / 1000,
             )
@@ -397,6 +401,7 @@ class MainActivity : AudioServiceActivity() {
                     MediaStore.Audio.Media.TITLE,
                     MediaStore.Audio.Media.ARTIST,
                     MediaStore.Audio.Media.ALBUM,
+                    MediaStore.Audio.Media.YEAR,
                     MediaStore.Audio.Media.DURATION,
                     MediaStore.Audio.Media.IS_MUSIC,
                     MediaStore.Audio.Media.MIME_TYPE,
@@ -417,6 +422,7 @@ class MainActivity : AudioServiceActivity() {
                     val titleColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                     val artistColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
                     val albumColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                    val yearColumn = cursor.getColumnIndex(MediaStore.Audio.Media.YEAR)
                     val durationColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
                     val musicColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.IS_MUSIC)
                     val mimeColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.MIME_TYPE)
@@ -452,6 +458,7 @@ class MainActivity : AudioServiceActivity() {
                             "title" to title.ifBlank { displayName.substringBeforeLast('.', displayName) },
                             "artist" to artist.ifBlank { "Unknown artist" },
                             "album" to album,
+                            "year" to if (yearColumn >= 0) cursor.getString(yearColumn).orEmpty() else "",
                             "durationSeconds" to duration / 1000,
                             "modifiedAtSeconds" to if (modifiedColumn >= 0) {
                                 cursor.getLong(modifiedColumn)

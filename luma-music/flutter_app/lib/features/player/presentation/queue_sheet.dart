@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../../core/models/track.dart';
 import '../../../core/theme/luma_theme.dart';
@@ -32,7 +33,9 @@ class QueueSheet extends StatefulWidget {
     required this.onReorder,
     required this.onRemove,
     required this.onClear,
+    required this.onShuffle,
     required this.onLoadMore,
+    required this.onSaveAsPlaylist,
   });
 
   final ValueListenable<QueueSnapshot> snapshot;
@@ -40,7 +43,9 @@ class QueueSheet extends StatefulWidget {
   final void Function(int oldIndex, int newIndex) onReorder;
   final ValueChanged<int> onRemove;
   final VoidCallback onClear;
+  final VoidCallback onShuffle;
   final Future<List<Track>> Function() onLoadMore;
+  final ValueChanged<List<Track>> onSaveAsPlaylist;
 
   @override
   State<QueueSheet> createState() => _QueueSheetState();
@@ -138,6 +143,27 @@ class _QueueSheetState extends State<QueueSheet> {
     widget.onClear();
   }
 
+  List<Track> _tracksToSave() {
+    if (_current == null) {
+      final start = _currentIndex >= 0 && _currentIndex < _queue.length
+          ? _currentIndex
+          : 0;
+      return _queue.skip(start).toList(growable: false);
+    }
+
+    final currentKey = _trackKey(_current!);
+    final currentIndex = _queue.indexWhere(
+      (track) => _trackKey(track) == currentKey,
+    );
+    if (currentIndex >= 0) {
+      return _queue.skip(currentIndex).toList(growable: false);
+    }
+    return <Track>[_current!, ..._queue];
+  }
+
+  String _trackKey(Track track) =>
+      '${track.source}\u001f${track.id}\u001f${track.isLocal ? track.uri : ''}';
+
   Future<void> _loadMore() async {
     if (_loadingMore) return;
     setState(() {
@@ -173,6 +199,7 @@ class _QueueSheetState extends State<QueueSheet> {
   Widget build(BuildContext context) {
     final upcomingStart = (_currentIndex + 1).clamp(0, _queue.length);
     final upcoming = _queue.skip(upcomingStart).toList(growable: false);
+    final tracksToSave = _tracksToSave();
     final earlier = _snapshot.recent
         .where((track) => track.id != _current?.id)
         .take(8)
@@ -194,10 +221,7 @@ class _QueueSheetState extends State<QueueSheet> {
               horizontalInset,
               8,
               horizontalInset,
-              max(
-                LumaLayout.sheetBottomMin + 8,
-                bottomInset + LumaLayout.sheetBottomGap + 8,
-              ),
+              max(LumaLayout.sheetBottomMin + 8, bottomInset + 24),
             ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -209,12 +233,12 @@ class _QueueSheetState extends State<QueueSheet> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            'Listening sequence',
+                            'Queue',
                             style: Theme.of(context).textTheme.headlineSmall,
                           ),
                           const SizedBox(height: 3),
                           Text(
-                            'Move songs to set what plays next.',
+                            'Your current song and what plays next.',
                             style: const TextStyle(
                               color: LumaColors.muted,
                               fontSize: 12,
@@ -224,7 +248,7 @@ class _QueueSheetState extends State<QueueSheet> {
                       ),
                     ),
                     IconButton(
-                      tooltip: 'Close listening sequence',
+                      tooltip: 'Close queue',
                       onPressed: () => Navigator.pop(context),
                       icon: const Icon(Icons.close_rounded),
                     ),
@@ -232,7 +256,7 @@ class _QueueSheetState extends State<QueueSheet> {
                 ),
                 const SizedBox(height: 16),
                 if (_current case final track?) ...[
-                  const _QueueSectionLabel(label: 'NOW PLAYING'),
+                  const _QueueSectionLabel(label: 'PLAYING NOW'),
                   const SizedBox(height: 7),
                   _CurrentTrackTile(track: track),
                 ],
@@ -244,10 +268,21 @@ class _QueueSheetState extends State<QueueSheet> {
                       children: [
                         Expanded(
                           child: _QueueSectionLabel(
-                            label: 'COMING UP',
+                            label: 'UP NEXT',
                             detail:
                                 '${upcoming.length} ${upcoming.length == 1 ? 'song' : 'songs'}',
                           ),
+                        ),
+                        IconButton(
+                          tooltip: 'Shuffle songs coming up',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: upcoming.length < 2
+                              ? null
+                              : () {
+                                  HapticFeedback.selectionClick();
+                                  widget.onShuffle();
+                                },
+                          icon: const Icon(Icons.shuffle_rounded, size: 19),
                         ),
                         TextButton.icon(
                           onPressed: _loadingMore ? null : _loadMore,
@@ -274,15 +309,31 @@ class _QueueSheetState extends State<QueueSheet> {
                           ),
                         ),
                         if (upcoming.isNotEmpty)
-                          IconButton(
-                            tooltip: 'Clear upcoming songs',
+                          TextButton.icon(
                             onPressed: _clear,
-                            icon: const Icon(Icons.clear_all_rounded, size: 19),
+                            icon: const Icon(Icons.clear_all_rounded, size: 16),
+                            label: const Text('Clear'),
+                            style: TextButton.styleFrom(
+                              foregroundColor: LumaColors.muted,
+                              visualDensity: VisualDensity.compact,
+                            ),
                           ),
                       ],
                     );
                   },
                 ),
+                if (tracksToSave.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: () =>
+                          widget.onSaveAsPlaylist(List.of(tracksToSave)),
+                      icon: const Icon(Icons.playlist_add_rounded),
+                      label: const Text('Save queue as playlist'),
+                    ),
+                  ),
+                ],
                 if (_loadMoreMessage != null)
                   AnimatedSwitcher(
                     duration: LumaMotion.duration(context, LumaMotion.ui),
@@ -345,7 +396,7 @@ class _QueueSheetState extends State<QueueSheet> {
                 const Padding(
                   padding: EdgeInsets.only(bottom: 5),
                   child: Text(
-                    'Drag to reorder · tap a song to play next',
+                    'Drag to reorder · tap a song to play it now',
                     style: TextStyle(color: LumaColors.muted, fontSize: 11),
                   ),
                 ),
@@ -381,12 +432,12 @@ class _QueueSheetState extends State<QueueSheet> {
                                     color: LumaColors.muted,
                                   ),
                                   const SizedBox(height: 10),
-                                  const Text('No songs are lined up yet.'),
+                                  const Text('Nothing is queued yet.'),
                                   const SizedBox(height: 4),
                                   Text(
                                     _current?.isLocal == true
-                                        ? 'Add music from this device to keep local playback going.'
-                                        : 'Add songs here, or let autoplay find a related track when this one ends.',
+                                        ? 'Add music from this device to keep offline playback going.'
+                                        : 'Add songs here, or Luma will find a related track when this one ends.',
                                     textAlign: TextAlign.center,
                                     style: const TextStyle(
                                       color: LumaColors.muted,
@@ -523,16 +574,18 @@ class _CurrentTrackTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(10),
+    padding: const EdgeInsets.all(12),
     decoration: BoxDecoration(
       color: LumaColors.surfaceRaised,
-      border: Border.all(color: LumaColors.border),
-      borderRadius: BorderRadius.circular(6),
+      border: Border.all(
+        color: LumaTokens.of(context).playbackAccent.withValues(alpha: .28),
+      ),
+      borderRadius: BorderRadius.circular(LumaRadii.card),
     ),
     child: Row(
       children: [
-        TrackCover(track: track, size: 48, radius: 4),
-        const SizedBox(width: 10),
+        TrackCover(track: track, size: 50, radius: LumaRadii.control),
+        const SizedBox(width: 12),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -541,19 +594,24 @@ class _CurrentTrackTile extends StatelessWidget {
                 track.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontWeight: FontWeight.w700),
+                style: Theme.of(context).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
               ),
               const SizedBox(height: 3),
               Text(
                 track.artist,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: LumaColors.muted, fontSize: 12),
+                style: Theme.of(context).textTheme.bodySmall,
               ),
             ],
           ),
         ),
-        const Icon(Icons.equalizer_rounded, color: LumaColors.ink),
+        Icon(
+          Icons.graphic_eq_rounded,
+          color: LumaTokens.of(context).playbackAccent,
+          semanticLabel: 'Playing now',
+        ),
       ],
     ),
   );
@@ -577,57 +635,64 @@ class _UpcomingTrackTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Material(
-    color: Colors.transparent,
+    color: LumaColors.surfaceRaised,
+    borderRadius: BorderRadius.circular(LumaRadii.card),
     child: InkWell(
       onTap: onPlay,
-      borderRadius: BorderRadius.circular(6),
+      borderRadius: BorderRadius.circular(LumaRadii.card),
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 2),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 24,
-              child: Text(
-                '$position',
-                style: const TextStyle(color: LumaColors.muted, fontSize: 11),
+        padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 8),
+        child: SizedBox(
+          height: 56,
+          child: Row(
+            children: [
+              Container(
+                width: 28,
+                height: 28,
+                decoration: const BoxDecoration(
+                  color: LumaColors.surface,
+                  shape: BoxShape.circle,
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  '$position',
+                  style: Theme.of(context).textTheme.labelSmall
+                      ?.copyWith(fontFeatures: LumaTypography.tabularFigures),
+                ),
               ),
-            ),
-            TrackCover(track: track, size: 46, radius: 4),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    track.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontWeight: FontWeight.w700,
-                      fontSize: 13,
+              const SizedBox(width: 9),
+              TrackCover(track: track, size: 46, radius: LumaRadii.control),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      track.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelLarge,
                     ),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    track.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: LumaColors.muted,
-                      fontSize: 11,
+                    const SizedBox(height: 3),
+                    Text(
+                      track.artist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.bodySmall,
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            IconButton(
-              tooltip: 'Remove from upcoming',
-              onPressed: onRemove,
-              icon: const Icon(Icons.close_rounded, size: 18),
-              color: LumaColors.muted,
-            ),
-            dragHandle,
-          ],
+              IconButton(
+                tooltip: 'Remove from upcoming',
+                onPressed: onRemove,
+                icon: const Icon(Icons.close_rounded, size: 18),
+                color: LumaColors.muted,
+              ),
+              dragHandle,
+            ],
+          ),
         ),
       ),
     ),

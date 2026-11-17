@@ -22,6 +22,7 @@ export type UserReport = {
   submitterProfileId: string;
   submitterName: string;
   submitterAvatarUrl?: string;
+  submitterProfileAccent?: string;
   screenshotMime: string;
   hasScreenshot: boolean;
   screenshot?: string;

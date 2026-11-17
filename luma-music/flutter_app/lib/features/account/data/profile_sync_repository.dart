@@ -360,12 +360,36 @@ class ProfileSyncRepository {
     bool? publicProfileEnabled,
     Track? current,
   }) {
-    final cloudHistory = listeningHistory
-        .where((item) {
-          final track = Map<String, dynamic>.from(
-            item['track'] as Map? ?? const {},
-          );
-          return !_isDeviceOnly(track);
+    final cloudHistory = <Map<String, dynamic>>[];
+    for (final item in listeningHistory) {
+      final track = Map<String, dynamic>.from(
+        item['track'] as Map? ?? const {},
+      );
+      final cleanTrack = _sanitizeProfileTrack(track);
+      if (cleanTrack != null) {
+        cloudHistory.add({...item, 'track': cleanTrack});
+      }
+    }
+    final cloudLikedTracks = liked
+        .map((track) => _sanitizeProfileTrack(track.toJson()))
+        .whereType<Map<String, dynamic>>()
+        .toList(growable: false);
+    final cloudRecent = recent
+        .map((track) => _sanitizeProfileTrack(track.toJson()))
+        .whereType<Map<String, dynamic>>()
+        .toList(growable: false);
+    final cloudPlaylists = playlists
+        .map((playlist) {
+          final json = playlist.toJson();
+          final tracks = (json['tracks'] as List<dynamic>? ?? const [])
+              .whereType<Map>()
+              .map(
+                (track) =>
+                    _sanitizeProfileTrack(Map<String, dynamic>.from(track)),
+              )
+              .whereType<Map<String, dynamic>>()
+              .toList(growable: false);
+          return {...json, 'tracks': tracks};
         })
         .toList(growable: false);
     final cloudQueue = queue
@@ -378,12 +402,13 @@ class ProfileSyncRepository {
             (track) => '${track['videoId'] ?? track['id'] ?? ''}' == current.id,
           );
     return {
-      'liked': liked.map((track) => track.id).toList(growable: false),
+      'liked': cloudLikedTracks
+          .map((track) => '${track['videoId'] ?? track['id'] ?? ''}')
+          .where((id) => id.isNotEmpty)
+          .toList(growable: false),
       'removedLikedIds': removedLikedIds.toSet().toList(growable: false),
       'likedChanges': likedChanges,
-      'likedTracks': liked
-          .map((track) => track.toJson())
-          .toList(growable: false),
+      'likedTracks': cloudLikedTracks,
       'removedPlaylistIds': removedPlaylistIds
           .toSet()
           .take(1000)
@@ -401,17 +426,13 @@ class ProfileSyncRepository {
           ? null
           : {'publicProfileEnabled': publicProfileEnabled}),
       'listeningHistory': cloudHistory,
-      'playbackHistory': recent
-          .map((track) => track.toJson())
-          .toList(growable: false),
+      'playbackHistory': cloudRecent,
       // A device-local listening session has its own queue. Sending an empty
       // cloud queue here would make a later sync erase that session remotely.
       if (current?.isLocal != true) 'upNext': cloudQueue,
       if (current?.isLocal != true)
         'historyCursor': cloudQueue.isEmpty ? -1 : max(0, activeCloudIndex),
-      'playlists': playlists
-          .map((playlist) => playlist.toJson())
-          .toList(growable: false),
+      'playlists': cloudPlaylists,
     };
   }
 
@@ -521,12 +542,10 @@ Map<String, dynamic> mergeProfileSnapshots(
       <String>{
         ..._stringList(local['liked']),
         ..._stringList(remote['liked']),
-        ...likedTracks.map(
-          (track) => '${track['videoId'] ?? track['id'] ?? ''}',
-        ),
+        ...likedTracks.map(_trackId),
       }..removeWhere(
         (id) =>
-            id.isEmpty ||
+            _isInvalidProfileTrackId(id) ||
             effectiveRemovedLikedIds.contains(id) ||
             likedChanges[id]?['liked'] == false,
       );
@@ -653,16 +672,31 @@ List<Map<String, dynamic>> _mergeListeningHistory(
     if (_isDeviceOnly(track)) continue;
     final id = _trackId(track);
     if (id.isEmpty) continue;
+    final playsByDevice = _playCountsForRecord(record);
     final previous = records[id];
     records[id] = previous == null
         ? {
             'track': track,
-            'plays': record['plays'] ?? 1,
+            'plays': _totalDevicePlays(playsByDevice),
+            'playsByDevice': playsByDevice,
             'lastPlayed': record['lastPlayed'] ?? 0,
           }
         : {
-            'track': previous['track'],
-            'plays': _maxNumber(previous['plays'], record['plays']),
+            'track':
+                _maxNumber(previous['lastPlayed'], record['lastPlayed']) ==
+                    (record['lastPlayed'] is num ? record['lastPlayed'] : 0)
+                ? track
+                : previous['track'],
+            'plays': _totalDevicePlays(
+              _mergeDevicePlayCounts(
+                _playCountsForRecord(previous),
+                playsByDevice,
+              ),
+            ),
+            'playsByDevice': _mergeDevicePlayCounts(
+              _playCountsForRecord(previous),
+              playsByDevice,
+            ),
             'lastPlayed': _maxNumber(
               previous['lastPlayed'],
               record['lastPlayed'],
@@ -679,10 +713,61 @@ List<Map<String, dynamic>> _mergeListeningHistory(
   return result.take(60).toList(growable: false);
 }
 
+Map<String, int> _playCountsForRecord(Map<String, dynamic> record) {
+  final counts = <String, int>{};
+  final raw = record['playsByDevice'];
+  if (raw is Map) {
+    for (final entry in raw.entries) {
+      final device = '${entry.key}'.trim();
+      final count = entry.value is num
+          ? (entry.value as num).toInt()
+          : int.tryParse('${entry.value}') ?? 0;
+      if (device.isNotEmpty && count > 0) {
+        counts[device] = max(0, min(10000, count));
+      }
+    }
+  }
+  if (counts.isEmpty) {
+    final plays = record['plays'] is num
+        ? (record['plays'] as num).toInt()
+        : int.tryParse('${record['plays']}') ?? 0;
+    if (plays > 0) counts['legacy'] = max(0, min(10000, plays));
+  }
+  return counts;
+}
+
+Map<String, int> _mergeDevicePlayCounts(
+  Map<String, int> primary,
+  Map<String, int> incoming,
+) {
+  final merged = Map<String, int>.of(primary);
+  for (final entry in incoming.entries) {
+    merged.update(
+      entry.key,
+      (previous) => max(previous, entry.value),
+      ifAbsent: () => entry.value,
+    );
+  }
+  return merged;
+}
+
+int _totalDevicePlays(Map<String, int> counts) =>
+    counts.values.fold<int>(0, (total, count) => min(10000, total + count));
+
 List<String> _stringList(Object? value) => (value as List<dynamic>? ?? const [])
-    .map((item) => '$item')
-    .where((item) => item.isNotEmpty)
+    .whereType<String>()
+    .map((item) => item.trim())
+    .where((item) => !_isInvalidProfileTrackId(item))
     .toList(growable: false);
+
+bool _isInvalidProfileTrackId(String value) {
+  final normalized = value.trim().toLowerCase();
+  return normalized.isEmpty ||
+      normalized == 'null' ||
+      normalized == 'undefined' ||
+      normalized == 'none' ||
+      normalized == 'nan';
+}
 
 Map<String, Map<String, dynamic>> _mergeLikedChanges(
   Object? primary,
@@ -694,28 +779,63 @@ Map<String, Map<String, dynamic>> _mergeLikedChanges(
     for (final entry in raw.entries) {
       if (entry.value is! Map) continue;
       final id = '${entry.key}'.trim();
+      if (_isInvalidProfileTrackId(id)) continue;
       final change = Map<String, dynamic>.from(entry.value as Map);
       final liked = change['liked'];
       final updatedAt = change['updatedAt'];
       if (id.isEmpty || liked is! bool || updatedAt is! num) continue;
+      // The website stores Date.now() (milliseconds). Older Android builds
+      // used microsecondsSinceEpoch, which made every old Android edit look
+      // newer forever and could hide a like changed on the website.
+      final timestamp = updatedAt >= 100000000000000
+          ? updatedAt / 1000
+          : updatedAt;
       final previous = changes[id];
       final previousAt = previous?['updatedAt'];
-      if (previous == null || previousAt is! num || updatedAt >= previousAt) {
-        changes[id] = {'liked': liked, 'updatedAt': updatedAt};
+      if (previous == null || previousAt is! num || timestamp >= previousAt) {
+        changes[id] = {'liked': liked, 'updatedAt': timestamp};
       }
     }
   }
   return changes;
 }
 
-String _trackId(Map<String, dynamic> track) =>
-    '${track['videoId'] ?? track['id'] ?? ''}';
+String _trackId(Map<String, dynamic> track) {
+  final value = '${track['videoId'] ?? track['id'] ?? ''}'.trim();
+  return _isInvalidProfileTrackId(value) ? '' : value;
+}
 
 bool _isDeviceOnly(Map<String, dynamic> track) =>
     track['localUrl'] != null ||
     track['source'] == 'device' ||
-    track['source'] == 'offline' ||
     _trackId(track).startsWith('local:');
+
+Map<String, dynamic>? _sanitizeProfileTrack(Map<String, dynamic> track) {
+  if (_isDeviceOnly(track)) return null;
+  final clean = Map<String, dynamic>.of(track);
+  final id = _trackId(clean);
+  if (id.isEmpty) return null;
+  if (clean['source'] == 'offline') {
+    clean['source'] = 'online';
+    clean['uri'] = '';
+  }
+  // A synced profile must never carry a file path from the device that liked
+  // or downloaded the track. It is meaningless on other phones and caused
+  // blank artwork in liked songs after cloud sync.
+  final rawCover = '${clean['cover'] ?? ''}'.trim();
+  final coverUri = Uri.tryParse(rawCover);
+  final isShareableCover =
+      coverUri != null &&
+      (coverUri.scheme == 'https' || coverUri.scheme == 'http') &&
+      coverUri.host.isNotEmpty;
+  if (!isShareableCover) {
+    clean['cover'] = id.length == 11
+        ? 'https://i.ytimg.com/vi/$id/hqdefault.jpg'
+        : '';
+  }
+  clean.remove('localUrl');
+  return clean;
+}
 
 String? _nonEmpty(Object? value) {
   final text = '$value'.trim();

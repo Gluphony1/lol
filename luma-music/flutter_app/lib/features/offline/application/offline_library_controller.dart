@@ -12,6 +12,21 @@ import '../../catalog/data/luma_api.dart';
 import '../data/offline_library.dart';
 
 @immutable
+class DownloadCollectionIssue {
+  const DownloadCollectionIssue({
+    required this.track,
+    required this.message,
+    this.skipped = false,
+    this.retryable = true,
+  });
+
+  final Track track;
+  final String message;
+  final bool skipped;
+  final bool retryable;
+}
+
+@immutable
 class DownloadCollectionProgress {
   const DownloadCollectionProgress({
     required this.label,
@@ -27,6 +42,8 @@ class DownloadCollectionProgress {
     this.activeDownloads = 0,
     this.inFlightFraction = 0,
     this.message,
+    this.issues = const [],
+    this.canResume = false,
   });
 
   final String label;
@@ -42,6 +59,8 @@ class DownloadCollectionProgress {
   final int activeDownloads;
   final double inFlightFraction;
   final String? message;
+  final List<DownloadCollectionIssue> issues;
+  final bool canResume;
 
   int get downloaded => (completed - failed - skipped).clamp(0, total);
 
@@ -62,6 +81,10 @@ class OfflineDownloadQueueController
   final Map<String, String> _activeTitles = {};
   final Map<String, int> _activeBytes = {};
   final Map<String, int?> _activeTotals = {};
+  final List<DownloadCollectionIssue> _issues = [];
+  List<Track> _lastRequestedTracks = const [];
+  String _lastRequestedLabel = '';
+  String _lastBaseUrl = '';
   String _label = '';
   int _total = 0;
   int _completed = 0;
@@ -70,6 +93,7 @@ class OfflineDownloadQueueController
   bool _cancelRequested = false;
   bool _connectionLost = false;
   bool _sourceUnavailable = false;
+  bool _canResume = false;
   Completer<void>? _cancelSignal;
   String? _stopMessage;
   Duration _lastProgressEmission = Duration.zero;
@@ -99,6 +123,12 @@ class OfflineDownloadQueueController
   }) async {
     if (state?.isRunning == true) return;
 
+    _lastRequestedTracks = List.unmodifiable(tracks);
+    _lastRequestedLabel = label;
+    _lastBaseUrl = baseUrl;
+    _canResume = false;
+    _issues.clear();
+
     final savedIds = ref
         .read(offlineTracksProvider.notifier)
         .tracks
@@ -123,6 +153,8 @@ class OfflineDownloadQueueController
         failed: 0,
         skipped: 0,
         isRunning: false,
+        issues: const [],
+        canResume: false,
         message: 'All songs in $label are already downloaded.',
       );
       return;
@@ -185,7 +217,19 @@ class OfflineDownloadQueueController
           );
           downloaded = true;
         } catch (error) {
-          if (!_cancelRequested) {
+          if (_cancelRequested) {
+            _skipped++;
+            skipped = true;
+            _issues.add(
+              DownloadCollectionIssue(
+                track: track,
+                message: _connectionLost
+                    ? 'Connection was lost during this download.'
+                    : 'Download was cancelled before it finished.',
+                skipped: true,
+              ),
+            );
+          } else {
             if (error is OfflineSourceUnavailableException) {
               _sourceUnavailable = true;
               if (error.code == 'source_rate_limited') {
@@ -193,21 +237,44 @@ class OfflineDownloadQueueController
                 skipped = true;
                 rateLimitedTitle = track.title;
                 retryAfterSeconds = error.retryAfterSeconds;
+                _issues.add(
+                  DownloadCollectionIssue(
+                    track: track,
+                    message: 'The source rate-limited this download.',
+                    skipped: true,
+                  ),
+                );
               } else {
                 _failed++;
                 failed = true;
+                _issues.add(
+                  DownloadCollectionIssue(
+                    track: track,
+                    message: error.message,
+                    retryable: error.code != 'source_download_unavailable',
+                  ),
+                );
               }
             } else if (error is OfflineDownloadConnectionException) {
               _failed++;
               failed = true;
+              _issues.add(
+                DownloadCollectionIssue(track: track, message: error.message),
+              );
               _stopBatch(connectionLost: true);
             } else if (error is OfflineDownloadServiceException) {
               _failed++;
               failed = true;
+              _issues.add(
+                DownloadCollectionIssue(track: track, message: error.message),
+              );
               _stopBatch(connectionLost: false, message: error.message);
             } else {
               _failed++;
               failed = true;
+              _issues.add(
+                DownloadCollectionIssue(track: track, message: '$error'),
+              );
             }
           }
         } finally {
@@ -248,12 +315,21 @@ class OfflineDownloadQueueController
     }
 
     final savedCount = _completed - _failed - _skipped;
+    final currentSavedIds = library.tracks.map((track) => track.id).toSet();
+    final unsavedIds = _lastRequestedTracks
+        .where((track) => !track.isLocal && !currentSavedIds.contains(track.id))
+        .map((track) => track.id)
+        .toSet();
+    final unsavedCount = unsavedIds.length;
+    _canResume =
+        (_connectionLost || _cancelRequested || _stopMessage != null) &&
+        unsavedCount > 0;
     final message =
         _stopMessage ??
         (_connectionLost
-            ? 'Connection lost · $savedCount/$_total songs saved. Download again to resume.'
+            ? 'Connection lost · $savedCount saved, $unsavedCount still need downloading.'
             : _cancelRequested
-            ? 'Download cancelled · $savedCount/$_total songs saved.'
+            ? 'Download cancelled · $savedCount saved, $unsavedCount still need downloading.'
             : _failed == 0 && _skipped == 0
             ? '$label is ready offline.'
             : _skipped > 0
@@ -262,6 +338,30 @@ class OfflineDownloadQueueController
             ? '$label: $savedCount downloaded, $_failed could not be saved. One or more sources are unavailable for offline download; try streaming while connected.'
             : '$label: $savedCount downloaded, $_failed could not be saved.');
     _emitProgress(isRunning: false, message: message);
+  }
+
+  Future<void> resumeInterrupted() async {
+    if (state?.canResume != true || state?.isRunning == true) return;
+    await downloadCollection(
+      tracks: _lastRequestedTracks,
+      label: _lastRequestedLabel,
+      baseUrl: _lastBaseUrl,
+    );
+  }
+
+  Future<void> retryFailed() async {
+    if (state?.isRunning == true) return;
+    final seen = <String>{};
+    final retryTracks = _issues
+        .where((issue) => issue.retryable && seen.add(issue.track.id))
+        .map((issue) => issue.track)
+        .toList(growable: false);
+    if (retryTracks.isEmpty) return;
+    await downloadCollection(
+      tracks: retryTracks,
+      label: _lastRequestedLabel,
+      baseUrl: _lastBaseUrl,
+    );
   }
 
   void cancel() => _stopBatch(connectionLost: false);
@@ -318,6 +418,8 @@ class OfflineDownloadQueueController
       activeDownloads: activeIds.length,
       inFlightFraction: inFlightFraction,
       message: message,
+      issues: List.unmodifiable(_issues),
+      canResume: _canResume,
     );
   }
 
@@ -415,6 +517,40 @@ class OfflineLibraryController extends AsyncNotifier<List<Track>> {
     final current = _tracks;
     state = AsyncData(current.where((item) => item.id != track.id).toList());
   }
+
+  Future<Track> ensureArtwork(
+    Track track, {
+    required String baseUrl,
+    http.Client? client,
+  }) async {
+    final saved = await ref
+        .read(offlineLibraryProvider)
+        .ensureArtwork(
+          track: track,
+          baseUrl: baseUrl,
+          client: client ?? ref.read(httpClientProvider),
+        );
+    if (saved.cover != track.cover) {
+      final current = _tracks;
+      state = AsyncData([
+        saved,
+        ...current.where((item) => item.id != saved.id),
+      ]);
+    }
+    return saved;
+  }
+
+  Future<Track> cacheArtworkForSystem(
+    Track track, {
+    required String baseUrl,
+    http.Client? client,
+  }) => ref
+      .read(offlineLibraryProvider)
+      .cacheArtworkForSystem(
+        track: track,
+        baseUrl: baseUrl,
+        client: client ?? ref.read(httpClientProvider),
+      );
 
   List<Track> get tracks => _tracks;
 

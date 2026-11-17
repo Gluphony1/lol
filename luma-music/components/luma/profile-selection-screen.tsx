@@ -4,7 +4,8 @@ import { useState, type FormEvent } from "react";
 import Image from "next/image";
 import { Check, ChevronRight, Pencil, Plus, Trash2, X } from "lucide-react";
 import type { ListenerProfile } from "@/features/music/lib/listener-identity";
-import { isProfileAvatarToken, profileAvatarEmoji } from "@/components/luma/profile-avatar";
+import { isProfileAvatarToken, profileAvatarId } from "@/components/luma/profile-avatar";
+import { ProfileMascotIllustration } from "@/components/luma/profile-mascot-illustration";
 
 type ProfileSelectionScreenProps = {
   profiles: ListenerProfile[];
@@ -88,20 +89,15 @@ export function ProfileSelectionScreen({ profiles, notice, onSelect, onCreate, o
           <div className="luma-profile-choices" role="list" aria-label="Available profiles">
             {profiles.map((profile) => (
               <article className="luma-profile-choice" key={profile.id} role="listitem">
-                {(() => {
-                  const mascot = profileAvatarEmoji(profile.avatarDataUrl);
-                  return (
                 <button className="luma-profile-select" type="button" disabled={managing} onClick={() => onSelect(profile.id)} aria-label={`Continue as ${profile.name}`}>
-                  <span className="luma-profile-avatar" style={{ borderColor: profile.profileAccent || "#606B78", backgroundColor: `${profile.profileAccent || "#606B78"}22` }}>
-                    {mascot ? <span aria-hidden="true">{mascot}</span> : profile.avatarDataUrl && !isProfileAvatarToken(profile.avatarDataUrl)
+                  <span className="luma-profile-avatar" style={{ "--profile-accent": profile.profileAccent || "#606B78" } as React.CSSProperties}>
+                    {profileAvatarId(profile.avatarDataUrl) ? <ProfileMascotIllustration mascotId={profileAvatarId(profile.avatarDataUrl)!} className="luma-profile-mascot" /> : profile.avatarDataUrl && !isProfileAvatarToken(profile.avatarDataUrl)
                       ? <Image src={profile.avatarDataUrl} alt="" width={112} height={112} unoptimized />
                       : <span aria-hidden="true">{profile.name.trim().slice(0, 2).toUpperCase() || "LU"}</span>}
                   </span>
                   <span className="luma-profile-name">{profile.name}</span>
                   <span className="luma-profile-continue">Listen as <ChevronRight size={14} /></span>
                 </button>
-                  );
-                })()}
                 {managing && (
                   <>
                     <div className="luma-profile-actions">

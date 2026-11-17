@@ -3,14 +3,13 @@ import 'package:flutter/material.dart';
 /// Product palette primitives. Keep these values in the theme and expose
 /// semantic roles through [LumaTokens] to the interface.
 abstract final class LumaColors {
-  static const background = Color(0xFF09090B);
-  static const surface = Color(0xFF111113);
-  static const surfaceRaised = Color(0xFF18181B);
-  static const border = Color(0xFF27272A);
+  static const background = Color(0xFF090A0D);
+  static const surface = Color(0xFF12141A);
+  static const surfaceRaised = Color(0xFF161922);
+  static const border = Color(0xFF262A33);
   static const ink = Color(0xFFFAFAFA);
   static const muted = Color(0xFFA1A1AA);
-  static const lime = Color(0xFFD6FF3F);
-  static const djGlow = Color(0xFFD6FF3F);
+  static const lime = Color(0xFFD2FF3A);
   static const profilePalette = <Color>[
     Color(0xFF6F66DF),
     Color(0xFFBC5D3F),
@@ -39,6 +38,15 @@ class LumaTokens extends ThemeExtension<LumaTokens> {
     required this.content,
     required this.contentMuted,
     required this.playbackAccent,
+    required this.ambientArtworkOpacity,
+    required this.ambientBlurSigma,
+    required this.ambientArtworkScale,
+    required this.ambientArtworkSize,
+    required this.ambientScrimTopOpacity,
+    required this.ambientScrimBottomOpacity,
+    required this.playerGlowOpacity,
+    required this.glassSurface,
+    required this.glassBorder,
     required this.controlRadius,
     required this.panelRadius,
   });
@@ -50,6 +58,15 @@ class LumaTokens extends ThemeExtension<LumaTokens> {
   final Color content;
   final Color contentMuted;
   final Color playbackAccent;
+  final double ambientArtworkOpacity;
+  final double ambientBlurSigma;
+  final double ambientArtworkScale;
+  final double ambientArtworkSize;
+  final double ambientScrimTopOpacity;
+  final double ambientScrimBottomOpacity;
+  final double playerGlowOpacity;
+  final Color glassSurface;
+  final Color glassBorder;
   final double controlRadius;
   final double panelRadius;
 
@@ -68,6 +85,15 @@ class LumaTokens extends ThemeExtension<LumaTokens> {
     Color? content,
     Color? contentMuted,
     Color? playbackAccent,
+    double? ambientArtworkOpacity,
+    double? ambientBlurSigma,
+    double? ambientArtworkScale,
+    double? ambientArtworkSize,
+    double? ambientScrimTopOpacity,
+    double? ambientScrimBottomOpacity,
+    double? playerGlowOpacity,
+    Color? glassSurface,
+    Color? glassBorder,
     double? controlRadius,
     double? panelRadius,
   }) => LumaTokens(
@@ -78,6 +104,17 @@ class LumaTokens extends ThemeExtension<LumaTokens> {
     content: content ?? this.content,
     contentMuted: contentMuted ?? this.contentMuted,
     playbackAccent: playbackAccent ?? this.playbackAccent,
+    ambientArtworkOpacity: ambientArtworkOpacity ?? this.ambientArtworkOpacity,
+    ambientBlurSigma: ambientBlurSigma ?? this.ambientBlurSigma,
+    ambientArtworkScale: ambientArtworkScale ?? this.ambientArtworkScale,
+    ambientArtworkSize: ambientArtworkSize ?? this.ambientArtworkSize,
+    ambientScrimTopOpacity:
+        ambientScrimTopOpacity ?? this.ambientScrimTopOpacity,
+    ambientScrimBottomOpacity:
+        ambientScrimBottomOpacity ?? this.ambientScrimBottomOpacity,
+    playerGlowOpacity: playerGlowOpacity ?? this.playerGlowOpacity,
+    glassSurface: glassSurface ?? this.glassSurface,
+    glassBorder: glassBorder ?? this.glassBorder,
     controlRadius: controlRadius ?? this.controlRadius,
     panelRadius: panelRadius ?? this.panelRadius,
   );
@@ -93,6 +130,27 @@ class LumaTokens extends ThemeExtension<LumaTokens> {
       content: Color.lerp(content, other.content, t)!,
       contentMuted: Color.lerp(contentMuted, other.contentMuted, t)!,
       playbackAccent: Color.lerp(playbackAccent, other.playbackAccent, t)!,
+      ambientArtworkOpacity:
+          ambientArtworkOpacity +
+          (other.ambientArtworkOpacity - ambientArtworkOpacity) * t,
+      ambientBlurSigma:
+          ambientBlurSigma + (other.ambientBlurSigma - ambientBlurSigma) * t,
+      ambientArtworkScale:
+          ambientArtworkScale +
+          (other.ambientArtworkScale - ambientArtworkScale) * t,
+      ambientArtworkSize:
+          ambientArtworkSize +
+          (other.ambientArtworkSize - ambientArtworkSize) * t,
+      ambientScrimTopOpacity:
+          ambientScrimTopOpacity +
+          (other.ambientScrimTopOpacity - ambientScrimTopOpacity) * t,
+      ambientScrimBottomOpacity:
+          ambientScrimBottomOpacity +
+          (other.ambientScrimBottomOpacity - ambientScrimBottomOpacity) * t,
+      playerGlowOpacity:
+          playerGlowOpacity + (other.playerGlowOpacity - playerGlowOpacity) * t,
+      glassSurface: Color.lerp(glassSurface, other.glassSurface, t)!,
+      glassBorder: Color.lerp(glassBorder, other.glassBorder, t)!,
       controlRadius: controlRadius + (other.controlRadius - controlRadius) * t,
       panelRadius: panelRadius + (other.panelRadius - panelRadius) * t,
     );
@@ -100,12 +158,27 @@ class LumaTokens extends ThemeExtension<LumaTokens> {
 }
 
 abstract final class LumaRadii {
-  static const control = 6.0;
-  static const card = 8.0;
+  static const control = 12.0;
+  static const card = 16.0;
+  static const playerControl = 18.0;
+  static const playerPanel = 24.0;
   static const signalBar = 2.0;
+  static const playbackCircle = 34.0;
+  static const playbackSquircle = 22.0;
+  static const playbackMorphSquircle = 20.0;
+  static const playbackMorphCircle = 999.0;
+}
+
+abstract final class LumaShapes {
+  static const navigationIndicator = StadiumBorder();
+}
+
+abstract final class LumaTypography {
+  static const tabularFigures = <FontFeature>[FontFeature.tabularFigures()];
 }
 
 abstract final class LumaLayout {
+  static const miniPlayerHeight = 68.0;
   static const playerCoverWidthFraction = .78;
   static const compactPlayerCoverWidthFraction = .62;
   static const compactPlayerCoverHeightFraction = .34;
@@ -119,6 +192,12 @@ abstract final class LumaLayout {
   static const signalBarHeights = <double>[8, 14, 10];
   static const signalBarGap = 2.0;
   static const signalBlockHeight = 15.0;
+  static const waveformScrubberHeight = 20.0;
+  static const waveformBarSpacing = 6.0;
+  static const waveformBarStroke = 2.2;
+  static const waveformMinBars = 18;
+  static const waveformMaxBars = 64;
+  static const playerGlowPaddingFraction = .16;
   static const sheetBottomMin = 16.0;
   static const sheetBottomGap = 12.0;
 }
@@ -126,6 +205,7 @@ abstract final class LumaLayout {
 abstract final class LumaEffects {
   static const djGlowBlur = 18.0;
   static const djGlowOpacity = .18;
+  static const playerGlowRadius = .72;
 }
 
 abstract final class LumaTheme {
@@ -137,310 +217,335 @@ abstract final class LumaTheme {
     content: LumaColors.ink,
     contentMuted: LumaColors.muted,
     playbackAccent: LumaColors.lime,
+    ambientArtworkOpacity: .2,
+    ambientBlurSigma: 46,
+    ambientArtworkScale: 2.3,
+    ambientArtworkSize: 420,
+    ambientScrimTopOpacity: .84,
+    ambientScrimBottomOpacity: .96,
+    playerGlowOpacity: .12,
+    glassSurface: const Color(0xB812141A),
+    glassBorder: const Color(0x33262A33),
     controlRadius: LumaRadii.control,
     panelRadius: LumaRadii.card,
   );
 
-  static ThemeData dark() => ThemeData(
-    brightness: Brightness.dark,
-    scaffoldBackgroundColor: LumaColors.background,
-    colorScheme: const ColorScheme.dark(
-      primary: LumaColors.lime,
-      onPrimary: LumaColors.background,
-      secondary: LumaColors.muted,
-      onSecondary: LumaColors.background,
-      surface: LumaColors.surface,
-      onSurface: LumaColors.ink,
-      surfaceContainerLowest: LumaColors.background,
-      surfaceContainerLow: LumaColors.surface,
-      surfaceContainerHigh: LumaColors.surfaceRaised,
-      surfaceContainerHighest: LumaColors.surfaceRaised,
-      outline: LumaColors.border,
-      outlineVariant: LumaColors.border,
-    ),
-    extensions: <ThemeExtension<dynamic>>[_tokens],
-    useMaterial3: true,
-    fontFamily: 'LumaSans',
-    textTheme: const TextTheme(
-      displayMedium: TextStyle(
-        fontFamily: 'LumaSans',
-        color: LumaColors.ink,
-        fontSize: 32,
-        height: 1.04,
-        fontWeight: FontWeight.w800,
-        letterSpacing: -1.1,
+  static ThemeData dark() {
+    const accent = LumaColors.lime;
+    const onAccent = LumaColors.background;
+    return ThemeData(
+      brightness: Brightness.dark,
+      scaffoldBackgroundColor: LumaColors.background,
+      colorScheme: ColorScheme.dark(
+        primary: accent,
+        onPrimary: onAccent,
+        secondary: LumaColors.muted,
+        onSecondary: LumaColors.background,
+        surface: LumaColors.surface,
+        onSurface: LumaColors.ink,
+        surfaceContainerLowest: LumaColors.background,
+        surfaceContainerLow: LumaColors.surface,
+        surfaceContainerHigh: LumaColors.surfaceRaised,
+        surfaceContainerHighest: LumaColors.surfaceRaised,
+        outline: LumaColors.border,
+        outlineVariant: LumaColors.border,
       ),
-      headlineSmall: TextStyle(
-        fontFamily: 'LumaSans',
-        color: LumaColors.ink,
-        fontSize: 22,
-        height: 1.12,
-        fontWeight: FontWeight.w700,
-        letterSpacing: -.4,
-      ),
-      titleLarge: TextStyle(
-        fontFamily: 'LumaSans',
-        color: LumaColors.ink,
-        fontSize: 18,
-        height: 1.2,
-        fontWeight: FontWeight.w700,
-      ),
-      titleMedium: TextStyle(
-        fontFamily: 'LumaSans',
-        color: LumaColors.ink,
-        fontSize: 16,
-        height: 1.2,
-        fontWeight: FontWeight.w600,
-      ),
-      bodyMedium: TextStyle(
-        fontFamily: 'LumaSans',
-        color: LumaColors.ink,
-        fontSize: 14,
-        height: 1.4,
-        fontWeight: FontWeight.w400,
-      ),
-      bodySmall: TextStyle(
-        fontFamily: 'LumaSans',
-        color: LumaColors.muted,
-        fontSize: 12,
-        height: 1.35,
-        fontWeight: FontWeight.w400,
-      ),
-      labelLarge: TextStyle(
-        fontFamily: 'LumaSans',
-        color: LumaColors.ink,
-        fontSize: 13,
-        height: 1.2,
-        fontWeight: FontWeight.w600,
-      ),
-      labelSmall: TextStyle(
-        fontFamily: 'LumaSans',
-        color: LumaColors.muted,
-        fontSize: 11,
-        height: 1.2,
-        fontWeight: FontWeight.w500,
-      ),
-    ),
-    appBarTheme: const AppBarTheme(
-      backgroundColor: LumaColors.background,
-      foregroundColor: LumaColors.ink,
-      surfaceTintColor: Colors.transparent,
-      centerTitle: false,
-      elevation: 0,
-    ),
-    bottomSheetTheme: const BottomSheetThemeData(
-      backgroundColor: LumaColors.surface,
-      modalBackgroundColor: LumaColors.surface,
-      surfaceTintColor: Colors.transparent,
-      showDragHandle: true,
-      dragHandleColor: LumaColors.muted,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(
-          top: Radius.circular(LumaRadii.card),
-        ),
-      ),
-    ),
-    dialogTheme: const DialogThemeData(
-      backgroundColor: LumaColors.surface,
-      surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(LumaRadii.card)),
-        side: BorderSide(color: LumaColors.border),
-      ),
-    ),
-    inputDecorationTheme: InputDecorationTheme(
-      filled: true,
-      fillColor: LumaColors.surface,
-      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-      hintStyle: const TextStyle(color: LumaColors.muted),
-      enabledBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(LumaRadii.control),
-        borderSide: const BorderSide(color: LumaColors.border),
-      ),
-      focusedBorder: OutlineInputBorder(
-        borderRadius: BorderRadius.circular(LumaRadii.control),
-        borderSide: const BorderSide(color: LumaColors.muted),
-      ),
-    ),
-    dividerTheme: const DividerThemeData(
-      color: LumaColors.border,
-      thickness: 1,
-      space: 1,
-    ),
-    splashColor: LumaColors.ink.withValues(alpha: .06),
-    cardTheme: CardThemeData(
-      color: LumaColors.surface,
-      elevation: 0,
-      surfaceTintColor: Colors.transparent,
-      margin: EdgeInsets.zero,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(LumaRadii.card),
-        side: const BorderSide(color: LumaColors.border),
-      ),
-    ),
-    listTileTheme: const ListTileThemeData(
-      iconColor: LumaColors.muted,
-      textColor: LumaColors.ink,
-      contentPadding: EdgeInsets.symmetric(horizontal: 12),
-      minLeadingWidth: 34,
-    ),
-    popupMenuTheme: const PopupMenuThemeData(
-      color: LumaColors.surfaceRaised,
-      surfaceTintColor: Colors.transparent,
-      textStyle: TextStyle(color: LumaColors.ink, fontSize: 14),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.all(Radius.circular(LumaRadii.control)),
-        side: BorderSide(color: LumaColors.border),
-      ),
-    ),
-    outlinedButtonTheme: OutlinedButtonThemeData(
-      style: OutlinedButton.styleFrom(
-        foregroundColor: LumaColors.ink,
-        side: const BorderSide(color: LumaColors.border),
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(LumaRadii.control),
-        ),
-        textStyle: const TextStyle(
+      extensions: <ThemeExtension<dynamic>>[
+        _tokens.copyWith(playbackAccent: accent),
+      ],
+      useMaterial3: true,
+      fontFamily: 'LumaSans',
+      textTheme: const TextTheme(
+        displayMedium: TextStyle(
           fontFamily: 'LumaSans',
-          fontSize: 13,
+          color: LumaColors.ink,
+          fontSize: 32,
+          height: 1.04,
+          fontWeight: FontWeight.w800,
+          letterSpacing: -1.1,
+        ),
+        headlineSmall: TextStyle(
+          fontFamily: 'LumaSans',
+          color: LumaColors.ink,
+          fontSize: 22,
+          height: 1.12,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -.4,
+        ),
+        titleLarge: TextStyle(
+          fontFamily: 'LumaSans',
+          color: LumaColors.ink,
+          fontSize: 18,
+          height: 1.2,
+          fontWeight: FontWeight.w700,
+        ),
+        titleMedium: TextStyle(
+          fontFamily: 'LumaSans',
+          color: LumaColors.ink,
+          fontSize: 16,
+          height: 1.2,
           fontWeight: FontWeight.w600,
         ),
-      ),
-    ),
-    textButtonTheme: TextButtonThemeData(
-      style: TextButton.styleFrom(
-        foregroundColor: LumaColors.ink,
-        textStyle: const TextStyle(
+        bodyMedium: TextStyle(
           fontFamily: 'LumaSans',
+          color: LumaColors.ink,
+          fontSize: 14,
+          height: 1.4,
+          fontWeight: FontWeight.w400,
+        ),
+        bodySmall: TextStyle(
+          fontFamily: 'LumaSans',
+          color: LumaColors.muted,
+          fontSize: 12,
+          height: 1.35,
+          fontWeight: FontWeight.w400,
+        ),
+        labelLarge: TextStyle(
+          fontFamily: 'LumaSans',
+          color: LumaColors.ink,
           fontSize: 13,
+          height: 1.2,
           fontWeight: FontWeight.w600,
         ),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(LumaRadii.control),
+        labelSmall: TextStyle(
+          fontFamily: 'LumaSans',
+          color: LumaColors.muted,
+          fontSize: 11,
+          height: 1.2,
+          fontWeight: FontWeight.w500,
         ),
       ),
-    ),
-    segmentedButtonTheme: SegmentedButtonThemeData(
-      style: ButtonStyle(
-        visualDensity: VisualDensity.compact,
-        padding: const WidgetStatePropertyAll(
-          EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: LumaColors.background,
+        foregroundColor: LumaColors.ink,
+        surfaceTintColor: Colors.transparent,
+        centerTitle: false,
+        elevation: 0,
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: LumaColors.surface,
+        modalBackgroundColor: LumaColors.surface,
+        surfaceTintColor: Colors.transparent,
+        showDragHandle: true,
+        dragHandleColor: LumaColors.muted,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(LumaRadii.card),
+          ),
         ),
-        textStyle: const WidgetStatePropertyAll(
-          TextStyle(
+      ),
+      dialogTheme: const DialogThemeData(
+        backgroundColor: LumaColors.surface,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(LumaRadii.card)),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: LumaColors.surface,
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 16,
+          vertical: 14,
+        ),
+        hintStyle: const TextStyle(color: LumaColors.muted),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(LumaRadii.control),
+          borderSide: const BorderSide(color: LumaColors.border),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(LumaRadii.control),
+          borderSide: const BorderSide(color: LumaColors.muted),
+        ),
+      ),
+      dividerTheme: const DividerThemeData(
+        color: LumaColors.border,
+        thickness: 1,
+        space: 1,
+      ),
+      splashColor: LumaColors.ink.withValues(alpha: .06),
+      cardTheme: CardThemeData(
+        color: LumaColors.surface,
+        elevation: 0,
+        surfaceTintColor: Colors.transparent,
+        margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(LumaRadii.card),
+        ),
+      ),
+      listTileTheme: const ListTileThemeData(
+        iconColor: LumaColors.muted,
+        textColor: LumaColors.ink,
+        contentPadding: EdgeInsets.symmetric(horizontal: 12),
+        minLeadingWidth: 34,
+      ),
+      popupMenuTheme: const PopupMenuThemeData(
+        color: LumaColors.surfaceRaised,
+        surfaceTintColor: Colors.transparent,
+        textStyle: TextStyle(color: LumaColors.ink, fontSize: 14),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(LumaRadii.control)),
+          side: BorderSide(color: LumaColors.border),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: LumaColors.ink,
+          side: const BorderSide(color: LumaColors.border),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(LumaRadii.control),
+          ),
+          textStyle: const TextStyle(
             fontFamily: 'LumaSans',
             fontSize: 13,
             fontWeight: FontWeight.w600,
           ),
         ),
-        foregroundColor: WidgetStateProperty.resolveWith(
-          (states) => states.contains(WidgetState.selected)
-              ? LumaColors.ink
-              : LumaColors.muted,
-        ),
-        backgroundColor: WidgetStateProperty.resolveWith(
-          (states) => states.contains(WidgetState.selected)
-              ? LumaColors.surfaceRaised
-              : LumaColors.background,
-        ),
-        side: const WidgetStatePropertyAll(
-          BorderSide(color: LumaColors.border),
-        ),
-        shape: WidgetStatePropertyAll(
-          RoundedRectangleBorder(
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(
+          foregroundColor: LumaColors.ink,
+          textStyle: const TextStyle(
+            fontFamily: 'LumaSans',
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          ),
+          shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(LumaRadii.control),
           ),
         ),
       ),
-    ),
-    filledButtonTheme: FilledButtonThemeData(
-      style: FilledButton.styleFrom(
-        textStyle: const TextStyle(
-          fontFamily: 'LumaSans',
-          fontSize: 13,
-          fontWeight: FontWeight.w700,
-        ),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(LumaRadii.control),
-        ),
-      ),
-    ),
-    elevatedButtonTheme: ElevatedButtonThemeData(
-      style: ElevatedButton.styleFrom(
-        foregroundColor: LumaColors.ink,
-        backgroundColor: LumaColors.surfaceRaised,
-        textStyle: const TextStyle(
-          fontFamily: 'LumaSans',
-          fontSize: 13,
-          fontWeight: FontWeight.w700,
-        ),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(LumaRadii.control),
-          side: const BorderSide(color: LumaColors.border),
-        ),
-      ),
-    ),
-    textSelectionTheme: const TextSelectionThemeData(
-      cursorColor: LumaColors.muted,
-      selectionColor: Color(0x3DA1A1AA),
-      selectionHandleColor: LumaColors.muted,
-    ),
-    navigationBarTheme: NavigationBarThemeData(
-      backgroundColor: LumaColors.background,
-      indicatorColor: LumaColors.surfaceRaised,
-      elevation: 0,
-      iconTheme: WidgetStateProperty.resolveWith(
-        (states) => IconThemeData(
-          color: states.contains(WidgetState.selected)
-              ? LumaColors.ink
-              : LumaColors.muted,
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: ButtonStyle(
+          visualDensity: VisualDensity.compact,
+          padding: const WidgetStatePropertyAll(
+            EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+          ),
+          textStyle: const WidgetStatePropertyAll(
+            TextStyle(
+              fontFamily: 'LumaSans',
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          foregroundColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.selected)
+                ? LumaColors.ink
+                : LumaColors.muted,
+          ),
+          backgroundColor: WidgetStateProperty.resolveWith(
+            (states) => states.contains(WidgetState.selected)
+                ? LumaColors.surfaceRaised
+                : LumaColors.background,
+          ),
+          side: const WidgetStatePropertyAll(
+            BorderSide(color: LumaColors.border),
+          ),
+          shape: WidgetStatePropertyAll(
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(LumaRadii.control),
+            ),
+          ),
         ),
       ),
-      labelTextStyle: WidgetStateProperty.resolveWith(
-        (states) => TextStyle(
-          color: states.contains(WidgetState.selected)
-              ? LumaColors.ink
-              : LumaColors.muted,
-          fontSize: 10,
-          fontWeight: states.contains(WidgetState.selected)
-              ? FontWeight.w600
-              : FontWeight.w400,
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          textStyle: const TextStyle(
+            fontFamily: 'LumaSans',
+            fontSize: 13,
+            fontWeight: FontWeight.w700,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(LumaRadii.control),
+          ),
         ),
       ),
-    ),
-    navigationRailTheme: const NavigationRailThemeData(
-      backgroundColor: LumaColors.background,
-      indicatorColor: LumaColors.surfaceRaised,
-      selectedIconTheme: IconThemeData(color: LumaColors.ink),
-      unselectedIconTheme: IconThemeData(color: LumaColors.muted),
-      selectedLabelTextStyle: TextStyle(color: LumaColors.ink),
-      unselectedLabelTextStyle: TextStyle(color: LumaColors.muted),
-    ),
-    navigationDrawerTheme: const NavigationDrawerThemeData(
-      backgroundColor: LumaColors.background,
-      indicatorColor: LumaColors.surfaceRaised,
-      iconTheme: WidgetStatePropertyAll(IconThemeData(color: LumaColors.muted)),
-      labelTextStyle: WidgetStatePropertyAll(TextStyle(color: LumaColors.ink)),
-    ),
-    sliderTheme: const SliderThemeData(
-      activeTrackColor: LumaColors.lime,
-      inactiveTrackColor: LumaColors.border,
-      thumbColor: LumaColors.lime,
-      overlayColor: Color(0x1FD6FF3F),
-      trackHeight: 3,
-    ),
-    progressIndicatorTheme: const ProgressIndicatorThemeData(
-      color: LumaColors.muted,
-      linearTrackColor: LumaColors.border,
-    ),
-  );
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: ElevatedButton.styleFrom(
+          foregroundColor: LumaColors.ink,
+          backgroundColor: LumaColors.surfaceRaised,
+          textStyle: const TextStyle(
+            fontFamily: 'LumaSans',
+            fontSize: 13,
+            fontWeight: FontWeight.w700,
+          ),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(LumaRadii.control),
+            side: const BorderSide(color: LumaColors.border),
+          ),
+        ),
+      ),
+      textSelectionTheme: const TextSelectionThemeData(
+        cursorColor: LumaColors.muted,
+        selectionColor: Color(0x3DA1A1AA),
+        selectionHandleColor: LumaColors.muted,
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: LumaColors.background,
+        indicatorColor: LumaColors.surfaceRaised,
+        indicatorShape: const StadiumBorder(),
+        elevation: 0,
+        iconTheme: WidgetStateProperty.resolveWith(
+          (states) => IconThemeData(
+            color: states.contains(WidgetState.selected)
+                ? LumaColors.ink
+                : LumaColors.muted,
+          ),
+        ),
+        labelTextStyle: WidgetStateProperty.resolveWith(
+          (states) => TextStyle(
+            color: states.contains(WidgetState.selected)
+                ? LumaColors.ink
+                : LumaColors.muted,
+            fontSize: 10,
+            fontWeight: states.contains(WidgetState.selected)
+                ? FontWeight.w600
+                : FontWeight.w400,
+          ),
+        ),
+      ),
+      navigationRailTheme: const NavigationRailThemeData(
+        backgroundColor: LumaColors.background,
+        indicatorColor: LumaColors.surfaceRaised,
+        selectedIconTheme: IconThemeData(color: LumaColors.ink),
+        unselectedIconTheme: IconThemeData(color: LumaColors.muted),
+        selectedLabelTextStyle: TextStyle(color: LumaColors.ink),
+        unselectedLabelTextStyle: TextStyle(color: LumaColors.muted),
+      ),
+      navigationDrawerTheme: const NavigationDrawerThemeData(
+        backgroundColor: LumaColors.background,
+        indicatorColor: LumaColors.surfaceRaised,
+        iconTheme: WidgetStatePropertyAll(
+          IconThemeData(color: LumaColors.muted),
+        ),
+        labelTextStyle: WidgetStatePropertyAll(
+          TextStyle(color: LumaColors.ink),
+        ),
+      ),
+      sliderTheme: SliderThemeData(
+        activeTrackColor: accent,
+        inactiveTrackColor: LumaColors.border,
+        thumbColor: accent,
+        overlayColor: accent.withValues(alpha: .12),
+        trackHeight: 3,
+      ),
+      progressIndicatorTheme: const ProgressIndicatorThemeData(
+        color: LumaColors.muted,
+        linearTrackColor: LumaColors.border,
+      ),
+    );
+  }
 }
 
 /// Shared motion values keep navigation, feedback, and content reveals calm.
 abstract final class LumaMotion {
   static const press = Duration(milliseconds: 140);
+  static const pressScale = .96;
   static const ui = Duration(milliseconds: 220);
+  static const artworkSwap = Duration(milliseconds: 280);
+  static const sheet = Duration(milliseconds: 280);
+  static const sheetDismiss = Duration(milliseconds: 200);
   static const signalCycle = Duration(milliseconds: 920);
   static const signalFloorScale = .42;
   static const signalTravelScale = .58;
@@ -448,6 +553,7 @@ abstract final class LumaMotion {
   static const stagger = Duration(milliseconds: 42);
   static const Curve enterCurve = Curves.easeOutCubic;
   static const Curve exitCurve = Curves.easeInCubic;
+  static const Curve playbackMorphCurve = Curves.elasticOut;
   static const artworkEnterOffset = Offset(0, .02);
   static const titleEnterOffset = Offset(0, .08);
   static const selectedScale = 1.12;
