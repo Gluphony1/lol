@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from postgres_pool import database_connection
+
 
 REPORT_SCREENSHOT_MAX_BYTES = 280 * 1024
 REPORT_STATUSES = {"new", "reviewing", "accepted", "duplicate", "rejected", "resolved"}
@@ -229,9 +231,8 @@ class UserReportStore:
         safe_limit = min(max(int(limit), 1), 50)
         if database_url:
             ensure_database()
-            import psycopg
 
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 rows = connection.execute(
                     """SELECT event.id::text, event.report_id::text, report.title, event.event_type,
                               event.status, event.created_at, event.read_at
@@ -269,9 +270,8 @@ class UserReportStore:
                 continue
         if database_url:
             ensure_database()
-            import psycopg
 
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 if canonical_ids:
                     connection.execute(
                         """UPDATE luma_user_report_events SET read_at = now()
@@ -336,9 +336,8 @@ class UserReportStore:
         }
         if database_url:
             ensure_database()
-            import psycopg
 
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 connection.execute(
                     """INSERT INTO luma_user_reports (
                         id, category, title, description, page_path, submitter_profile_id,
@@ -362,13 +361,12 @@ class UserReportStore:
         safe_limit = min(max(int(limit), 1), 100)
         if database_url:
             ensure_database()
-            import psycopg
 
             base_query = """SELECT id::text, category, title, description, page_path, submitter_profile_id::text,
                                   submitter_name, screenshot_mime, status, admin_note, created_at, updated_at,
                                   claimed_by, claimed_at, resolved_by
                            FROM luma_user_reports"""
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 if status:
                     rows = connection.execute(base_query + " WHERE status = %s ORDER BY created_at DESC LIMIT %s", (status, safe_limit)).fetchall()
                 else:
@@ -387,9 +385,8 @@ class UserReportStore:
             return None
         if database_url:
             ensure_database()
-            import psycopg
 
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 row = connection.execute(
                     """SELECT id::text, category, title, description, page_path, submitter_profile_id::text,
                               submitter_name, screenshot_mime, screenshot_data, status, admin_note, created_at, updated_at,
@@ -428,9 +425,8 @@ class UserReportStore:
             raise ValueError("Sign in with an authorized reviewer account.")
         if database_url:
             ensure_database()
-            import psycopg
 
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 previous = connection.execute(
                     """SELECT submitter_profile_id::text, title, status, claimed_by
                        FROM luma_user_reports WHERE id = %s::uuid FOR UPDATE""",
@@ -494,9 +490,8 @@ class UserReportStore:
             raise ValueError("Sign in with an authorized reviewer account.")
         if database_url:
             ensure_database()
-            import psycopg
 
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 previous = connection.execute(
                     """SELECT submitter_profile_id::text, title, status, claimed_by
                        FROM luma_user_reports WHERE id = %s::uuid FOR UPDATE""",
@@ -557,9 +552,8 @@ class UserReportStore:
             raise ValueError("Sign in with an authorized reviewer account.")
         if database_url:
             ensure_database()
-            import psycopg
 
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 previous = connection.execute(
                     """SELECT submitter_profile_id::text, title
                        FROM luma_user_reports WHERE id = %s::uuid AND claimed_by = %s FOR UPDATE""",
@@ -622,9 +616,8 @@ class UserReportStore:
             raise ValueError("Sign in with an authorized reviewer account.")
         if database_url:
             ensure_database()
-            import psycopg
 
-            with psycopg.connect(database_url, connect_timeout=5) as connection:
+            with database_connection(database_url) as connection:
                 previous = connection.execute(
                     """SELECT status, admin_note, submitter_profile_id::text, title
                        FROM luma_user_reports WHERE id = %s::uuid FOR UPDATE""",

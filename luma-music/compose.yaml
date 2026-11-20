@@ -32,6 +32,7 @@ services:
     environment:
       LUMA_ALLOWED_ORIGINS: ${LUMA_PUBLIC_ORIGIN:-http://localhost:8787}
       LUMA_DATABASE_URL: postgresql://luma:${LUMA_DB_PASSWORD:-luma-local-dev}@db:5432/luma
+      LUMA_DATABASE_POOL_SIZE: ${LUMA_DATABASE_POOL_SIZE:-12}
       # Owners can manage roles; admins can manage tickets and maintenance; ticket managers can only manage tickets.
       LUMA_OWNER_EMAILS: ${LUMA_OWNER_EMAILS:-}
       # Legacy bootstrap list. Its first address is owner until LUMA_OWNER_EMAILS is configured.

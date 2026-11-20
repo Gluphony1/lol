@@ -85,6 +85,21 @@ CREATE TABLE IF NOT EXISTS luma_listening_room_participants (
 CREATE INDEX IF NOT EXISTS luma_listening_room_participants_seen_idx
     ON luma_listening_room_participants(room_code, last_seen DESC);
 
+CREATE TABLE IF NOT EXISTS luma_listening_room_track_requests (
+    request_id uuid PRIMARY KEY,
+    room_code text NOT NULL REFERENCES luma_listening_rooms(room_code) ON DELETE CASCADE,
+    requester_id text NOT NULL CHECK (char_length(requester_id) BETWEEN 16 AND 64),
+    requester_name text NOT NULL CHECK (char_length(requester_name) BETWEEN 1 AND 40),
+    track jsonb NOT NULL,
+    status text NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'queued', 'played', 'rejected')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS luma_listening_room_track_requests_idx
+    ON luma_listening_room_track_requests(room_code, status, created_at DESC);
+
 -- Reports are private to the Luma operators. Screenshots are size-limited by
 -- the API and stored separately from listener profile payloads.
 CREATE TABLE IF NOT EXISTS luma_user_reports (

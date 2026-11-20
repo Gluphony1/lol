@@ -28,6 +28,7 @@ import yt_dlp
 from ytmusicapi import YTMusic
 from reporting import ReportAlreadyClaimedError, UserReportStore, normalize_submission
 from playlist_import import PlaylistImportError, import_playlist as import_external_playlist
+from postgres_pool import DatabasePoolBusy, database_connection
 from spotify_catalog import SpotifyCatalogError, album as spotify_catalog_album
 from spotify_catalog import artist as spotify_catalog_artist
 from spotify_catalog import track as spotify_catalog_track
@@ -93,10 +94,14 @@ ARTWORK_MAX_REQUESTS_PER_MINUTE = 600
 PROFILE_MAX_REQUESTS_PER_MINUTE = 600
 GOOGLE_AUTH_MAX_REQUESTS_PER_MINUTE = 30
 LISTENING_ROOM_TTL_SECONDS = 4 * 60 * 60
+LISTENING_ROOM_MAX_PARTICIPANTS = 4
+LISTENING_ROOM_ACTIVE_SECONDS = 90
 LISTENING_ROOM_CODE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 LISTENING_ROOM_ID = re.compile(r"^/listen-together/sessions/([A-Za-z0-9_-]{16,64})$")
 LISTENING_ROOM_STATE = re.compile(r"^/listen-together/sessions/([A-Za-z0-9_-]{16,64})/state$")
 LISTENING_ROOM_PARTICIPANTS = re.compile(r"^/listen-together/sessions/([A-Za-z0-9_-]{16,64})/participants$")
+LISTENING_ROOM_TRACK_REQUESTS = re.compile(r"^/listen-together/sessions/([A-Za-z0-9_-]{16,64})/requests$")
+LISTENING_ROOM_TRACK_REQUEST_ACTION = re.compile(r"^/listen-together/sessions/([A-Za-z0-9_-]{16,64})/requests/([0-9a-fA-F-]{36})$")
 LISTENING_ROOM_PARTICIPANT_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 LISTENING_ROOMS_PATH = PROFILE_PATH.with_name("luma-listening-rooms.local.json")
 
@@ -623,9 +628,8 @@ def remove_inherited_google_avatar(profile_id: Any, payload: dict[str, Any]) -> 
     if DATABASE_URL:
         try:
             ensure_database_profile_store()
-            import psycopg
 
-            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            with database_connection(DATABASE_URL) as connection:
                 row = connection.execute(
                     """
                     SELECT a.profile_id::text, a.avatar_url, COALESCE(p.avatar_id, '')
@@ -668,9 +672,8 @@ def read_profile(profile_id: str = PROFILE_ID) -> dict[str, Any]:
     if DATABASE_URL:
         try:
             ensure_database_profile_store()
-            import psycopg
 
-            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            with database_connection(DATABASE_URL) as connection:
                 row = connection.execute(
                     "SELECT payload::text FROM luma_profiles WHERE profile_id = %s",
                     (profile_id,),
@@ -871,9 +874,8 @@ def write_profile(payload: dict[str, Any], profile_id: str = PROFILE_ID) -> None
     if DATABASE_URL:
         try:
             ensure_database_profile_store()
-            import psycopg
 
-            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            with database_connection(DATABASE_URL) as connection:
                 # Serialize read/merge/write per listener. Otherwise two devices
                 # can both read an old likes list and the later POST wins.
                 connection.execute(
@@ -1054,9 +1056,8 @@ def save_google_account(identity: dict[str, str], registration_ip: Any, profile_
     if DATABASE_URL:
         try:
             ensure_database_profile_store()
-            import psycopg
 
-            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            with database_connection(DATABASE_URL) as connection:
                 connection.execute(
                     """
                     INSERT INTO luma_google_accounts (
@@ -1116,9 +1117,8 @@ def create_google_session(google_sub: str) -> str:
     expires_at = int(time.time()) + GOOGLE_SESSION_TTL_SECONDS
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             connection.execute("DELETE FROM luma_google_sessions WHERE expires_at <= now()")
             connection.execute(
                 "INSERT INTO luma_google_sessions (token_hash, google_sub, expires_at) VALUES (%s, %s, to_timestamp(%s))",
@@ -1153,9 +1153,8 @@ def google_session_sub(cookie_header: Any) -> str:
     token_hash = hashlib.sha256(token.encode("ascii")).hexdigest()
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 "SELECT google_sub FROM luma_google_sessions WHERE token_hash = %s AND expires_at > now()",
                 (token_hash,),
@@ -1177,9 +1176,8 @@ def google_account_profile_id(google_sub: Any) -> str:
         return ""
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute("SELECT profile_id::text FROM luma_google_accounts WHERE google_sub = %s AND profile_id IS NOT NULL", (sub,)).fetchone()
         return str(row[0]) if row else ""
     accounts_path = PROFILE_PATH.with_name("google-accounts.local.json")
@@ -1197,9 +1195,8 @@ def google_account_profile_ids(google_sub: Any) -> set[str]:
         return set()
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             rows = connection.execute(
                 "SELECT profile_id::text FROM luma_google_household_members WHERE google_sub = %s",
                 (sub,),
@@ -1225,9 +1222,8 @@ def google_identity_for_sub(google_sub: Any) -> dict[str, str] | None:
         return None
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute("SELECT google_sub, email, display_name, avatar_url FROM luma_google_accounts WHERE google_sub = %s", (sub,)).fetchone()
         return {"sub": str(row[0]), "email": str(row[1]), "name": str(row[2] or ""), "picture": str(row[3] or "")} if row else None
     accounts_path = PROFILE_PATH.with_name("google-accounts.local.json")
@@ -1270,9 +1266,8 @@ def read_listener_profiles(registration_ip: Any = "", registration_device_id: An
     linked_google_sub = str(google_sub or "").strip()
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             connection.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                 (f"luma-listener-profiles:{device_id or ip_value}",),
@@ -1386,9 +1381,8 @@ def listener_profile_owned_by_google(profile_id: Any, google_sub: Any) -> bool:
         return False
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 "SELECT 1 FROM luma_google_household_members WHERE profile_id = %s::uuid AND google_sub = %s",
                 (canonical_id, sub),
@@ -1429,9 +1423,8 @@ def write_listener_profile(profile_id: Any, display_name: Any, avatar_id: Any, r
 
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             connection.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                 (f"luma-listener-profiles:{scope_value}",),
@@ -1705,9 +1698,8 @@ def read_public_playlists(playlist_id: Any = "") -> list[dict[str, Any]] | dict[
     canonical_id = str(playlist_id or "").strip()[:80]
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             if canonical_id:
                 row = connection.execute(
                     """
@@ -1834,9 +1826,8 @@ def read_lifetime_profile_stats(profile_id: str) -> dict[str, list[dict[str, Any
         return None
     try:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             rows = connection.execute(
                 """
                 SELECT track.video_id, track.title, track.artist, track.album,
@@ -1933,9 +1924,8 @@ def write_public_playlist(profile_id: Any, payload: Any, owner_name: Any) -> dic
     safe_owner = re.sub(r"\s+", " ", str(owner_name or "Luma listener")).strip()[:60] or "Luma listener"
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 """
                 INSERT INTO luma_public_playlists (playlist_id, profile_id, owner_name, name, description, cover_url, tracks)
@@ -1996,9 +1986,8 @@ def delete_public_playlist(profile_id: Any, playlist_id: Any) -> bool:
         raise ValueError("A playlist is required.")
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             deleted = connection.execute(
                 "DELETE FROM luma_public_playlists WHERE playlist_id = %s AND profile_id = %s RETURNING playlist_id",
                 (target_id, canonical_id),
@@ -2028,9 +2017,8 @@ def listener_profile_owned_by_device(profile_id: Any, registration_ip: Any = "",
     device_id = canonical_registration_device_id(registration_device_id)
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 "SELECT registration_ip, registration_device_id FROM listening_profiles WHERE id = %s::uuid",
                 (canonical_id,),
@@ -2064,10 +2052,9 @@ def delete_listener_profile(profile_id: Any, registration_ip: Any = "", registra
     google_owns_profile = listener_profile_owned_by_google(canonical_id, google_sub)
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
         try:
-            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            with database_connection(DATABASE_URL) as connection:
                 connection.execute(
                     "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                     (f"luma-listener-profiles:{device_id or ip_value}",),
@@ -2142,9 +2129,8 @@ def ensure_database_profile_store() -> None:
     with _database_lock:
         if _database_ready:
             return
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             connection.execute(POSTGRES_SCHEMA_PATH.read_text(encoding="utf-8"))
             connection.execute(
                 """
@@ -2235,6 +2221,20 @@ def _listening_room_position(value: Any, track: dict[str, Any]) -> int:
     return position_ms
 
 
+def _listening_room_participant(
+    participant_id_value: Any,
+    display_name_value: Any,
+) -> tuple[str, str]:
+    participant_id = str(participant_id_value or "").strip()
+    if not LISTENING_ROOM_PARTICIPANT_ID.fullmatch(participant_id):
+        raise ValueError("This listener session is invalid. Reopen the invite link.")
+    display_name = "".join(
+        character for character in str(display_name_value or "Listener")
+        if character.isprintable() and character not in "\r\n\t"
+    ).strip()[:40] or "Listener"
+    return participant_id, display_name
+
+
 def _read_local_listening_rooms() -> list[dict[str, Any]]:
     try:
         if not LISTENING_ROOMS_PATH.exists():
@@ -2286,19 +2286,19 @@ def _db_room_snapshot(row: Any) -> dict[str, Any]:
 
 
 def _active_listening_room_participants(code: str) -> list[dict[str, Any]]:
-    cutoff_ms = int(time.time() * 1000) - 90_000
+    cutoff_ms = int(time.time() * 1000) - LISTENING_ROOM_ACTIVE_SECONDS * 1000
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             rows = connection.execute(
                 """SELECT participant_id, display_name, is_host,
                           (extract(epoch from last_seen) * 1000)::bigint
                    FROM luma_listening_room_participants
-                   WHERE room_code = %s AND last_seen > now() - interval '90 seconds'
-                   ORDER BY is_host DESC, joined_at ASC LIMIT 20""",
-                (code,),
+                   WHERE room_code = %s
+                     AND last_seen > now() - (%s * interval '1 second')
+                   ORDER BY is_host DESC, joined_at ASC LIMIT %s""",
+                (code, LISTENING_ROOM_ACTIVE_SECONDS, LISTENING_ROOM_MAX_PARTICIPANTS),
             ).fetchall()
         return [
             {
@@ -2330,7 +2330,7 @@ def _active_listening_room_participants(code: str) -> list[dict[str, Any]]:
                 "isHost": bool(item.get("isHost")),
                 "lastSeen": int(item.get("lastSeen") or 0),
             }
-            for item in active[:20]
+            for item in active[:LISTENING_ROOM_MAX_PARTICIPANTS]
         ]
 
 
@@ -2344,20 +2344,24 @@ def update_listening_room_participant(
 ) -> dict[str, Any]:
     if not LISTENING_ROOM_CODE.fullmatch(code):
         raise ListeningRoomError(404, "room_not_found", "This listening room was not found.")
-    participant_id = str(participant_id_value or "").strip()
-    if not LISTENING_ROOM_PARTICIPANT_ID.fullmatch(participant_id):
-        raise ValueError("This listener session is invalid. Reopen the invite link.")
-    display_name = "".join(
-        character for character in str(display_name_value or "Listener")
-        if character.isprintable() and character not in "\\r\\n\\t"
-    ).strip()[:40] or "Listener"
-    read_listening_room(code)
+    participant_id, display_name = _listening_room_participant(
+        participant_id_value,
+        display_name_value,
+    )
     now_ms = int(time.time() * 1000)
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
+            room = connection.execute(
+                """SELECT expires_at > now() FROM luma_listening_rooms
+                   WHERE room_code = %s FOR UPDATE""",
+                (code,),
+            ).fetchone()
+            if room is None:
+                raise ListeningRoomError(404, "room_not_found", "This listening room was not found.")
+            if not room[0]:
+                raise ListeningRoomError(410, "room_expired", "This listening room has expired.")
             if leave:
                 connection.execute(
                     "DELETE FROM luma_listening_room_participants WHERE room_code = %s AND participant_id = %s",
@@ -2366,14 +2370,17 @@ def update_listening_room_participant(
             else:
                 count = connection.execute(
                     """SELECT count(*) FROM luma_listening_room_participants
-                       WHERE room_code = %s AND last_seen > now() - interval '90 seconds'""",
-                    (code,),
+                       WHERE room_code = %s
+                         AND last_seen > now() - (%s * interval '1 second')""",
+                    (code, LISTENING_ROOM_ACTIVE_SECONDS),
                 ).fetchone()
-                existing = connection.execute(
-                    "SELECT 1 FROM luma_listening_room_participants WHERE room_code = %s AND participant_id = %s",
-                    (code, participant_id),
+                existing_active = connection.execute(
+                    """SELECT 1 FROM luma_listening_room_participants
+                       WHERE room_code = %s AND participant_id = %s
+                         AND last_seen > now() - (%s * interval '1 second')""",
+                    (code, participant_id, LISTENING_ROOM_ACTIVE_SECONDS),
                 ).fetchone()
-                if not existing and int(count[0] if count else 0) >= 20:
+                if not existing_active and int(count[0] if count else 0) >= LISTENING_ROOM_MAX_PARTICIPANTS:
                     raise ListeningRoomError(409, "room_full", "This listening room has reached its listener limit.")
                 connection.execute(
                     """INSERT INTO luma_listening_room_participants
@@ -2382,8 +2389,20 @@ def update_listening_room_participant(
                        ON CONFLICT (room_code, participant_id) DO UPDATE
                        SET display_name = EXCLUDED.display_name,
                            is_host = luma_listening_room_participants.is_host OR EXCLUDED.is_host,
+                           joined_at = CASE
+                               WHEN luma_listening_room_participants.last_seen
+                                    <= now() - (%s * interval '1 second')
+                               THEN now()
+                               ELSE luma_listening_room_participants.joined_at
+                           END,
                            last_seen = now()""",
-                    (code, participant_id, display_name, is_host),
+                    (
+                        code,
+                        participant_id,
+                        display_name,
+                        is_host,
+                        LISTENING_ROOM_ACTIVE_SECONDS,
+                    ),
                 )
             connection.commit()
     else:
@@ -2395,31 +2414,261 @@ def update_listening_room_participant(
             participants = room.get("participants", [])
             if not isinstance(participants, list):
                 participants = []
+            cutoff_ms = now_ms - LISTENING_ROOM_ACTIVE_SECONDS * 1000
+            active_count = sum(
+                1 for item in participants
+                if isinstance(item, dict) and int(item.get("lastSeen") or 0) > cutoff_ms
+            )
+            existing_active = any(
+                isinstance(item, dict)
+                and item.get("id") == participant_id
+                and int(item.get("lastSeen") or 0) > cutoff_ms
+                for item in participants
+            )
+            if not leave and not existing_active and active_count >= LISTENING_ROOM_MAX_PARTICIPANTS:
+                raise ListeningRoomError(409, "room_full", "This listening room has reached its listener limit.")
+            existing = next(
+                (item for item in participants if isinstance(item, dict) and item.get("id") == participant_id),
+                None,
+            )
             participants = [
                 item for item in participants
                 if isinstance(item, dict) and item.get("id") != participant_id
             ]
             if not leave:
-                active_count = sum(
-                    1 for item in room.get("participants", [])
-                    if isinstance(item, dict) and int(item.get("lastSeen") or 0) > now_ms - 90_000
-                )
-                if active_count >= 20 and not any(
-                    isinstance(item, dict) and item.get("id") == participant_id
-                    for item in room.get("participants", [])
-                ):
-                    raise ListeningRoomError(409, "room_full", "This listening room has reached its listener limit.")
                 participants.append({
                     "id": participant_id,
                     "name": display_name,
-                    "isHost": is_host or any(
-                        isinstance(item, dict) and item.get("id") == participant_id and item.get("isHost")
-                        for item in room.get("participants", [])
+                    "isHost": is_host or bool(existing and existing.get("isHost")),
+                    "joinedAt": (
+                        int(existing.get("joinedAt") or now_ms)
+                        if existing and int(existing.get("lastSeen") or 0) > cutoff_ms
+                        else now_ms
                     ),
-                    "joinedAt": now_ms,
                     "lastSeen": now_ms,
                 })
             room["participants"] = participants
+            _write_local_listening_rooms(records)
+    return read_listening_room(code)
+
+
+def _listening_room_track_requests(code: str) -> list[dict[str, Any]]:
+    if DATABASE_URL:
+        ensure_database_profile_store()
+        with database_connection(DATABASE_URL) as connection:
+            rows = connection.execute(
+                """SELECT request_id, requester_id, requester_name, track::text, status,
+                          (extract(epoch from created_at) * 1000)::bigint
+                   FROM luma_listening_room_track_requests
+                   WHERE room_code = %s
+                   ORDER BY (status = 'pending') DESC, created_at DESC
+                   LIMIT 30""",
+                (code,),
+            ).fetchall()
+        requests = []
+        for row in rows:
+            track = row[3]
+            if isinstance(track, str):
+                track = json.loads(track)
+            if not isinstance(track, dict):
+                continue
+            requests.append({
+                "id": str(row[0]),
+                "requesterId": str(row[1]),
+                "requesterName": str(row[2]),
+                "track": track,
+                "status": str(row[4]),
+                "createdAt": int(row[5]),
+            })
+        return requests
+
+    with _listening_room_lock:
+        room = next(
+            (item for item in _read_local_listening_rooms() if item.get("code") == code),
+            None,
+        )
+        raw_requests = room.get("requests", []) if isinstance(room, dict) else []
+        if not isinstance(raw_requests, list):
+            return []
+        requests = [item for item in raw_requests if isinstance(item, dict)]
+        requests.sort(
+            key=lambda item: (
+                item.get("status") != "pending",
+                -int(item.get("createdAt") or 0),
+            )
+        )
+        return requests[:30]
+
+
+def create_listening_room_track_request(
+    code: str,
+    track_value: Any,
+    participant_id_value: Any,
+    display_name_value: Any,
+) -> dict[str, Any]:
+    if not LISTENING_ROOM_CODE.fullmatch(code):
+        raise ListeningRoomError(404, "room_not_found", "This listening room was not found.")
+    track = normalize_listening_room_track(track_value)
+    if not VIDEO_ID.fullmatch(track["id"]):
+        raise ValueError("Choose a song from the playable Luma catalog.")
+    participant_id, display_name = _listening_room_participant(
+        participant_id_value,
+        display_name_value,
+    )
+    request_id = str(uuid.uuid4())
+    created_at_ms = int(time.time() * 1000)
+
+    if DATABASE_URL:
+        ensure_database_profile_store()
+        with database_connection(DATABASE_URL) as connection:
+            room = connection.execute(
+                "SELECT expires_at > now() FROM luma_listening_rooms WHERE room_code = %s FOR UPDATE",
+                (code,),
+            ).fetchone()
+            if room is None:
+                raise ListeningRoomError(404, "room_not_found", "This listening room was not found.")
+            if not room[0]:
+                raise ListeningRoomError(410, "room_expired", "This listening room has expired.")
+            participant = connection.execute(
+                """SELECT is_host FROM luma_listening_room_participants
+                   WHERE room_code = %s AND participant_id = %s
+                     AND last_seen > now() - (%s * interval '1 second') FOR UPDATE""",
+                (code, participant_id, LISTENING_ROOM_ACTIVE_SECONDS),
+            ).fetchone()
+            if participant is None:
+                raise ListeningRoomError(403, "room_member_required", "Join the room before requesting a song.")
+            duplicate = connection.execute(
+                """SELECT 1 FROM luma_listening_room_track_requests
+                   WHERE room_code = %s AND requester_id = %s AND track->>'id' = %s AND status = 'pending'""",
+                (code, participant_id, track["id"]),
+            ).fetchone()
+            if duplicate:
+                raise ListeningRoomError(409, "request_exists", "You already have this song pending.")
+            counts = connection.execute(
+                """SELECT count(*), count(*) FILTER (WHERE requester_id = %s)
+                   FROM luma_listening_room_track_requests
+                   WHERE room_code = %s AND status = 'pending'""",
+                (participant_id, code),
+            ).fetchone()
+            if int(counts[0] or 0) >= 20 or int(counts[1] or 0) >= 3:
+                raise ListeningRoomError(429, "request_limit", "The room has reached its pending song request limit.")
+            connection.execute(
+                """INSERT INTO luma_listening_room_track_requests
+                   (request_id, room_code, requester_id, requester_name, track, status, created_at, updated_at)
+                   VALUES (%s, %s, %s, %s, %s::jsonb, 'pending', now(), now())""",
+                (request_id, code, participant_id, display_name, json.dumps(track, ensure_ascii=False)),
+            )
+            connection.commit()
+    else:
+        with _listening_room_lock:
+            records = _read_local_listening_rooms()
+            room = next((item for item in records if item.get("code") == code), None)
+            now_ms = int(time.time() * 1000)
+            if not room:
+                raise ListeningRoomError(404, "room_not_found", "This listening room was not found.")
+            if int(room.get("expiresAt") or 0) <= now_ms:
+                raise ListeningRoomError(410, "room_expired", "This listening room has expired.")
+            participants = room.get("participants", [])
+            participant = next((
+                item for item in participants
+                if isinstance(item, dict)
+                and item.get("id") == participant_id
+                and int(item.get("lastSeen") or 0) > now_ms - LISTENING_ROOM_ACTIVE_SECONDS * 1000
+            ), None) if isinstance(participants, list) else None
+            if participant is None:
+                raise ListeningRoomError(403, "room_member_required", "Join the room before requesting a song.")
+            requests = room.get("requests", [])
+            if not isinstance(requests, list):
+                requests = []
+            pending = [item for item in requests if isinstance(item, dict) and item.get("status") == "pending"]
+            if any(
+                item.get("requesterId") == participant_id
+                and isinstance(item.get("track"), dict)
+                and item["track"].get("id") == track["id"]
+                for item in pending
+            ):
+                raise ListeningRoomError(409, "request_exists", "You already have this song pending.")
+            if len(pending) >= 20 or sum(item.get("requesterId") == participant_id for item in pending) >= 3:
+                raise ListeningRoomError(429, "request_limit", "The room has reached its pending song request limit.")
+            requests.append({
+                "id": request_id,
+                "requesterId": participant_id,
+                "requesterName": str(participant.get("name") or display_name),
+                "track": track,
+                "status": "pending",
+                "createdAt": created_at_ms,
+            })
+            room["requests"] = requests[-100:]
+            _write_local_listening_rooms(records)
+    return read_listening_room(code)
+
+
+def resolve_listening_room_track_request(
+    code: str,
+    request_id_value: Any,
+    host_token: str,
+    action_value: Any,
+) -> dict[str, Any]:
+    if not LISTENING_ROOM_CODE.fullmatch(code):
+        raise ListeningRoomError(404, "room_not_found", "This listening room was not found.")
+    try:
+        request_id = str(uuid.UUID(str(request_id_value)))
+    except (ValueError, AttributeError):
+        raise ListeningRoomError(404, "request_not_found", "This song request was not found.") from None
+    action = str(action_value or "")
+    status = {"play_now": "played", "play_next": "queued", "reject": "rejected"}.get(action)
+    if status is None:
+        raise ValueError("Choose whether to play, queue, or reject this song request.")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{40,64}", host_token):
+        raise ListeningRoomError(403, "room_host_required", "Only the room host can review song requests.")
+    token_hash = hashlib.sha256(host_token.encode("ascii")).hexdigest()
+
+    if DATABASE_URL:
+        ensure_database_profile_store()
+        with database_connection(DATABASE_URL) as connection:
+            room = connection.execute(
+                """SELECT host_token_hash, expires_at > now() FROM luma_listening_rooms
+                   WHERE room_code = %s FOR UPDATE""",
+                (code,),
+            ).fetchone()
+            if room is None:
+                raise ListeningRoomError(404, "room_not_found", "This listening room was not found.")
+            if not room[1]:
+                raise ListeningRoomError(410, "room_expired", "This listening room has expired.")
+            if not secrets.compare_digest(str(room[0]), token_hash):
+                raise ListeningRoomError(403, "room_host_required", "Only the room host can review song requests.")
+            updated = connection.execute(
+                """UPDATE luma_listening_room_track_requests
+                   SET status = %s, updated_at = now()
+                   WHERE room_code = %s AND request_id = %s AND status = 'pending'
+                   RETURNING request_id""",
+                (status, code, request_id),
+            ).fetchone()
+            if updated is None:
+                raise ListeningRoomError(409, "request_resolved", "This song request was already handled.")
+            connection.commit()
+    else:
+        with _listening_room_lock:
+            records = _read_local_listening_rooms()
+            room = next((item for item in records if item.get("code") == code), None)
+            now_ms = int(time.time() * 1000)
+            if not room:
+                raise ListeningRoomError(404, "room_not_found", "This listening room was not found.")
+            if int(room.get("expiresAt") or 0) <= now_ms:
+                raise ListeningRoomError(410, "room_expired", "This listening room has expired.")
+            saved_hash = str(room.get("hostTokenHash") or "")
+            if not secrets.compare_digest(saved_hash, token_hash):
+                raise ListeningRoomError(403, "room_host_required", "Only the room host can review song requests.")
+            requests = room.get("requests", [])
+            request = next((
+                item for item in requests
+                if isinstance(item, dict) and item.get("id") == request_id
+                and item.get("status") == "pending"
+            ), None) if isinstance(requests, list) else None
+            if request is None:
+                raise ListeningRoomError(409, "request_resolved", "This song request was already handled.")
+            request["status"] = status
+            request["updatedAt"] = now_ms
             _write_local_listening_rooms(records)
     return read_listening_room(code)
 
@@ -2429,7 +2678,13 @@ def create_listening_room(
     position_value: Any,
     is_playing_value: Any,
     duration_minutes_value: Any = None,
+    participant_id_value: Any = None,
+    display_name_value: Any = None,
 ) -> tuple[dict[str, Any], str]:
+    participant_id, display_name = _listening_room_participant(
+        participant_id_value,
+        display_name_value,
+    )
     track = normalize_listening_room_track(track_value)
     position_ms = _listening_room_position(position_value, track)
     is_playing = is_playing_value is True
@@ -2447,9 +2702,8 @@ def create_listening_room(
     host_token_hash = hashlib.sha256(host_token.encode("ascii")).hexdigest()
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             connection.execute("DELETE FROM luma_listening_rooms WHERE expires_at <= now()")
             connection.execute(
                 """INSERT INTO luma_listening_rooms
@@ -2459,6 +2713,12 @@ def create_listening_room(
                     code, host_token_hash, track["id"], json.dumps(track, ensure_ascii=False),
                     position_ms, is_playing, now_seconds, expires_at_seconds,
                 ),
+            )
+            connection.execute(
+                """INSERT INTO luma_listening_room_participants
+                   (room_code, participant_id, display_name, is_host, joined_at, last_seen)
+                   VALUES (%s, %s, %s, true, now(), now())""",
+                (code, participant_id, display_name),
             )
             connection.commit()
     else:
@@ -2476,6 +2736,13 @@ def create_listening_room(
                 "isPlaying": is_playing,
                 "updatedAt": updated_at_ms,
                 "expiresAt": expires_at_seconds * 1000,
+                "participants": [{
+                    "id": participant_id,
+                    "name": display_name,
+                    "isHost": True,
+                    "joinedAt": updated_at_ms,
+                    "lastSeen": updated_at_ms,
+                }],
             })
             _write_local_listening_rooms(records[-1000:])
     snapshot = {
@@ -2486,6 +2753,13 @@ def create_listening_room(
         "isPlaying": is_playing,
         "updatedAt": updated_at_ms,
         "expiresAt": expires_at_seconds * 1000,
+        "participants": [{
+            "id": participant_id,
+            "name": display_name,
+            "isHost": True,
+            "lastSeen": updated_at_ms,
+        }],
+        "requests": [],
     }
     return snapshot, host_token
 
@@ -2495,9 +2769,8 @@ def read_listening_room(code: str) -> dict[str, Any]:
         raise ListeningRoomError(404, "room_not_found", "This listening link is invalid or expired.")
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 """SELECT room_code, host_token_hash, track_id, track, position_ms, is_playing,
                           (extract(epoch from updated_at) * 1000)::bigint,
@@ -2512,8 +2785,9 @@ def read_listening_room(code: str) -> dict[str, Any]:
                 connection.execute("DELETE FROM luma_listening_rooms WHERE room_code = %s", (code,))
                 connection.commit()
                 raise ListeningRoomError(410, "room_expired", "This listening link has expired.")
-            snapshot["participants"] = _active_listening_room_participants(code)
-            return snapshot
+        snapshot["participants"] = _active_listening_room_participants(code)
+        snapshot["requests"] = _listening_room_track_requests(code)
+        return snapshot
     with _listening_room_lock:
         records = _read_local_listening_rooms()
         room = next((item for item in records if item.get("code") == code), None)
@@ -2527,6 +2801,7 @@ def read_listening_room(code: str) -> dict[str, Any]:
             for key in ("code", "trackId", "track", "positionMs", "isPlaying", "updatedAt", "expiresAt")
         }
         snapshot["participants"] = _active_listening_room_participants(code)
+        snapshot["requests"] = _listening_room_track_requests(code)
         return snapshot
 
 
@@ -2548,9 +2823,8 @@ def update_listening_room(
     now_ms = int(time.time() * 1000)
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 """SELECT host_token_hash, (extract(epoch from expires_at) * 1000)::bigint
                    FROM luma_listening_rooms WHERE room_code = %s""",
@@ -2573,8 +2847,9 @@ def update_listening_room(
             ).fetchone()
             connection.commit()
             snapshot = _db_room_snapshot(updated)
-            snapshot["participants"] = _active_listening_room_participants(code)
-            return snapshot
+        snapshot["participants"] = _active_listening_room_participants(code)
+        snapshot["requests"] = _listening_room_track_requests(code)
+        return snapshot
     with _listening_room_lock:
         records = _read_local_listening_rooms()
         room = next((item for item in records if item.get("code") == code), None)
@@ -2596,6 +2871,7 @@ def update_listening_room(
             for key in ("code", "trackId", "track", "positionMs", "isPlaying", "updatedAt", "expiresAt")
         }
         snapshot["participants"] = _active_listening_room_participants(code)
+        snapshot["requests"] = _listening_room_track_requests(code)
         return snapshot
 
 
@@ -2607,9 +2883,8 @@ def close_listening_room(code: str, host_token: str) -> None:
     token_hash = hashlib.sha256(host_token.encode("ascii")).hexdigest()
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 "SELECT host_token_hash FROM luma_listening_rooms WHERE room_code = %s",
                 (code,),
@@ -6378,9 +6653,8 @@ def read_report_access_state() -> dict[str, Any]:
     value: Any = {}
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 "SELECT setting_value FROM luma_system_settings WHERE setting_key = 'report_access'"
             ).fetchone()
@@ -6405,9 +6679,8 @@ def write_report_access_state(state: dict[str, Any]) -> None:
     with _maintenance_lock:
         if DATABASE_URL:
             ensure_database_profile_store()
-            import psycopg
 
-            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            with database_connection(DATABASE_URL) as connection:
                 connection.execute(
                     """INSERT INTO luma_system_settings (setting_key, setting_value, updated_at)
                        VALUES ('report_access', %s::jsonb, now())
@@ -6483,9 +6756,8 @@ def read_maintenance_state() -> dict[str, Any]:
     value: Any = {}
     if DATABASE_URL:
         ensure_database_profile_store()
-        import psycopg
 
-        with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+        with database_connection(DATABASE_URL) as connection:
             row = connection.execute(
                 "SELECT setting_value FROM luma_system_settings WHERE setting_key = 'maintenance'"
             ).fetchone()
@@ -6537,9 +6809,8 @@ def write_maintenance_state(enabled: bool, message: Any) -> dict[str, Any]:
         }
         if DATABASE_URL:
             ensure_database_profile_store()
-            import psycopg
 
-            with psycopg.connect(DATABASE_URL, connect_timeout=5) as connection:
+            with database_connection(DATABASE_URL) as connection:
                 connection.execute(
                     """INSERT INTO luma_system_settings (setting_key, setting_value, updated_at)
                        VALUES ('maintenance', %s::jsonb, now())
@@ -6670,10 +6941,13 @@ class LumaHandler(BaseHTTPRequestHandler):
         room_state_match = LISTENING_ROOM_STATE.fullmatch(parsed.path)
         is_room_create = parsed.path == "/listen-together/sessions"
         room_participants_match = LISTENING_ROOM_PARTICIPANTS.fullmatch(parsed.path)
+        room_track_requests_match = LISTENING_ROOM_TRACK_REQUESTS.fullmatch(parsed.path)
+        room_track_request_action_match = LISTENING_ROOM_TRACK_REQUEST_ACTION.fullmatch(parsed.path)
+        is_room_request_write = bool(room_track_requests_match or room_track_request_action_match)
         max_request_bytes = (
             REPORT_MAX_REQUEST_BYTES
             if parsed.path in {"/reports", "/reports/admin", "/reports/updates/read"}
-            else 16 * 1024 if parsed.path == "/playlists/import" or is_room_create or room_state_match or room_participants_match
+            else 16 * 1024 if parsed.path == "/playlists/import" or is_room_create or room_state_match or room_participants_match or is_room_request_write
             else PROFILE_MAX_BYTES
         )
         if content_length <= 0 or content_length > max_request_bytes:
@@ -6690,7 +6964,7 @@ class LumaHandler(BaseHTTPRequestHandler):
         if not origin_allowed(origin):
             self.send_json(403, {"error": "Origin not allowed."})
             return
-        if parsed.path not in {"/auth/google", "/profile", "/profiles", "/public-playlists", "/playlists/import", "/recommend", "/reports", "/reports/admin", "/reports/updates/read", "/system/maintenance"} and not is_room_create and not room_state_match and not room_participants_match:
+        if parsed.path not in {"/auth/google", "/profile", "/profiles", "/public-playlists", "/playlists/import", "/recommend", "/reports", "/reports/admin", "/reports/updates/read", "/system/maintenance"} and not is_room_create and not room_state_match and not room_participants_match and not is_room_request_write:
             self.send_json(404, {"error": "Not found."})
             return
         query = urllib.parse.parse_qs(parsed.query)
@@ -6701,6 +6975,7 @@ class LumaHandler(BaseHTTPRequestHandler):
             else GOOGLE_AUTH_MAX_REQUESTS_PER_MINUTE if parsed.path == "/auth/google"
             else PLAYLIST_IMPORT_MAX_REQUESTS_PER_MINUTE if parsed.path == "/playlists/import"
             else 30 if parsed.path == "/reports/admin"
+            else 45 if is_room_request_write
             else 90 if is_room_create or room_state_match or room_participants_match
             else MAX_REQUESTS_PER_MINUTE
         )
@@ -6726,16 +7001,9 @@ class LumaHandler(BaseHTTPRequestHandler):
                     payload.get("positionMs"),
                     payload.get("isPlaying"),
                     payload.get("durationMinutes"),
+                    payload.get("participantId"),
+                    payload.get("displayName"),
                 )
-                if payload.get("participantId"):
-                    snapshot = update_listening_room_participant(
-                        str(snapshot["code"]),
-                        payload.get("participantId"),
-                        payload.get("displayName"),
-                        is_host=True,
-                    )
-                else:
-                    snapshot["participants"] = []
                 self.send_json(201, {**snapshot, "hostToken": host_token})
                 return
             if room_state_match:
@@ -6754,6 +7022,24 @@ class LumaHandler(BaseHTTPRequestHandler):
                     payload.get("participantId"),
                     payload.get("displayName"),
                     leave=payload.get("leave") is True,
+                )
+                self.send_json(200, snapshot)
+                return
+            if room_track_requests_match:
+                snapshot = create_listening_room_track_request(
+                    room_track_requests_match.group(1),
+                    payload.get("track"),
+                    payload.get("participantId"),
+                    payload.get("displayName"),
+                )
+                self.send_json(201, snapshot)
+                return
+            if room_track_request_action_match:
+                snapshot = resolve_listening_room_track_request(
+                    room_track_request_action_match.group(1),
+                    room_track_request_action_match.group(2),
+                    self.headers.get("X-Luma-Room-Host") or "",
+                    payload.get("action"),
                 )
                 self.send_json(200, snapshot)
                 return
@@ -7003,7 +7289,7 @@ class LumaHandler(BaseHTTPRequestHandler):
         except OSError:
             self.send_json(503, {"error": "The profile store is unavailable."})
         except Exception as error:
-            if is_room_create or room_state_match:
+            if is_room_create or room_state_match or room_participants_match or is_room_request_write:
                 print(f"[luma-audio] listening room write failed: {type(error).__name__}: {error}", flush=True)
                 self.send_json(503, {"error": "The listening room service is temporarily unavailable."})
                 return
@@ -7422,6 +7708,8 @@ class LumaHandler(BaseHTTPRequestHandler):
                 self.download_audio(video_id)
                 return
             self.send_json(404, {"error": "Not found."})
+        except DatabasePoolBusy as error:
+            self.send_json(503, {"error": str(error)})
         except SpotifyCatalogError as error:
             self.send_json(error.status, {"error": str(error), "code": error.code})
         except ListeningRoomError as error:

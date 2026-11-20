@@ -36,6 +36,7 @@ type RouteContext = { params: Promise<{ path: string[] }> };
 
 const REPORT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const LISTENING_ROOM_CODE_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
+const LISTENING_ROOM_REQUEST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function json(status: number, error: string) {
   return Response.json({ error }, { status, headers: { "Cache-Control": "no-store" } });
@@ -52,10 +53,13 @@ async function forward(request: NextRequest, context: RouteContext) {
   const isRoomCreate = path.length === 2 && path[0] === "listen-together" && path[1] === "sessions" && request.method === "POST";
   const isRoomReadOrClose = path.length === 3 && path[0] === "listen-together" && path[1] === "sessions" && LISTENING_ROOM_CODE_PATTERN.test(path[2]) && ["GET", "DELETE"].includes(request.method);
   const isRoomState = path.length === 4 && path[0] === "listen-together" && path[1] === "sessions" && LISTENING_ROOM_CODE_PATTERN.test(path[2]) && path[3] === "state" && request.method === "POST";
+  const isRoomParticipants = path.length === 4 && path[0] === "listen-together" && path[1] === "sessions" && LISTENING_ROOM_CODE_PATTERN.test(path[2]) && path[3] === "participants" && request.method === "POST";
+  const isRoomTrackRequest = path.length === 4 && path[0] === "listen-together" && path[1] === "sessions" && LISTENING_ROOM_CODE_PATTERN.test(path[2]) && path[3] === "requests" && request.method === "POST";
+  const isRoomTrackRequestAction = path.length === 5 && path[0] === "listen-together" && path[1] === "sessions" && LISTENING_ROOM_CODE_PATTERN.test(path[2]) && path[3] === "requests" && LISTENING_ROOM_REQUEST_ID_PATTERN.test(path[4]) && request.method === "POST";
   const isSystemAction = path.length === 2 && path[0] === "system" &&
     ((path[1] === "status" && ["GET", "HEAD"].includes(request.method)) ||
       (path[1] === "maintenance" && request.method === "POST"));
-  if (!isBaseEndpoint && !isPlaylistImport && !isReportDetail && !isReportAdminAction && !isReportUpdates && !isReportUpdatesRead && !isRoomCreate && !isRoomReadOrClose && !isRoomState && !isSystemAction) {
+  if (!isBaseEndpoint && !isPlaylistImport && !isReportDetail && !isReportAdminAction && !isReportUpdates && !isReportUpdatesRead && !isRoomCreate && !isRoomReadOrClose && !isRoomState && !isRoomParticipants && !isRoomTrackRequest && !isRoomTrackRequestAction && !isSystemAction) {
     return json(404, "Luma endpoint not found.");
   }
   if (path[0] === "reports" && !["GET", "HEAD", "POST"].includes(request.method)) {
