@@ -12,7 +12,7 @@ Future<Color?> extractArtworkAccent(ImageProvider<Object> provider) async {
   var bestScore = -1.0;
   for (final swatch in palette.paletteColors) {
     final hsl = HSLColor.fromColor(swatch.color);
-    if (hsl.lightness < .16 || hsl.lightness > .90 || hsl.saturation < .25) {
+    if (hsl.lightness < .12 || hsl.lightness > .92 || hsl.saturation < .30) {
       continue;
     }
     final score = hsl.saturation * math.sqrt(swatch.population.toDouble());
@@ -24,5 +24,8 @@ Future<Color?> extractArtworkAccent(ImageProvider<Object> provider) async {
   if (best == null) return null;
 
   final hsl = HSLColor.fromColor(best.color);
-  return hsl.withLightness(hsl.lightness.clamp(.58, .70).toDouble()).toColor();
+  return hsl
+      .withSaturation(hsl.saturation.clamp(.48, .88).toDouble())
+      .withLightness(hsl.lightness.clamp(.42, .70).toDouble())
+      .toColor();
 }

@@ -291,11 +291,19 @@ class AccountRepository {
     final isParticipants = RegExp(
       r'^/listen-together/sessions/[A-Za-z0-9_-]{16,64}/participants$',
     ).hasMatch(path);
+    final isTrackRequests = RegExp(
+      r'^/listen-together/sessions/[A-Za-z0-9_-]{16,64}/requests$',
+    ).hasMatch(path);
+    final isTrackRequestAction = RegExp(
+      r'^/listen-together/sessions/[A-Za-z0-9_-]{16,64}/requests/[0-9a-fA-F-]{36}$',
+    ).hasMatch(path);
     final allowed =
         isCreate ||
         isRoom && (method == 'GET' || method == 'DELETE') ||
         isState && method == 'POST' ||
-        isParticipants && method == 'POST';
+        isParticipants && method == 'POST' ||
+        isTrackRequests && method == 'POST' ||
+        isTrackRequestAction && method == 'POST';
     if (!allowed) {
       throw ArgumentError.value(
         path,

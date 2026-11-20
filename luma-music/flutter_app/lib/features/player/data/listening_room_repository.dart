@@ -6,6 +6,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import '../../../core/models/track.dart';
 import '../../account/data/account_repository.dart';
 import '../domain/listening_room.dart';
+import '../domain/listening_room_track_policy.dart';
 
 typedef ListeningRoomInvite = ({
   String code,
@@ -30,8 +31,10 @@ class ListeningRoomRepository {
     required int durationMinutes,
     required String displayName,
   }) async {
-    if (track.isLocal) {
-      throw ArgumentError('Listening rooms can only share online Luma tracks.');
+    if (!ListeningRoomTrackPolicy.canShare(track)) {
+      throw ArgumentError(
+        'Listening rooms require an online Luma track or a matching Luma download.',
+      );
     }
     final response = await _account.listeningRoomRequest(
       method: 'POST',
@@ -88,6 +91,40 @@ class ListeningRoomRepository {
 
   Future<void> leave({required String code}) async {
     await _updateParticipant(code: code, displayName: 'Listener', leave: true);
+  }
+
+  Future<ListeningRoomSnapshot> requestTrack({
+    required String code,
+    required Track track,
+    required String displayName,
+  }) async => ListeningRoomSnapshot.fromJson(
+    await _account.listeningRoomRequest(
+      method: 'POST',
+      path: '/listen-together/sessions/$code/requests',
+      body: {
+        'participantId': await _participantId(),
+        'displayName': _cleanDisplayName(displayName),
+        'track': _shareableTrack(track),
+      },
+    ),
+  );
+
+  Future<ListeningRoomSnapshot> resolveTrackRequest({
+    required String code,
+    required String requestId,
+    required ListeningRoomRequestAction action,
+  }) async {
+    final hostToken = await _secureStorage.read(key: '$_hostSecretPrefix$code');
+    if (hostToken == null || hostToken.isEmpty) {
+      throw StateError('Only this room’s host can review song requests.');
+    }
+    final response = await _account.listeningRoomRequest(
+      method: 'POST',
+      path: '/listen-together/sessions/$code/requests/$requestId',
+      headers: {'X-Luma-Room-Host': hostToken},
+      body: {'action': action.wireValue},
+    );
+    return ListeningRoomSnapshot.fromJson(response);
   }
 
   Future<ListeningRoomSnapshot> _updateParticipant({
@@ -171,16 +208,19 @@ class ListeningRoomRepository {
   static String inviteLink(String code) =>
       Uri(scheme: 'luma', host: 'listen', pathSegments: [code]).toString();
 
-  Map<String, dynamic> _shareableTrack(Track track) => {
-    'id': track.id,
-    'title': track.title,
-    'artist': track.artist,
-    'album': track.album,
-    'albumId': track.albumId,
-    'cover': track.cover,
-    'source': track.source,
-    'durationSeconds': track.durationSeconds,
-    'year': track.year,
-    'genre': track.genre,
-  };
+  Map<String, dynamic> _shareableTrack(Track track) {
+    final roomTrack = ListeningRoomTrackPolicy.asRoomTrack(track);
+    return {
+      'id': roomTrack.id,
+      'title': roomTrack.title,
+      'artist': roomTrack.artist,
+      'album': roomTrack.album,
+      'albumId': roomTrack.albumId,
+      'cover': roomTrack.cover,
+      'source': roomTrack.source,
+      'durationSeconds': roomTrack.durationSeconds,
+      'year': roomTrack.year,
+      'genre': roomTrack.genre,
+    };
+  }
 }

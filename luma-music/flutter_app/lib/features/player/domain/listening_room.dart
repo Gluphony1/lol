@@ -27,6 +27,56 @@ class ListeningRoomParticipant {
       );
 }
 
+enum ListeningRoomRequestStatus { pending, queued, played, rejected }
+
+enum ListeningRoomRequestAction {
+  playNow('play_now'),
+  playNext('play_next'),
+  reject('reject');
+
+  const ListeningRoomRequestAction(this.wireValue);
+
+  final String wireValue;
+}
+
+@immutable
+class ListeningRoomTrackRequest {
+  const ListeningRoomTrackRequest({
+    required this.id,
+    required this.track,
+    required this.requesterId,
+    required this.requesterName,
+    required this.status,
+    required this.createdAtMs,
+  });
+
+  final String id;
+  final Track track;
+  final String requesterId;
+  final String requesterName;
+  final ListeningRoomRequestStatus status;
+  final int createdAtMs;
+
+  bool get isPending => status == ListeningRoomRequestStatus.pending;
+
+  factory ListeningRoomTrackRequest.fromJson(Map<String, dynamic> json) {
+    final rawStatus = '${json['status'] ?? 'pending'}';
+    return ListeningRoomTrackRequest(
+      id: '${json['id'] ?? ''}',
+      track: Track.fromJson(Map<String, dynamic>.from(json['track'] as Map)),
+      requesterId: '${json['requesterId'] ?? ''}',
+      requesterName: '${json['requesterName'] ?? 'Listener'}',
+      status: ListeningRoomRequestStatus.values.firstWhere(
+        (value) => value.name == rawStatus,
+        orElse: () => ListeningRoomRequestStatus.pending,
+      ),
+      createdAtMs: json['createdAt'] is num
+          ? (json['createdAt'] as num).toInt()
+          : int.tryParse('${json['createdAt']}') ?? 0,
+    );
+  }
+}
+
 @immutable
 class ListeningRoomSnapshot {
   const ListeningRoomSnapshot({
@@ -38,6 +88,7 @@ class ListeningRoomSnapshot {
     required this.updatedAtMs,
     required this.expiresAtMs,
     this.participants = const [],
+    this.requests = const [],
   });
 
   final String code;
@@ -48,6 +99,7 @@ class ListeningRoomSnapshot {
   final int updatedAtMs;
   final int expiresAtMs;
   final List<ListeningRoomParticipant> participants;
+  final List<ListeningRoomTrackRequest> requests;
 
   factory ListeningRoomSnapshot.fromJson(Map<String, dynamic> json) {
     final track = Track.fromJson(
@@ -71,6 +123,16 @@ class ListeningRoomSnapshot {
                 .map(
                   (participant) => ListeningRoomParticipant.fromJson(
                     Map<String, dynamic>.from(participant),
+                  ),
+                )
+                .toList(growable: false)
+          : const [],
+      requests: json['requests'] is List
+          ? (json['requests'] as List)
+                .whereType<Map>()
+                .map(
+                  (request) => ListeningRoomTrackRequest.fromJson(
+                    Map<String, dynamic>.from(request),
                   ),
                 )
                 .toList(growable: false)

@@ -458,7 +458,7 @@ class _QueueSheetState extends State<QueueSheet> {
                               final track = upcoming[index];
                               final queueIndex = upcomingStart + index;
                               return _UpcomingTrackTile(
-                                key: ValueKey('queue-${track.id}'),
+                                key: ValueKey('row-${track.id}'),
                                 track: track,
                                 position: index + 1,
                                 onPlay: () => _play(track),

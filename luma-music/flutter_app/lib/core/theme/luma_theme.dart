@@ -10,6 +10,15 @@ abstract final class LumaColors {
   static const ink = Color(0xFFFAFAFA);
   static const muted = Color(0xFFA1A1AA);
   static const lime = Color(0xFFD2FF3A);
+
+  /// Picks whichever neutral foreground has the strongest contrast on [accent].
+  static Color onAccent(Color accent) {
+    final luminance = accent.computeLuminance();
+    final darkContrast = (luminance + .05) / .05;
+    final lightContrast = 1.05 / (luminance + .05);
+    return darkContrast >= lightContrast ? background : ink;
+  }
+
   static const profilePalette = <Color>[
     Color(0xFF6F66DF),
     Color(0xFFBC5D3F),
@@ -158,6 +167,8 @@ class LumaTokens extends ThemeExtension<LumaTokens> {
 }
 
 abstract final class LumaRadii {
+  static const artwork = 8.0;
+  static const playlistRow = 6.0;
   static const control = 12.0;
   static const card = 16.0;
   static const playerControl = 18.0;
@@ -166,7 +177,7 @@ abstract final class LumaRadii {
   static const playbackCircle = 34.0;
   static const playbackSquircle = 22.0;
   static const playbackMorphSquircle = 20.0;
-  static const playbackMorphCircle = 999.0;
+  static const playbackMorphCircle = 32.0;
 }
 
 abstract final class LumaShapes {
@@ -203,9 +214,17 @@ abstract final class LumaLayout {
 }
 
 abstract final class LumaEffects {
+  static const artworkShadowBlur = 10.0;
+  static const artworkShadowOpacity = .36;
+  static const genrePreviewAccentOpacity = .14;
+  static const genrePreviewSurfaceOpacity = .96;
   static const djGlowBlur = 18.0;
   static const djGlowOpacity = .18;
   static const playerGlowRadius = .72;
+  static const coverEqualizerScrimOpacity = .56;
+  static const coverEqualizerBarWidth = 2.6;
+  static const coverEqualizerBarGap = 2.5;
+  static const coverEqualizerBarHeight = 18.0;
 }
 
 abstract final class LumaTheme {
@@ -218,9 +237,9 @@ abstract final class LumaTheme {
     contentMuted: LumaColors.muted,
     playbackAccent: LumaColors.lime,
     ambientArtworkOpacity: .2,
-    ambientBlurSigma: 46,
-    ambientArtworkScale: 2.3,
-    ambientArtworkSize: 420,
+    ambientBlurSigma: 24,
+    ambientArtworkScale: 1.8,
+    ambientArtworkSize: 300,
     ambientScrimTopOpacity: .84,
     ambientScrimBottomOpacity: .96,
     playerGlowOpacity: .12,
@@ -261,8 +280,8 @@ abstract final class LumaTheme {
           color: LumaColors.ink,
           fontSize: 32,
           height: 1.04,
-          fontWeight: FontWeight.w800,
-          letterSpacing: -1.1,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -.4,
         ),
         headlineSmall: TextStyle(
           fontFamily: 'LumaSans',
@@ -270,7 +289,7 @@ abstract final class LumaTheme {
           fontSize: 22,
           height: 1.12,
           fontWeight: FontWeight.w700,
-          letterSpacing: -.4,
+          letterSpacing: -.2,
         ),
         titleLarge: TextStyle(
           fontFamily: 'LumaSans',
@@ -284,7 +303,7 @@ abstract final class LumaTheme {
           color: LumaColors.ink,
           fontSize: 16,
           height: 1.2,
-          fontWeight: FontWeight.w600,
+          fontWeight: FontWeight.w500,
         ),
         bodyMedium: TextStyle(
           fontFamily: 'LumaSans',
@@ -305,7 +324,7 @@ abstract final class LumaTheme {
           color: LumaColors.ink,
           fontSize: 13,
           height: 1.2,
-          fontWeight: FontWeight.w600,
+          fontWeight: FontWeight.w500,
         ),
         labelSmall: TextStyle(
           fontFamily: 'LumaSans',
@@ -399,7 +418,7 @@ abstract final class LumaTheme {
           textStyle: const TextStyle(
             fontFamily: 'LumaSans',
             fontSize: 13,
-            fontWeight: FontWeight.w600,
+            fontWeight: FontWeight.w500,
           ),
         ),
       ),
@@ -409,7 +428,7 @@ abstract final class LumaTheme {
           textStyle: const TextStyle(
             fontFamily: 'LumaSans',
             fontSize: 13,
-            fontWeight: FontWeight.w600,
+            fontWeight: FontWeight.w500,
           ),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(LumaRadii.control),
@@ -426,7 +445,7 @@ abstract final class LumaTheme {
             TextStyle(
               fontFamily: 'LumaSans',
               fontSize: 13,
-              fontWeight: FontWeight.w600,
+              fontWeight: FontWeight.w500,
             ),
           ),
           foregroundColor: WidgetStateProperty.resolveWith(
@@ -500,7 +519,7 @@ abstract final class LumaTheme {
                 : LumaColors.muted,
             fontSize: 10,
             fontWeight: states.contains(WidgetState.selected)
-                ? FontWeight.w600
+                ? FontWeight.w500
                 : FontWeight.w400,
           ),
         ),
@@ -544,6 +563,11 @@ abstract final class LumaMotion {
   static const pressScale = .96;
   static const ui = Duration(milliseconds: 220);
   static const artworkSwap = Duration(milliseconds: 280);
+  static const playbackMorph = Duration(milliseconds: 240);
+  static const playbackIconSwap = Duration(milliseconds: 180);
+  static const playbackArtworkScale = Duration(milliseconds: 260);
+  static const playbackPausedArtworkScale = .94;
+  static const coverEqualizerCycle = Duration(milliseconds: 900);
   static const sheet = Duration(milliseconds: 280);
   static const sheetDismiss = Duration(milliseconds: 200);
   static const signalCycle = Duration(milliseconds: 920);
@@ -553,7 +577,7 @@ abstract final class LumaMotion {
   static const stagger = Duration(milliseconds: 42);
   static const Curve enterCurve = Curves.easeOutCubic;
   static const Curve exitCurve = Curves.easeInCubic;
-  static const Curve playbackMorphCurve = Curves.elasticOut;
+  static const Curve playbackMorphCurve = Curves.easeOutBack;
   static const artworkEnterOffset = Offset(0, .02);
   static const titleEnterOffset = Offset(0, .08);
   static const selectedScale = 1.12;

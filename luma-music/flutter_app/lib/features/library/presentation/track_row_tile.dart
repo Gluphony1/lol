@@ -35,6 +35,9 @@ class TrackRowTile extends StatelessWidget {
   final VoidCallback onToggleDownload;
   final VoidCallback onMore;
 
+  Color _playbackAccent(BuildContext context) =>
+      LumaTokens.of(context).playbackAccent;
+
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) => Column(
@@ -46,140 +49,163 @@ class TrackRowTile extends StatelessWidget {
             color: Colors.transparent,
             child: _TrackRowPressScale(
               onTap: () => onPlay(queue),
-              child: ListTile(
-                key: ValueKey(track.id),
-                dense: true,
-                minVerticalPadding: 5,
-                horizontalTitleGap: 10,
-                contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                selected: isCurrent,
-                selectedColor: LumaColors.ink,
-                selectedTileColor: Colors.transparent,
-                leading: SizedBox.square(
-                  dimension: 50,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      TrackCover(track: track, size: 50, radius: 6),
-                      if (isPreparing)
-                        DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: LumaColors.background.withValues(alpha: .72),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: const Center(
-                            child: SizedBox.square(
-                              dimension: 20,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-                title: Text(
-                  track.title,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.labelLarge,
-                ),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 3),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                track.artist,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme.bodySmall,
+              child: Stack(
+                children: [
+                  ListTile(
+                    key: ValueKey(track.id),
+                    dense: true,
+                    minVerticalPadding: 5,
+                    horizontalTitleGap: 10,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                    selected: isCurrent,
+                    selectedColor: LumaColors.ink,
+                    selectedTileColor: Colors.transparent,
+                    leading: SizedBox.square(
+                      dimension: 50,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          TrackCover(track: track, size: 50, radius: 6),
+                          if (isCurrent && !isPreparing)
+                            Positioned.fill(
+                              child: CoverEqualizerOverlay(
+                                isPlaying: isPlaying,
+                                accent: _playbackAccent(context),
+                                radius: 6,
                               ),
                             ),
-                            if (isDownloaded || track.isOffline) ...[
-                              const SizedBox(width: 5),
-                              const Icon(
-                                Icons.offline_pin_rounded,
-                                size: 13,
-                                color: LumaColors.muted,
-                                semanticLabel: 'Available offline',
+                          if (isPreparing)
+                            DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: LumaColors.background.withValues(
+                                  alpha: .72,
+                                ),
+                                borderRadius: BorderRadius.circular(6),
                               ),
-                            ],
-                            if (track.year.trim().isNotEmpty)
-                              Flexible(
-                                child: Text(
-                                  ' · ${track.year.trim()}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.bodySmall,
+                              child: const Center(
+                                child: SizedBox.square(
+                                  dimension: 20,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
                                 ),
                               ),
-                          ],
-                        ),
+                            ),
+                        ],
                       ),
-                      if (isCurrent) ...[
-                        const SizedBox(width: 4),
-                        Icon(
-                          isPlaying
-                              ? Icons.graphic_eq_rounded
-                              : Icons.pause_rounded,
-                          size: 13,
-                          color: LumaColors.ink,
-                          semanticLabel: isPlaying ? 'Playing' : 'Paused',
+                    ),
+                    title: Text(
+                      track.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.labelLarge,
+                    ),
+                    subtitle: Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    track.artist,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall,
+                                  ),
+                                ),
+                                if (isDownloaded || track.isOffline) ...[
+                                  const SizedBox(width: 5),
+                                  const Icon(
+                                    Icons.offline_pin_rounded,
+                                    size: 13,
+                                    color: LumaColors.muted,
+                                    semanticLabel: 'Available offline',
+                                  ),
+                                ],
+                                if (track.year.trim().isNotEmpty)
+                                  Flexible(
+                                    child: Text(
+                                      ' · ${track.year.trim()}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          onPressed: onLike,
+                          tooltip: isLiked
+                              ? 'Quitar de favoritas'
+                              : 'Guardar en favoritas',
+                          icon: Icon(
+                            isLiked
+                                ? Icons.favorite_rounded
+                                : Icons.favorite_border_rounded,
+                            color: isLiked ? LumaColors.ink : LumaColors.muted,
+                            size: 21,
+                          ),
+                        ),
+                        if (constraints.maxWidth >= 420)
+                          IconButton(
+                            tooltip: track.isLocal && !isDownloaded
+                                ? 'Ya está en el teléfono'
+                                : isDownloaded
+                                ? 'Eliminar descarga'
+                                : 'Guardar sin conexión',
+                            onPressed: track.isLocal && !isDownloaded
+                                ? null
+                                : onToggleDownload,
+                            icon: Icon(
+                              isDownloaded
+                                  ? Icons.download_done_rounded
+                                  : Icons.download_for_offline_outlined,
+                              color: isDownloaded
+                                  ? LumaColors.ink
+                                  : LumaColors.muted,
+                              size: 21,
+                            ),
+                          ),
+                        IconButton(
+                          tooltip: 'Más acciones',
+                          onPressed: onMore,
+                          icon: const Icon(
+                            Icons.more_vert_rounded,
+                            color: LumaColors.muted,
+                            size: 20,
+                          ),
                         ),
                       ],
-                    ],
-                  ),
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                      onPressed: onLike,
-                      tooltip: isLiked
-                          ? 'Quitar de favoritas'
-                          : 'Guardar en favoritas',
-                      icon: Icon(
-                        isLiked
-                            ? Icons.favorite_rounded
-                            : Icons.favorite_border_rounded,
-                        color: isLiked ? LumaColors.ink : LumaColors.muted,
-                        size: 21,
-                      ),
                     ),
-                    if (constraints.maxWidth >= 420)
-                      IconButton(
-                        tooltip: track.isLocal && !isDownloaded
-                            ? 'Ya está en el teléfono'
-                            : isDownloaded
-                            ? 'Eliminar descarga'
-                            : 'Guardar sin conexión',
-                        onPressed: track.isLocal && !isDownloaded
-                            ? null
-                            : onToggleDownload,
-                        icon: Icon(
-                          isDownloaded
-                              ? Icons.download_done_rounded
-                              : Icons.download_for_offline_outlined,
-                          color: isDownloaded
-                              ? LumaColors.ink
-                              : LumaColors.muted,
-                          size: 21,
+                  ),
+                  if (isCurrent)
+                    Positioned(
+                      left: 0,
+                      top: 10,
+                      bottom: 10,
+                      child: AnimatedContainer(
+                        duration: LumaMotion.duration(context, LumaMotion.ui),
+                        width: 3,
+                        decoration: BoxDecoration(
+                          color: _playbackAccent(context),
+                          borderRadius: BorderRadius.circular(999),
                         ),
                       ),
-                    IconButton(
-                      tooltip: 'Más acciones',
-                      onPressed: onMore,
-                      icon: const Icon(
-                        Icons.more_vert_rounded,
-                        color: LumaColors.muted,
-                        size: 20,
-                      ),
                     ),
-                  ],
-                ),
+                ],
               ),
             ),
           ),

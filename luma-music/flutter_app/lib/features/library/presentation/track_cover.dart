@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:io';
 import 'dart:convert';
 
@@ -180,6 +181,133 @@ class _TrackCoverState extends ConsumerState<TrackCover> {
       ),
     );
   }
+}
+
+/// A restrained playback signal rendered over the current track's artwork.
+/// The ticker pauses whenever playback stops, animations are disabled, the app
+/// is backgrounded, or its route is no longer active.
+class CoverEqualizerOverlay extends StatefulWidget {
+  const CoverEqualizerOverlay({
+    super.key,
+    required this.isPlaying,
+    required this.accent,
+    this.radius = 6,
+  });
+
+  final bool isPlaying;
+  final Color accent;
+  final double radius;
+
+  @override
+  State<CoverEqualizerOverlay> createState() => _CoverEqualizerOverlayState();
+}
+
+class _CoverEqualizerOverlayState extends State<CoverEqualizerOverlay>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  late final AnimationController _controller;
+
+  bool get _shouldAnimate =>
+      widget.isPlaying &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+      TickerMode.valuesOf(context).enabled &&
+      !MediaQuery.disableAnimationsOf(context);
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _controller = AnimationController(
+      vsync: this,
+      duration: LumaMotion.coverEqualizerCycle,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncAnimation());
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant CoverEqualizerOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncAnimation();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => _syncAnimation();
+
+  void _syncAnimation() {
+    if (!mounted) return;
+    if (_shouldAnimate) {
+      if (!_controller.isAnimating) _controller.repeat();
+    } else if (_controller.isAnimating) {
+      _controller
+        ..stop()
+        ..value = 0;
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ClipRRect(
+    borderRadius: BorderRadius.circular(widget.radius),
+    child: ColoredBox(
+      color: Colors.black.withValues(
+        alpha: LumaEffects.coverEqualizerScrimOpacity,
+      ),
+      child: Center(
+        child: AnimatedBuilder(
+          animation: _controller,
+          builder: (context, _) {
+            const staticHeights = <double>[.46, .88, .62];
+            double heightFor(int index) {
+              if (!_shouldAnimate) {
+                return LumaEffects.coverEqualizerBarHeight *
+                    staticHeights[index];
+              }
+              final phase = 2 * math.pi * _controller.value - index * .72;
+              final level = .5 + .5 * math.sin(phase);
+              return LumaEffects.coverEqualizerBarHeight *
+                  (.18 + .82 * level.clamp(0.0, 1.0));
+            }
+
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                for (var index = 0; index < staticHeights.length; index++)
+                  Padding(
+                    padding: EdgeInsets.only(
+                      right: index == staticHeights.length - 1
+                          ? 0
+                          : LumaEffects.coverEqualizerBarGap,
+                    ),
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: widget.accent,
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: SizedBox(
+                        width: LumaEffects.coverEqualizerBarWidth,
+                        height: heightFor(index),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      ),
+    ),
+  );
 }
 
 class _LumaArtworkFallback extends StatelessWidget {

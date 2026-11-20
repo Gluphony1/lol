@@ -3,10 +3,10 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:io';
 import 'dart:math';
-import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
@@ -36,11 +36,18 @@ import '../../library/data/library_store.dart';
 import '../../library/data/playlist_import_repository.dart';
 import '../../library/presentation/track_cover.dart';
 import '../../library/presentation/track_row_tile.dart';
+import 'mini_player_bar.dart';
+import 'mood_genre_carousel.dart';
+import 'recent_tracks_section.dart';
+import 'home_ui_components.dart';
+import 'more_screen.dart';
+import 'listen_together_sheet.dart';
 import '../../local_audio/data/local_audio_repository.dart';
 import '../../offline/application/offline_library_controller.dart';
 import '../../player/data/audio_playback_service.dart';
 import '../../player/data/listening_room_repository.dart';
 import '../../player/domain/listening_room.dart';
+import '../../player/domain/listening_room_track_policy.dart';
 import '../../player/data/luma_audio_handler.dart';
 import '../../player/presentation/now_playing_sheet.dart';
 import '../../player/presentation/queue_sheet.dart';
@@ -48,7 +55,7 @@ import '../../sharing/data/luma_share_links.dart';
 
 enum _DeviceTrackSort { title, modified, manual }
 
-enum _LibraryTrackSort { collection, title, artist, year, recent }
+enum _LibraryTrackSort { collection, title, artist, year, genre, recent }
 
 enum _LibrarySearchWithin { all, artist, year, genre }
 
@@ -65,26 +72,6 @@ typedef _NewPlaylistDraft = ({
   int accentColorIndex,
   bool isPublic,
 });
-
-class _ListenTogetherViewState {
-  const _ListenTogetherViewState({
-    this.snapshot,
-    this.roomCode,
-    this.inviteLink,
-    this.isHost = false,
-    this.isBusy = false,
-    this.message,
-    this.error,
-  });
-
-  final ListeningRoomSnapshot? snapshot;
-  final String? roomCode;
-  final String? inviteLink;
-  final bool isHost;
-  final bool isBusy;
-  final String? message;
-  final String? error;
-}
 
 const _profileAvatarChoices = <({String id, String label, String emoji})>[
   (id: 'initials', label: 'Initials', emoji: ''),
@@ -115,11 +102,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   static const _native = MethodChannel('luma/native');
   static const _searchDebounce = Duration(milliseconds: 280);
-  static const _searchHints = <String>[
-    'Find a song or artist',
-    'Search albums',
-    'Try a track title',
-  ];
+  static const _searchHints = <String>['Search', 'Artists', 'Albums'];
   final _search = SearchController();
   final FocusNode _searchBarFocusNode = FocusNode();
   final ValueNotifier<String> _searchHint = ValueNotifier<String>(
@@ -135,6 +118,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   bool _showLibraryLetterRail = false;
   bool _searchBarFocused = false;
   bool _libraryScrubCheckQueued = false;
+  bool _libraryLetterScrubbing = false;
   int _libraryScrubGeneration = 0;
   final Map<String, GlobalKey> _libraryTrackKeys = {};
   Timer? _libraryScrubHintTimer;
@@ -155,8 +139,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   StreamSubscription<Duration>? _playbackPositionSubscription;
   StreamSubscription<Uri>? _appLinkSubscription;
   late final ListeningRoomRepository _listeningRoomRepository;
-  final ValueNotifier<_ListenTogetherViewState> _listenTogetherView =
-      ValueNotifier(const _ListenTogetherViewState());
+  final ValueNotifier<ListenTogetherViewState> _listenTogetherView =
+      ValueNotifier(const ListenTogetherViewState());
   Timer? _listeningRoomTimer;
   DateTime? _lastListeningRoomParticipantPing;
   bool _listeningRoomRequestInFlight = false;
@@ -179,11 +163,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   String _baseUrl = '';
   String _message = 'Getting your library ready…';
-  String _activeChip = 'Todo';
   String _lastDiscoverQuery = 'popular music';
   String? _activeGenre;
   String? _activeGenreParams;
   List<Track> _genreTracks = [];
+  final Map<String, List<Track>> _genrePreviewCache = {};
   bool _genreLoading = false;
   bool _genreCanLoadMore = true;
   int _genrePage = 0;
@@ -203,6 +187,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   bool _preserveSearchQueryOnClose = false;
   int _navIndex = 0;
   double _compactNavDragDistance = 0;
+  Offset? _compactNavDragStartPosition;
+  int? _compactNavPointer;
+  VelocityTracker? _compactNavVelocityTracker;
+  bool _compactNavAxisResolved = false;
+  bool _compactNavHorizontalGesture = false;
+  bool _compactNavHorizontalChildScroll = false;
+  final ValueNotifier<double> _compactNavDragOffset = ValueNotifier(0);
   double _navigationTransitionDirection = 1;
   int _libraryIndex = 0;
   String _libraryTrackQuery = '';
@@ -226,7 +217,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   bool _handlingCompletedState = false;
   int _djTransitionGeneration = 0;
   bool _playerOpen = false;
-  double _miniPlayerDragDistance = 0;
+  String? _trackActionsForCurrentId;
+  VoidCallback? _closeTrackActionsSheet;
   bool _profileSwitching = false;
   String _switchingProfileName = '';
   String _switchingProfileAvatar = '';
@@ -273,6 +265,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           recent: <Track>[],
         ),
       );
+  final ValueNotifier<int> _playerUiChanges = ValueNotifier(0);
   int _recommendationRequestId = 0;
   Timer? _recommendationRefreshTimer;
   Timer? _maintenanceTimer;
@@ -434,6 +427,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _libraryScrubHintTimer = null;
     _lastLibraryScrubLetter = null;
     _libraryScrubLetter = null;
+    _libraryLetterScrubbing = false;
     _libraryRowsStartOffset = null;
     _libraryRowsEndOffset = null;
     _showLibraryLetterRail = false;
@@ -731,7 +725,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
     }
     _queue = restoredQueue;
-    _current = restoredCurrent;
+    _assignCurrentTrack(restoredCurrent);
     _queueIndex = _restoredQueueIndex(
       restoredQueue,
       snapshot.queueIndex,
@@ -973,7 +967,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           _current == null &&
           cloudCurrent != null &&
           !cloudCurrent.isLocal) {
-        _current = cloudCurrent;
+        _assignCurrentTrack(cloudCurrent);
       }
       _volume = ((snapshot['volume'] as num?)?.toDouble() ?? _volume)
           .clamp(0.0, 1.0)
@@ -1248,6 +1242,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       if (!mounted) return;
       _cloudProfileId = profileId;
       setState(() {
+        _genrePreviewCache.clear();
         _liked = snapshot.liked;
         _removedLikedIds = snapshot.removedLikedIds;
         _likedChanges = snapshot.likedChanges;
@@ -1269,7 +1264,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             .where((playlist) => !_removedPlaylistIds.contains(playlist.id))
             .toList(growable: false);
         _queue = snapshot.queue;
-        _current = snapshot.current;
+        _assignCurrentTrack(snapshot.current);
         _queueIndex = _restoredQueueIndex(
           snapshot.queue,
           snapshot.queueIndex,
@@ -1321,7 +1316,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _profileAccent = snapshot.profileAccent;
       _playlists = snapshot.playlists;
       _queue = snapshot.queue;
-      _current = snapshot.current;
+      _assignCurrentTrack(snapshot.current);
       _queueIndex = _restoredQueueIndex(
         snapshot.queue,
         snapshot.queueIndex,
@@ -1579,11 +1574,111 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     'r and b' ||
     'r n b' => const ['r b', 'r and b', 'rhythm and blues', 'rhythm blues'],
     'latin' || 'urban' => const ['latin', 'latino', 'urbano', 'urban'],
+    'hip hop' ||
+    'hiphop' ||
+    'rap' => const ['hip hop', 'hip-hop', 'hiphop', 'rap'],
+    'k pop' || 'kpop' => const ['k pop', 'k-pop', 'kpop', 'korean pop'],
+    'reggaeton' => const ['reggaeton', 'reggaetón', 'latin urban', 'urbano'],
+    'afrobeats' || 'afrobeat' => const ['afrobeats', 'afrobeat', 'afro pop'],
     'electronic' => const ['electronic', 'electronica', 'dance'],
     'chill' => const ['chill', 'relax'],
     'workout' => const ['workout', 'fitness', 'gym'],
+    'soundtracks' ||
+    'soundtrack' => const ['soundtrack', 'film score', 'movie soundtrack'],
+    'throwbacks' ||
+    'throwback' => const ['throwback', 'oldies', 'classic hits'],
     final key => [key],
   };
+
+  List<Track> _genreArtworkPool() {
+    final ids = <String>{};
+    final covers = <String>{};
+    final pool = <Track>[];
+    for (final track in [
+      ..._recent,
+      ..._suggestedTracks,
+      ..._liked,
+      ..._offline,
+      ..._online,
+      ?_current,
+    ]) {
+      final id = track.id.trim();
+      final cover = track.cover.trim();
+      if (cover.isEmpty) continue;
+      if ((id.isNotEmpty && !ids.add(id)) || !covers.add(cover)) continue;
+      pool.add(track);
+    }
+    return pool;
+  }
+
+  List<Track> _firstGenreCovers(Iterable<Track> tracks) {
+    final ids = <String>{};
+    final covers = <String>{};
+    return tracks
+        .where((track) {
+          final id = track.id.trim();
+          final cover = track.cover.trim();
+          return cover.isNotEmpty &&
+              (id.isEmpty || ids.add(id)) &&
+              covers.add(cover);
+        })
+        .take(2)
+        .toList(growable: false);
+  }
+
+  bool _trackMatchesGenre(Track track, String genre) {
+    final trackGenre = _genreKey(track.genre);
+    if (trackGenre.isEmpty) return false;
+    return _genreAliases(genre)
+        .map(_genreKey)
+        .any(
+          (alias) =>
+              alias.isNotEmpty &&
+              (trackGenre == alias || trackGenre.contains(alias)),
+        );
+  }
+
+  Map<String, List<Track>> _genreArtworkSelections(
+    Iterable<String> genreNames,
+  ) {
+    final names = genreNames.toList(growable: false);
+    final pool = _genreArtworkPool();
+    final usedCovers = <String>{};
+    final selections = <String, List<Track>>{};
+
+    // Reserve genre-specific artwork before assigning generic fallback covers.
+    // That way a Latin-tagged current track can never be consumed by Pop's
+    // fallback just because Pop is the first tile in the row.
+    for (final genre in names) {
+      final selected = <Track>[];
+      final cached = _genrePreviewCache[genre] ?? const <Track>[];
+      final candidates = cached.isNotEmpty
+          ? cached
+          : pool.where((track) => _trackMatchesGenre(track, genre));
+      for (final track in candidates) {
+        if (selected.length >= 2) break;
+        final cover = track.cover.trim();
+        if (cover.isNotEmpty && usedCovers.add(cover)) selected.add(track);
+      }
+      selections[genre] = selected;
+    }
+
+    for (final genre in names) {
+      final selected = selections[genre]!;
+      if (selected.length < 2 && pool.isNotEmpty) {
+        final offset =
+            genre.codeUnits.fold<int>(0, (sum, unit) => sum + unit) %
+            pool.length;
+        for (var step = 0; step < pool.length && selected.length < 2; step++) {
+          final track = pool[(offset + step) % pool.length];
+          final cover = track.cover.trim();
+          if (cover.isNotEmpty && usedCovers.add(cover)) selected.add(track);
+        }
+      }
+      selections[genre] = List<Track>.unmodifiable(selected);
+    }
+    return selections;
+  }
 
   List<String> _genreFallbackQueries(String genre) =>
       switch (_genreKey(genre)) {
@@ -1603,6 +1698,22 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           'classic Latin songs',
           'top Latin songs',
         ],
+        'hip hop' || 'hiphop' || 'rap' => const [
+          'hip hop songs',
+          'rap hits',
+          'new hip hop music',
+          'hip hop radio playlist',
+          'classic rap songs',
+          'top hip hop tracks',
+        ],
+        'k pop' || 'kpop' => const [
+          'K-pop songs',
+          'popular K-pop hits',
+          'new K-pop music',
+          'K-pop radio playlist',
+          'classic K-pop songs',
+          'top K-pop tracks',
+        ],
         'urban' => const [
           'Latin urban songs',
           'reggaeton hits',
@@ -1610,6 +1721,22 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           'Latin trap playlist',
           'urban Latin radio',
           'top reggaeton songs',
+        ],
+        'reggaeton' => const [
+          'reggaeton songs',
+          'reggaeton hits',
+          'new reggaeton music',
+          'urbano latino playlist',
+          'classic reggaeton songs',
+          'top reggaeton tracks',
+        ],
+        'afrobeats' || 'afrobeat' => const [
+          'Afrobeats songs',
+          'Afrobeats hits',
+          'new Afrobeats music',
+          'Afrobeats radio playlist',
+          'Afro pop songs',
+          'top Afrobeats tracks',
         ],
         'electronic' => const [
           'electronic songs',
@@ -1643,6 +1770,54 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           'running songs',
           'top gym tracks',
         ],
+        'focus' => const [
+          'focus music',
+          'instrumental music for focus',
+          'concentration music playlist',
+          'study music',
+          'deep work playlist',
+          'calm focus music',
+        ],
+        'sleep' => const [
+          'sleep music',
+          'relaxing music for sleep',
+          'peaceful instrumental music',
+          'sleep playlist',
+          'soft ambient music',
+          'calm music for bedtime',
+        ],
+        'party' => const [
+          'party songs',
+          'party hits playlist',
+          'dance party music',
+          'popular party music',
+          'upbeat party songs',
+          'party classics',
+        ],
+        'throwbacks' || 'throwback' => const [
+          'throwback hits',
+          '2000s hits playlist',
+          '90s hits playlist',
+          'oldies songs',
+          'classic pop hits',
+          'throwback party songs',
+        ],
+        'soundtracks' || 'soundtrack' => const [
+          'movie soundtracks',
+          'film score playlist',
+          'TV soundtracks',
+          'cinematic music',
+          'video game soundtracks',
+          'best movie themes',
+        ],
+        'ambient' => const [
+          'ambient music',
+          'atmospheric ambient playlist',
+          'calm ambient music',
+          'ambient instrumental music',
+          'space ambient music',
+          'peaceful ambient tracks',
+        ],
         final value => [
           '$value songs',
           'popular $value hits',
@@ -1670,7 +1845,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _activeGenre = genre;
       _activeGenreParams = null;
       _genrePage = 0;
-      _activeChip = genre;
       _genreTracks = const [];
       _genreLoading = true;
       _genreCanLoadMore = true;
@@ -1684,7 +1858,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
     try {
       final api = LumaApi(_client, _baseUrl);
-      final aliases = _genreAliases(genre);
+      final aliases = _genreAliases(genre).map(_genreKey).toSet();
       String? params;
       try {
         final categories = await api.moodCategories();
@@ -1740,6 +1914,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       setState(() {
         _activeGenreParams = params;
         _genreTracks = tracks;
+        _genrePreviewCache[genre] = _firstGenreCovers(tracks);
         _online = tracks;
         _genreLoading = false;
         _genreCanLoadMore = hasMore;
@@ -1967,11 +2142,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           (autoplay || _advanceWhenBufferReady) &&
           currentBelongsToGenre;
       _advanceWhenBufferReady = false;
+      final nextGenreTracks =
+          (replaceVisible ? fresh : [..._genreTracks, ...fresh])
+              .take(160)
+              .toList();
       setState(() {
         _genrePage = nextPageIndex;
-        _genreTracks = (replaceVisible ? fresh : [..._genreTracks, ...fresh])
-            .take(160)
-            .toList();
+        _genreTracks = nextGenreTracks;
+        _genrePreviewCache[genre] = _firstGenreCovers(nextGenreTracks);
         _online = _genreTracks;
         _genreCanLoadMore = hasMore;
         _message = fresh.isEmpty
@@ -2257,12 +2435,33 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
     candidates.shuffle(_random);
     setState(() => _shuffle = true);
+    _notifyPlayerUiChanged();
     await _play(candidates.first, candidates);
   }
+
+  void _assignCurrentTrack(Track? track) {
+    final previousId = _current?.id;
+    final nextId = track?.id;
+    final activeOptionsId = _trackActionsForCurrentId;
+    if (previousId != null &&
+        previousId != nextId &&
+        previousId == activeOptionsId) {
+      final closeSheet = _closeTrackActionsSheet;
+      if (closeSheet != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (identical(_closeTrackActionsSheet, closeSheet)) closeSheet();
+        });
+      }
+    }
+    _current = track;
+  }
+
+  void _notifyPlayerUiChanged() => _playerUiChanges.value++;
 
   void _toggleShufflePlay() {
     if (_shuffle) {
       setState(() => _shuffle = false);
+      _notifyPlayerUiChanged();
       return;
     }
     unawaited(_shufflePlay());
@@ -2312,6 +2511,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _queue = [...previous, current, ...upcoming].take(150).toList();
       _queueIndex = activeIndex;
     });
+    _notifyPlayerUiChanged();
     _publishQueueSnapshot();
     unawaited(_saveLibrary());
     final nextIndex = _adjacentQueueIndex(
@@ -2649,7 +2849,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   void _toggleDjMix() {
     setState(() => _djMixEnabled = !_djMixEnabled);
-    HapticFeedback.selectionClick();
+    _notifyPlayerUiChanged();
     if (_djMixEnabled) {
       if (_current?.isLocal ?? false) _ensureLocalQueueBuffer();
       _prepareNextTrack();
@@ -2770,7 +2970,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       onTransitionStarted: () async {
         if (!mounted) return;
         setState(() {
-          _current = next;
+          _assignCurrentTrack(next);
           _queueIndex = _queue.indexWhere(
             (track) => _queueTrackKey(track) == _queueTrackKey(next),
           );
@@ -2803,7 +3003,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
     } else if (previous != null) {
       setState(() {
-        _current = previous;
+        _assignCurrentTrack(previous);
         _queueIndex = previousIndex;
         _lyrics = [];
       });
@@ -2945,6 +3145,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _queueIndex = _currentQueueIndex;
       _shuffle = true;
     });
+    _notifyPlayerUiChanged();
     _publishQueueSnapshot();
     unawaited(_saveLibrary());
   }
@@ -3123,13 +3324,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     switch (sort ?? _deviceSort) {
       case _DeviceTrackSort.title:
         result.sort((first, second) {
-          final titleOrder = first.title.toLowerCase().compareTo(
-            second.title.toLowerCase(),
-          );
-          if (titleOrder != 0) return titleOrder;
-          return first.artist.toLowerCase().compareTo(
-            second.artist.toLowerCase(),
-          );
+          final titleOrder = _compareLibraryTitles(first, second);
+          return titleOrder != 0
+              ? titleOrder
+              : _normalizedSortTitle(first.artist)
+                    .compareTo(_normalizedSortTitle(second.artist));
         });
         break;
       case _DeviceTrackSort.modified:
@@ -3171,18 +3370,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }).toList();
 
     int compareText(String first, String second) =>
-        first.trim().toLowerCase().compareTo(second.trim().toLowerCase());
+        _normalizedSortTitle(first).compareTo(_normalizedSortTitle(second));
 
     switch (_libraryTrackSort) {
       case _LibraryTrackSort.collection:
         break;
       case _LibraryTrackSort.title:
-        result.sort((first, second) {
-          final titleOrder = compareText(first.title, second.title);
-          return titleOrder != 0
-              ? titleOrder
-              : compareText(first.artist, second.artist);
-        });
+        result.sort(_compareLibraryTitles);
       case _LibraryTrackSort.artist:
         result.sort((first, second) {
           final artistOrder = compareText(first.artist, second.artist);
@@ -3199,6 +3393,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           final yearOrder = secondYear.compareTo(firstYear);
           return yearOrder != 0
               ? yearOrder
+              : compareText(first.title, second.title);
+        });
+      case _LibraryTrackSort.genre:
+        result.sort((first, second) {
+          final genreOrder = compareText(first.genre, second.genre);
+          return genreOrder != 0
+              ? genreOrder
               : compareText(first.title, second.title);
         });
       case _LibraryTrackSort.recent:
@@ -3223,13 +3424,44 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return int.tryParse(match?.group(0) ?? '') ?? 0;
   }
 
+  String _normalizedSortTitle(String title) => title
+      .trim()
+      .replaceFirst(RegExp(r"""^[#¿¡"'(\[]+\s*"""), '')
+      .replaceAll('Á', 'A')
+      .replaceAll('É', 'E')
+      .replaceAll('Í', 'I')
+      .replaceAll('Ó', 'O')
+      .replaceAll('Ú', 'U')
+      .replaceAll('Ü', 'U')
+      .replaceAll('Ñ', 'N')
+      .replaceAll('á', 'a')
+      .replaceAll('é', 'e')
+      .replaceAll('í', 'i')
+      .replaceAll('ó', 'o')
+      .replaceAll('ú', 'u')
+      .replaceAll('ü', 'u')
+      .replaceAll('ñ', 'n')
+      .trim()
+      .toLowerCase();
+
+  int _compareLibraryTitles(Track first, Track second) {
+    final firstLetter = _libraryLetter(first);
+    final secondLetter = _libraryLetter(second);
+    if (firstLetter == '#' && secondLetter != '#') return 1;
+    if (secondLetter == '#' && firstLetter != '#') return -1;
+    final letterOrder = firstLetter.compareTo(secondLetter);
+    if (letterOrder != 0) return letterOrder;
+    return _normalizedSortTitle(first.title)
+        .compareTo(_normalizedSortTitle(second.title));
+  }
+
   void _clearLibraryTrackSearch() {
     _libraryTrackQuery = '';
     _libraryTrackSearch.clear();
   }
 
   String _libraryLetter(Track track) {
-    final title = track.title.trim();
+    final title = _normalizedSortTitle(track.title).toUpperCase();
     if (title.isEmpty) return '#';
     final first = title.substring(0, 1).toUpperCase();
     return RegExp(r'^[A-Z]$').hasMatch(first) ? first : '#';
@@ -3445,7 +3677,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     List<Track> tracks,
   ) {
     if (letters.isEmpty || railHeight <= 0) return;
-    const verticalInset = 8.0;
+    const verticalInset = 4.0;
     final contentHeight = max(1.0, railHeight - verticalInset * 2);
     final y = (localY - verticalInset).clamp(0.0, contentHeight - 0.001);
     final index = (y / contentHeight * letters.length).floor().clamp(
@@ -3453,14 +3685,32 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       letters.length - 1,
     );
     final letter = letters[index];
+    if (!_libraryLetterScrubbing && mounted) {
+      setState(() => _libraryLetterScrubbing = true);
+    }
     if (_lastLibraryScrubLetter == letter) return;
     _lastLibraryScrubLetter = letter;
     _libraryScrubHintTimer?.cancel();
-    if (mounted) setState(() => _libraryScrubLetter = letter);
+    if (mounted) {
+      setState(() {
+        _libraryScrubLetter = letter;
+        _libraryLetterScrubbing = true;
+      });
+    }
     unawaited(HapticFeedback.selectionClick());
     _jumpToLibraryLetter(letter, tracks, animate: false);
-    _libraryScrubHintTimer = Timer(const Duration(milliseconds: 420), () {
-      if (mounted) setState(() => _libraryScrubLetter = null);
+  }
+
+  void _endLibraryLetterScrub() {
+    _lastLibraryScrubLetter = null;
+    _libraryScrubHintTimer?.cancel();
+    if (mounted && _libraryLetterScrubbing) {
+      setState(() => _libraryLetterScrubbing = false);
+    }
+    _libraryScrubHintTimer = Timer(const Duration(milliseconds: 180), () {
+      if (mounted && !_libraryLetterScrubbing) {
+        setState(() => _libraryScrubLetter = null);
+      }
     });
   }
 
@@ -3493,7 +3743,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       style: const TextStyle(
         color: LumaColors.ink,
         fontSize: 12,
-        fontWeight: FontWeight.w800,
+        fontWeight: FontWeight.w700,
         letterSpacing: .8,
       ),
     ),
@@ -3525,7 +3775,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       style: TextStyle(
                         color: LumaColors.ink,
                         fontSize: 9,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w700,
                         letterSpacing: .8,
                       ),
                     ),
@@ -3564,138 +3814,120 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ),
   );
 
-  Widget _libraryLetterRail(List<Track> tracks) {
-    final letters = tracks.map(_libraryLetter).toSet().toList()..sort();
-    if (letters.isEmpty) return const SizedBox.shrink();
-    final railHeight = min(390.0, max(88.0, letters.length * 16.0 + 16));
+  List<String> _libraryLetters(List<Track> tracks) =>
+      tracks.map(_libraryLetter).toSet().toList()..sort((first, second) {
+        if (first == '#') return second == '#' ? 0 : 1;
+        if (second == '#') return -1;
+        return first.compareTo(second);
+      });
+
+  Widget _libraryLetterRail(
+    List<Track> tracks,
+    Color accent, {
+    required List<String> letters,
+    required double railHeight,
+  }) {
+    if (tracks.length < 16 || letters.isEmpty) {
+      return const SizedBox.shrink();
+    }
     final scrubGeneration = _libraryScrubGeneration;
     void scrub(double y) {
       if (scrubGeneration != _libraryScrubGeneration) return;
       _scrubLibraryLetters(y, railHeight, letters, tracks);
     }
 
+    final selectedLetter = _libraryLetterScrubbing ? _libraryScrubLetter : null;
     final selectedIndex = letters.indexOf(_libraryScrubLetter ?? '');
     final bubbleTop = selectedIndex < 0
         ? 0.0
-        : (railHeight - 44) *
+        : max(0.0, railHeight - 40) *
               (letters.length <= 1 ? .5 : selectedIndex / (letters.length - 1));
 
-    return Positioned(
-      right: 5,
-      top: 0,
-      bottom: 0,
-      child: Center(
-        child: SizedBox(
-          width: 32,
-          height: railHeight,
-          child: Stack(
-            clipBehavior: Clip.none,
-            children: [
-              Positioned.fill(
-                child: Material(
-                  color: LumaColors.surface.withValues(alpha: .94),
-                  shape: RoundedRectangleBorder(
-                    side: const BorderSide(color: LumaColors.border),
-                    borderRadius: BorderRadius.circular(18),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: (details) => scrub(details.localPosition.dy),
-                    onVerticalDragStart: (details) =>
-                        scrub(details.localPosition.dy),
-                    onVerticalDragUpdate: (details) =>
-                        scrub(details.localPosition.dy),
-                    onVerticalDragEnd: (_) {
-                      _lastLibraryScrubLetter = null;
-                      _libraryScrubHintTimer?.cancel();
-                      _libraryScrubHintTimer = null;
-                    },
-                    onVerticalDragCancel: () {
-                      _lastLibraryScrubLetter = null;
-                      _libraryScrubHintTimer?.cancel();
-                      _libraryScrubHintTimer = null;
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          for (final letter in letters)
-                            AnimatedContainer(
-                              duration: LumaMotion.duration(
-                                context,
-                                LumaMotion.press,
-                              ),
-                              width: 22,
-                              height: 14,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                color: _libraryScrubLetter == letter
-                                    ? LumaTokens.of(context).playbackAccent
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
+    return SizedBox(
+      width: 44,
+      height: railHeight,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (details) => scrub(details.localPosition.dy),
+              onTapUp: (_) => _endLibraryLetterScrub(),
+              onTapCancel: _endLibraryLetterScrub,
+              onVerticalDragStart: (details) => scrub(details.localPosition.dy),
+              onVerticalDragUpdate: (details) =>
+                  scrub(details.localPosition.dy),
+              onVerticalDragEnd: (_) => _endLibraryLetterScrub(),
+              onVerticalDragCancel: _endLibraryLetterScrub,
+              child: Align(
+                alignment: Alignment.centerRight,
+                child: SizedBox(
+                  width: 24,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Column(
+                      children: [
+                        for (final letter in letters)
+                          Expanded(
+                            child: Center(
                               child: Text(
                                 letter,
                                 style: TextStyle(
-                                  color: _libraryScrubLetter == letter
-                                      ? Theme.of(context).colorScheme.onPrimary
-                                      : LumaColors.ink,
-                                  fontSize: 10,
+                                  color: selectedLetter == letter
+                                      ? accent
+                                      : LumaColors.muted,
+                                  fontSize: 9.5,
                                   height: 1,
-                                  fontWeight: FontWeight.w700,
+                                  fontWeight: selectedLetter == letter
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
                                 ),
                               ),
                             ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                left: -56,
-                top: bubbleTop,
-                child: IgnorePointer(
-                  child: AnimatedScale(
-                    scale: selectedIndex >= 0 ? 1 : .72,
-                    duration: LumaMotion.duration(context, LumaMotion.press),
-                    curve: LumaMotion.enterCurve,
-                    child: AnimatedOpacity(
-                      opacity: selectedIndex >= 0 ? 1 : 0,
-                      duration: LumaMotion.duration(context, LumaMotion.press),
-                      child: Container(
-                        width: 44,
-                        height: 44,
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: LumaTokens.of(context).playbackAccent,
-                          shape: BoxShape.circle,
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: .28),
-                              blurRadius: 12,
-                              offset: const Offset(0, 4),
-                            ),
-                          ],
-                        ),
-                        child: Text(
-                          _libraryScrubLetter ?? '',
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.onPrimary,
-                            fontSize: 17,
-                            fontWeight: FontWeight.w800,
                           ),
-                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: -24,
+            top: bubbleTop,
+            child: IgnorePointer(
+              child: AnimatedScale(
+                scale: _libraryLetterScrubbing && selectedIndex >= 0 ? 1 : .82,
+                duration: LumaMotion.duration(context, LumaMotion.press),
+                curve: LumaMotion.enterCurve,
+                child: AnimatedOpacity(
+                  opacity: _libraryLetterScrubbing && selectedIndex >= 0
+                      ? 1
+                      : 0,
+                  duration: const Duration(milliseconds: 150),
+                  child: Container(
+                    width: 40,
+                    height: 40,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: accent,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Text(
+                      _libraryScrubLetter ?? '',
+                      style: TextStyle(
+                        color: LumaColors.onAccent(accent),
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
                 ),
               ),
-            ],
+            ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -4067,7 +4299,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   updated.cover == track.cover) {
                 return;
               }
-              setState(() => _current = updated);
+              setState(() => _assignCurrentTrack(updated));
               _audioHandler.updateTrack(updated);
             })
             .catchError((_) {})
@@ -4106,7 +4338,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               .read(offlineTracksProvider.notifier)
               .ensureArtwork(track, baseUrl: _baseUrl, client: _client);
           if (mounted && _current?.id == updated.id) {
-            setState(() => _current = updated);
+            setState(() => _assignCurrentTrack(updated));
             _audioHandler.updateTrack(updated);
           }
         } catch (_) {
@@ -4161,7 +4393,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       activeIndex = sequence.length - 1;
     }
     setState(() {
-      _current = playable;
+      _assignCurrentTrack(playable);
       _queue = sequence.take(150).toList();
       _queueIndex = activeIndex.clamp(0, _queue.length - 1).toInt();
       _lyrics = [];
@@ -4395,156 +4627,165 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       builder: (dialogContext) {
         var busy = false;
         var error = '';
-        return StatefulBuilder(
-          builder: (context, setDialogState) {
-            final spotifyArtistId = PlaylistImportRepository.spotifyArtistId(
-              urlController.text,
-            );
-            final spotify = PlaylistImportRepository.isSpotifyImportUrl(
-              urlController.text,
-            );
-            return AlertDialog(
-              title: const Text('Bring music to Luma'),
-              content: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 460),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'Paste a Spotify artist link to explore their profile, songs and releases. Spotify tracks and playlists, plus YouTube Music tracks and playlists, can be imported to your library.',
-                        style: Theme.of(context).textTheme.bodyMedium,
-                      ),
-                      const SizedBox(height: 16),
-                      TextField(
-                        controller: urlController,
-                        autofocus: true,
-                        keyboardType: TextInputType.url,
-                        textInputAction: TextInputAction.next,
-                        onChanged: (_) => setDialogState(() => error = ''),
-                        decoration: const InputDecoration(
-                          labelText: 'Music link',
-                          hintText: 'Spotify artist, track, playlist or YouTube Music track / playlist URL',
-                          prefixIcon: Icon(Icons.link_rounded),
-                        ),
-                      ),
-                      if (spotifyArtistId != null) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          'This opens a Spotify artist profile. Each track is checked against Luma before playback is offered.',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ] else if (PlaylistImportRepository.isYouTubeMusicTrackUrl(
-                        urlController.text,
-                      )) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          'This YouTube Music track will be saved as a one-song playlist in Luma.',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ] else if (spotify) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          'Spotify imports use public metadata. Luma does not copy Spotify audio; a single track is saved as a one-song playlist.',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ],
-                      if (busy) ...[
-                        const SizedBox(height: 18),
-                        const LinearProgressIndicator(),
-                        const SizedBox(height: 8),
-                        Text(
-                          spotifyArtistId != null
-                              ? 'Loading Spotify artist and releases…'
-                              : spotify
-                              ? 'Reading Spotify details and matching tracks…'
-                              : PlaylistImportRepository.isYouTubeMusicTrackUrl(
-                                  urlController.text,
-                                )
-                              ? 'Reading track details…'
-                              : 'Loading playlist tracks…',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ],
-                      if (error.isNotEmpty) ...[
-                        const SizedBox(height: 12),
-                        Text(
-                          error,
-                          style: TextStyle(
-                            color: Theme.of(context).colorScheme.error,
+        return ValueListenableBuilder<Color>(
+          valueListenable: widget.artworkAccent,
+          builder: (context, accent, _) => Theme(
+            data: _themeWithAccent(dialogContext, accent),
+            child: StatefulBuilder(
+              builder: (context, setDialogState) {
+                final spotifyArtistId =
+                    PlaylistImportRepository.spotifyArtistId(
+                      urlController.text,
+                    );
+                final spotify = PlaylistImportRepository.isSpotifyImportUrl(
+                  urlController.text,
+                );
+                return AlertDialog(
+                  title: const Text('Bring music to Luma'),
+                  content: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 460),
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Paste a Spotify artist link to explore their profile, songs and releases. Spotify tracks and playlists, plus YouTube Music tracks and playlists, can be imported to your library.',
+                            style: Theme.of(context).textTheme.bodyMedium,
                           ),
-                        ),
-                      ],
-                    ],
+                          const SizedBox(height: 16),
+                          TextField(
+                            controller: urlController,
+                            autofocus: true,
+                            keyboardType: TextInputType.url,
+                            textInputAction: TextInputAction.next,
+                            onChanged: (_) => setDialogState(() => error = ''),
+                            decoration: const InputDecoration(
+                              labelText: 'Music link',
+                              hintText: 'Spotify or YouTube Music URL',
+                              prefixIcon: Icon(Icons.link_rounded),
+                            ),
+                          ),
+                          if (spotifyArtistId != null) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              'This opens a Spotify artist profile. Each track is checked against Luma before playback is offered.',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ] else if (PlaylistImportRepository.isYouTubeMusicTrackUrl(
+                            urlController.text,
+                          )) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              'This YouTube Music track will be saved as a one-song playlist in Luma.',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ] else if (spotify) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              'Spotify imports use public metadata. Luma does not copy Spotify audio; a single track is saved as a one-song playlist.',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                          if (busy) ...[
+                            const SizedBox(height: 18),
+                            const LinearProgressIndicator(),
+                            const SizedBox(height: 8),
+                            Text(
+                              spotifyArtistId != null
+                                  ? 'Loading Spotify artist and releases…'
+                                  : spotify
+                                  ? 'Reading Spotify details and matching tracks…'
+                                  : PlaylistImportRepository.isYouTubeMusicTrackUrl(
+                                      urlController.text,
+                                    )
+                                  ? 'Reading track details…'
+                                  : 'Loading playlist tracks…',
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
+                          if (error.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            Text(
+                              error,
+                              style: TextStyle(
+                                color: Theme.of(context).colorScheme.error,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: busy ? null : () => Navigator.pop(dialogContext),
-                  child: const Text('Cancel'),
-                ),
-                FilledButton.icon(
-                  onPressed: busy
-                      ? null
-                      : () async {
-                          if (urlController.text.trim().isEmpty) {
-                            setDialogState(
-                              () => error = 'Paste a Spotify artist, track or playlist link, or a YouTube Music track or playlist link.',
-                            );
-                            return;
-                          }
-                          setDialogState(() {
-                            busy = true;
-                            error = '';
-                          });
-                          try {
-                            if (spotifyArtistId != null) {
-                              final artist = await LumaApi(
-                                _client,
-                                _baseUrl,
-                              ).spotifyArtist(spotifyArtistId);
-                              if (dialogContext.mounted) {
-                                Navigator.pop(dialogContext, artist);
+                  actions: [
+                    TextButton(
+                      onPressed: busy
+                          ? null
+                          : () => Navigator.pop(dialogContext),
+                      child: const Text('Cancel'),
+                    ),
+                    FilledButton.icon(
+                      onPressed: busy
+                          ? null
+                          : () async {
+                              if (urlController.text.trim().isEmpty) {
+                                setDialogState(
+                                  () => error = 'Paste a Spotify artist, track or playlist link, or a YouTube Music track or playlist link.',
+                                );
+                                return;
                               }
-                              return;
-                            }
-                            final result = await repository.importFromUrl(
-                              urlController.text,
-                            );
-                            if (dialogContext.mounted) {
-                              Navigator.pop(dialogContext, result);
-                            }
-                          } catch (cause) {
-                            if (dialogContext.mounted) {
                               setDialogState(() {
-                                busy = false;
-                                error = '$cause';
+                                busy = true;
+                                error = '';
                               });
-                            }
-                          }
-                        },
-                  icon: busy
-                      ? const SizedBox.square(
-                          dimension: 15,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.file_download_outlined),
-                  label: Text(
-                    busy
-                        ? 'Loading'
-                        : PlaylistImportRepository.spotifyArtistId(
-                                urlController.text,
-                              ) !=
-                              null
-                        ? 'View artist'
-                        : 'Import',
-                  ),
-                ),
-              ],
-            );
-          },
+                              try {
+                                if (spotifyArtistId != null) {
+                                  final artist = await LumaApi(
+                                    _client,
+                                    _baseUrl,
+                                  ).spotifyArtist(spotifyArtistId);
+                                  if (dialogContext.mounted) {
+                                    Navigator.pop(dialogContext, artist);
+                                  }
+                                  return;
+                                }
+                                final result = await repository.importFromUrl(
+                                  urlController.text,
+                                );
+                                if (dialogContext.mounted) {
+                                  Navigator.pop(dialogContext, result);
+                                }
+                              } catch (cause) {
+                                if (dialogContext.mounted) {
+                                  setDialogState(() {
+                                    busy = false;
+                                    error = '$cause';
+                                  });
+                                }
+                              }
+                            },
+                      icon: busy
+                          ? const SizedBox.square(
+                              dimension: 15,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.file_download_outlined),
+                      label: Text(
+                        busy
+                            ? 'Loading'
+                            : PlaylistImportRepository.spotifyArtistId(
+                                    urlController.text,
+                                  ) !=
+                                  null
+                            ? 'View artist'
+                            : 'Import',
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
         );
       },
     );
@@ -4997,7 +5238,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                     style: FilledButton.styleFrom(
                                       backgroundColor:
                                           widget.artworkAccent.value,
-                                      foregroundColor: LumaColors.background,
+                                      foregroundColor: LumaColors.onAccent(
+                                        widget.artworkAccent.value,
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -5407,131 +5650,244 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   Future<void> _showTrackActions(Track track) async {
-    final action = await showModalBottomSheet<int>(
-      context: context,
-      showDragHandle: true,
-      sheetAnimationStyle: _sheetAnimation(context),
-      builder: (sheetContext) => SafeArea(
-        top: false,
-        bottom: false,
-        child: Padding(
-          padding: EdgeInsets.fromLTRB(
-            12,
-            0,
-            12,
-            _sheetBottomClearance(sheetContext),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: double.infinity,
-                margin: const EdgeInsets.fromLTRB(4, 2, 4, 10),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: LumaColors.surfaceRaised,
-                  borderRadius: BorderRadius.circular(LumaRadii.card),
-                ),
-                child: Row(
-                  children: [
-                    TrackCover(track: track, size: 52, radius: 10),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            track.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(sheetContext).textTheme.titleMedium,
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            track.artist,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(sheetContext).textTheme.bodySmall,
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            'TRACK OPTIONS',
-                            style: Theme.of(sheetContext).textTheme.labelSmall
-                                ?.copyWith(letterSpacing: .8),
-                          ),
-                        ],
-                      ),
+    final isCurrentTrack = _current?.id == track.id;
+    _trackActionsForCurrentId = isCurrentTrack ? track.id : null;
+    BuildContext? actionSheetContext;
+    void closeActionSheet() {
+      final sheetContext = actionSheetContext;
+      if (sheetContext == null || !sheetContext.mounted) return;
+      final route = ModalRoute.of(sheetContext);
+      if (route == null || !route.isActive) return;
+      final navigator = Navigator.of(sheetContext);
+      if (route.isCurrent) {
+        navigator.pop();
+      } else {
+        navigator.removeRoute(route);
+      }
+    }
+
+    int? action;
+    try {
+      action = await showModalBottomSheet<int>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        showDragHandle: true,
+        sheetAnimationStyle: _sheetAnimation(context),
+        builder: (sheetContext) {
+          actionSheetContext = sheetContext;
+          if (isCurrentTrack) _closeTrackActionsSheet = closeActionSheet;
+          return ValueListenableBuilder<Color>(
+            valueListenable: widget.artworkAccent,
+            builder: (context, accent, _) => Theme(
+              data: _themeWithAccent(sheetContext, accent),
+              child: SafeArea(
+                top: false,
+                bottom: false,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(sheetContext).height * .82,
+                  ),
+                  child: SingleChildScrollView(
+                    padding: EdgeInsets.fromLTRB(
+                      12,
+                      0,
+                      12,
+                      MediaQuery.viewPaddingOf(sheetContext).bottom + 16,
                     ),
-                  ],
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.fromLTRB(4, 2, 4, 10),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: LumaColors.surfaceRaised,
+                            borderRadius: BorderRadius.circular(LumaRadii.card),
+                          ),
+                          child: Row(
+                            children: [
+                              TrackCover(
+                                track: track,
+                                size: 52,
+                                radius: LumaRadii.artwork,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      track.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(sheetContext)
+                                          .textTheme
+                                          .titleMedium,
+                                    ),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      track.artist,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(sheetContext)
+                                          .textTheme
+                                          .bodySmall,
+                                    ),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      'TRACK OPTIONS',
+                                      style: Theme.of(sheetContext)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(letterSpacing: .8),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Material(
+                          color: LumaColors.surfaceRaised,
+                          borderRadius: BorderRadius.circular(LumaRadii.card),
+                          clipBehavior: Clip.antiAlias,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              ListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                minVerticalPadding: 12,
+                                leading: Icon(
+                                  _offline.any((item) => item.id == track.id)
+                                      ? Icons.download_done_rounded
+                                      : Icons.download_for_offline_outlined,
+                                ),
+                                title: Text(
+                                  _offline.any((item) => item.id == track.id)
+                                      ? 'Remove download'
+                                      : 'Save offline',
+                                ),
+                                onTap:
+                                    track.isLocal &&
+                                        !_offline.any(
+                                          (item) => item.id == track.id,
+                                        )
+                                    ? null
+                                    : () => Navigator.pop(sheetContext, 0),
+                              ),
+                              const Divider(
+                                height: 1,
+                                color: LumaColors.border,
+                                indent: 52,
+                              ),
+                              ListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                minVerticalPadding: 12,
+                                leading: const Icon(Icons.playlist_add_rounded),
+                                title: const Text('Play next'),
+                                subtitle: const Text(
+                                  'Add to the listening sequence',
+                                ),
+                                onTap: () => Navigator.pop(sheetContext, 1),
+                              ),
+                              const Divider(
+                                height: 1,
+                                color: LumaColors.border,
+                                indent: 52,
+                              ),
+                              ListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                minVerticalPadding: 12,
+                                leading: const Icon(
+                                  Icons.bookmark_add_outlined,
+                                ),
+                                title: const Text('Listen later'),
+                                subtitle: const Text(
+                                  'Add to the end of the listening sequence',
+                                ),
+                                onTap: () => Navigator.pop(sheetContext, 4),
+                              ),
+                              const Divider(
+                                height: 1,
+                                color: LumaColors.border,
+                                indent: 52,
+                              ),
+                              ListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                minVerticalPadding: 12,
+                                leading: const Icon(Icons.playlist_add_rounded),
+                                title: const Text('Add to playlist'),
+                                subtitle: Text(
+                                  _playlists.isEmpty
+                                      ? 'Choose or create a playlist'
+                                      : '${_playlists.length} ${_playlists.length == 1 ? 'playlist' : 'playlists'} available',
+                                ),
+                                onTap: () => Navigator.pop(sheetContext, 2),
+                              ),
+                              const Divider(
+                                height: 1,
+                                color: LumaColors.border,
+                                indent: 52,
+                              ),
+                              ListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                minVerticalPadding: 12,
+                                leading: const Icon(Icons.add_rounded),
+                                title: const Text('New playlist'),
+                                subtitle: const Text('Start with this song'),
+                                onTap: () => Navigator.pop(sheetContext, 3),
+                              ),
+                              if (LumaShareLinks.canShareTrack(track)) ...[
+                                const Divider(
+                                  height: 1,
+                                  color: LumaColors.border,
+                                  indent: 52,
+                                ),
+                                ListTile(
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                  ),
+                                  minVerticalPadding: 12,
+                                  leading: const Icon(Icons.link_rounded),
+                                  title: const Text('Copy song link'),
+                                  subtitle: const Text(
+                                    'Open this track on the Luma website',
+                                  ),
+                                  onTap: () => Navigator.pop(sheetContext, 5),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-                leading: Icon(
-                  _offline.any((item) => item.id == track.id)
-                      ? Icons.download_done_rounded
-                      : Icons.download_for_offline_outlined,
-                ),
-                title: Text(
-                  _offline.any((item) => item.id == track.id)
-                      ? 'Remove download'
-                      : 'Save offline',
-                ),
-                onTap:
-                    track.isLocal &&
-                        !_offline.any((item) => item.id == track.id)
-                    ? null
-                    : () => Navigator.pop(sheetContext, 0),
-              ),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-                leading: const Icon(Icons.playlist_add_rounded),
-                title: const Text('Play next'),
-                subtitle: const Text('Add to the listening sequence'),
-                onTap: () => Navigator.pop(sheetContext, 1),
-              ),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-                leading: const Icon(Icons.bookmark_add_outlined),
-                title: const Text('Listen later'),
-                subtitle: const Text(
-                  'Add to the end of the listening sequence',
-                ),
-                onTap: () => Navigator.pop(sheetContext, 4),
-              ),
-              const Divider(),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-                leading: const Icon(Icons.playlist_add_rounded),
-                title: const Text('Add to playlist'),
-                subtitle: Text(
-                  _playlists.isEmpty
-                      ? 'Choose or create a playlist'
-                      : '${_playlists.length} ${_playlists.length == 1 ? 'playlist' : 'playlists'} available',
-                ),
-                onTap: () => Navigator.pop(sheetContext, 2),
-              ),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-                leading: const Icon(Icons.add_rounded),
-                title: const Text('New playlist with this song'),
-                onTap: () => Navigator.pop(sheetContext, 3),
-              ),
-              if (LumaShareLinks.canShareTrack(track)) ...[
-                const Divider(),
-                ListTile(
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 10),
-                  leading: const Icon(Icons.link_rounded),
-                  title: const Text('Copy song link'),
-                  subtitle: const Text('Open this track on the Luma website'),
-                  onTap: () => Navigator.pop(sheetContext, 5),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
+            ),
+          );
+        },
+      );
+    } finally {
+      if (identical(_closeTrackActionsSheet, closeActionSheet)) {
+        _closeTrackActionsSheet = null;
+      }
+      if (_trackActionsForCurrentId == track.id) {
+        _trackActionsForCurrentId = null;
+      }
+    }
     if (!mounted || action == null) return;
     switch (action) {
       case 0:
@@ -5617,7 +5973,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       'Add to playlist',
                       style: TextStyle(
                         fontSize: 20,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
                     const SizedBox(height: 4),
@@ -5867,29 +6223,111 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     if (value == 2) _scheduleLibraryScrubberVisibilityCheck();
   }
 
-  void _onCompactNavigationDragStart(DragStartDetails _) {
+  bool get _canSwipePrimaryNavigation =>
+      !_playerOpen &&
+      _navIndex >= 0 &&
+      _navIndex <= 3 &&
+      _primaryNavigationIndex >= 0 &&
+      _primaryNavigationIndex <= 3 &&
+      _catalogEntity == null &&
+      !(_navIndex == 1 && _activeGenre != null) &&
+      !(_navIndex == 2 && _selectedPlaylistId != null) &&
+      !(_navIndex == 1 && _search.isOpen);
+
+  void _onCompactNavigationPointerDown(PointerDownEvent event) {
+    if (_compactNavPointer != null || !_canSwipePrimaryNavigation) return;
+    _compactNavPointer = event.pointer;
+    _compactNavDragStartPosition = event.position;
     _compactNavDragDistance = 0;
+    _compactNavAxisResolved = false;
+    _compactNavHorizontalGesture = false;
+    _compactNavHorizontalChildScroll = false;
+    _compactNavDragOffset.value = 0;
+    _compactNavVelocityTracker = VelocityTracker.withKind(event.kind)
+      ..addPosition(event.timeStamp, event.position);
   }
 
-  void _onCompactNavigationDragUpdate(DragUpdateDetails details) {
-    _compactNavDragDistance += details.delta.dx;
-  }
-
-  void _onCompactNavigationDragEnd(DragEndDetails details) {
-    if (_playerOpen ||
-        _primaryNavigationIndex < 0 ||
-        _primaryNavigationIndex > 2 ||
-        _search.isOpen) {
+  void _onCompactNavigationPointerMove(PointerMoveEvent event) {
+    if (event.pointer != _compactNavPointer ||
+        _compactNavHorizontalChildScroll) {
       return;
     }
+    _compactNavVelocityTracker?.addPosition(event.timeStamp, event.position);
+    final start = _compactNavDragStartPosition;
+    if (start == null) return;
+    final displacement = event.position - start;
+    if (!_compactNavAxisResolved) {
+      if (displacement.distance < 12) return;
+      _compactNavAxisResolved = true;
+      _compactNavHorizontalGesture =
+          displacement.dx.abs() > displacement.dy.abs();
+    }
+    if (!_compactNavHorizontalGesture || !_canSwipePrimaryNavigation) return;
+    final isDraggingOutwardAtEdge =
+        (_primaryNavigationIndex == 0 && displacement.dx > 0) ||
+        (_primaryNavigationIndex == 3 && displacement.dx < 0);
+    _compactNavDragDistance = isDraggingOutwardAtEdge ? 0 : displacement.dx;
+    _compactNavDragOffset.value = (_compactNavDragDistance * .55)
+        .clamp(-88.0, 88.0)
+        .toDouble();
+  }
 
-    final distance = _compactNavDragDistance;
-    final velocity = details.primaryVelocity ?? 0;
-    final isSwipe =
-        distance.abs() >= 72 || (distance.abs() >= 28 && velocity.abs() >= 520);
+  bool _onCompactNavigationScroll(ScrollNotification notification) {
+    final isUserHorizontalScroll =
+        notification.metrics.axis == Axis.horizontal &&
+        ((notification is ScrollStartNotification &&
+                notification.dragDetails != null) ||
+            (notification is ScrollUpdateNotification &&
+                notification.dragDetails != null));
+    if (_compactNavPointer != null && isUserHorizontalScroll) {
+      _compactNavHorizontalChildScroll = true;
+      _compactNavHorizontalGesture = false;
+      _compactNavDragDistance = 0;
+      _compactNavDragOffset.value = 0;
+    }
+    return false;
+  }
+
+  void _onCompactNavigationPointerUp(PointerUpEvent event) {
+    if (event.pointer != _compactNavPointer) return;
+    _compactNavVelocityTracker?.addPosition(event.timeStamp, event.position);
+    final start = _compactNavDragStartPosition;
+    final distance = start == null ? 0.0 : event.position.dx - start.dx;
+    final velocity =
+        _compactNavVelocityTracker?.getVelocity().pixelsPerSecond.dx ?? 0;
+    final canNavigate =
+        !_compactNavHorizontalChildScroll &&
+        _compactNavHorizontalGesture &&
+        _canSwipePrimaryNavigation;
+    _resetCompactNavigationPointer();
+    if (canNavigate) _finishCompactNavigationSwipe(distance, velocity);
+  }
+
+  void _onCompactNavigationPointerCancel(PointerCancelEvent event) {
+    if (event.pointer == _compactNavPointer) {
+      _resetCompactNavigationPointer();
+    }
+  }
+
+  void _resetCompactNavigationPointer() {
+    _compactNavPointer = null;
+    _compactNavDragStartPosition = null;
+    _compactNavVelocityTracker = null;
+    _compactNavAxisResolved = false;
+    _compactNavHorizontalGesture = false;
+    _compactNavHorizontalChildScroll = false;
+    _compactNavDragDistance = 0;
+    _compactNavDragOffset.value = 0;
+  }
+
+  void _finishCompactNavigationSwipe(double distance, double velocity) {
+    if (!_canSwipePrimaryNavigation) return;
+
+    final isSwipe = distance.abs() >= 56 || velocity.abs() >= 360;
     if (!isSwipe) return;
 
-    final destination = _primaryNavigationIndex + (distance < 0 ? 1 : -1);
+    final direction = distance.abs() >= 12 ? distance.sign : velocity.sign;
+    final destination = _primaryNavigationIndex + (direction < 0 ? 1 : -1);
     if (destination < 0 || destination > 3) return;
     unawaited(HapticFeedback.selectionClick());
     _changeNav(destination);
@@ -5969,14 +6407,20 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           valueListenable: widget.artworkAccent,
           builder: (context, accent, _) => Theme(
             data: _themeWithAccent(sheetContext, accent),
-            child: _ListenTogetherSheet(
+            child: ListenTogetherSheet(
               track: track,
+              canCreateRoom:
+                  track != null && ListeningRoomTrackPolicy.canShare(track),
               roomState: _listenTogetherView,
               onJoinRoom: _joinListeningRoom,
               onCreateRoom: (minutes) =>
                   _createListeningRoom(durationMinutes: minutes),
               onShareRoom: _shareListeningRoom,
               onLeaveRoom: _leaveListeningRoom,
+              onSearchRequestTracks: _searchListeningRoomTracks,
+              onRequestTrack: _requestListeningRoomTrack,
+              onResolveTrackRequest: _resolveListeningRoomTrackRequest,
+              canQueueRequest: _canQueueListeningRoomRequest,
               onShareTrack: track != null && LumaShareLinks.canShareTrack(track)
                   ? () {
                       Navigator.pop(sheetContext);
@@ -6014,7 +6458,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
     _joiningListeningRoomCode = code;
     _listeningRoomTimer?.cancel();
-    _listenTogetherView.value = _ListenTogetherViewState(
+    _listenTogetherView.value = ListenTogetherViewState(
       roomCode: code,
       isBusy: true,
       message: 'Joining listening room…',
@@ -6026,7 +6470,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       );
       _lastListeningRoomParticipantPing = DateTime.now();
       if (!mounted) return;
-      _listenTogetherView.value = _ListenTogetherViewState(
+      _listenTogetherView.value = ListenTogetherViewState(
         snapshot: snapshot,
         roomCode: code,
         message: 'Following the host’s playback.',
@@ -6041,15 +6485,146 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
   }
 
+  Future<List<Track>> _searchListeningRoomTracks(String query) async {
+    if (_baseUrl.isEmpty) {
+      throw StateError('Connect to the Luma catalog to search for a song.');
+    }
+    final bundle = await LumaApi(_client, _baseUrl).searchBundle(
+      query,
+      trackLimit: 10,
+      entityLimit: 1,
+      timeout: const Duration(seconds: 15),
+    );
+    return bundle.tracks
+        .where(ListeningRoomTrackPolicy.canBeRequested)
+        .take(8)
+        .toList(growable: false);
+  }
+
+  Future<void> _requestListeningRoomTrack(Track track) async {
+    final state = _listenTogetherView.value;
+    final code = state.roomCode;
+    if (state.isHost ||
+        code == null ||
+        !ListeningRoomTrackPolicy.canBeRequested(track)) {
+      return;
+    }
+    if (_listeningRoomRequestInFlight) return;
+    _listeningRoomRequestInFlight = true;
+    try {
+      final snapshot = await _listeningRoomRepository.requestTrack(
+        code: code,
+        track: track,
+        displayName: _profileName,
+      );
+      if (!mounted || _listenTogetherView.value.roomCode != code) return;
+      _listenTogetherView.value = ListenTogetherViewState(
+        snapshot: snapshot,
+        roomCode: code,
+        inviteLink: state.inviteLink,
+        message: 'Song request sent to the host.',
+      );
+    } catch (error) {
+      if (mounted && _listenTogetherView.value.roomCode == code) {
+        _setListeningRoomFailure(error, roomCode: code, preserveRoom: true);
+      }
+    } finally {
+      _listeningRoomRequestInFlight = false;
+    }
+  }
+
+  bool _canQueueListeningRoomRequest(Track track) {
+    final current = _current;
+    final playable = _resolvePlayableTrack(track);
+    if (_queue.any((queued) => queued.id == playable.id) ||
+        current?.id == playable.id) {
+      return false;
+    }
+    if (current?.isLocal == true) {
+      return playable.isLocal && playable.source == current!.source;
+    }
+    return !playable.isLocal;
+  }
+
+  Future<void> _resolveListeningRoomTrackRequest(
+    ListeningRoomTrackRequest request,
+    ListeningRoomRequestAction action,
+  ) async {
+    final state = _listenTogetherView.value;
+    final code = state.roomCode;
+    if (!state.isHost || code == null || !request.isPending) return;
+    if (_listeningRoomRequestInFlight) return;
+    _listeningRoomRequestInFlight = true;
+    var playbackChanged = false;
+    try {
+      if (action == ListeningRoomRequestAction.playNow) {
+        final playable = _resolvePlayableTrack(request.track);
+        if (_maintenanceMode &&
+            !playable.isLocal &&
+            !_offline.any((item) => item.id == playable.id)) {
+          _showFeedback(
+            'Maintenance is active; this song cannot play online right now.',
+          );
+          return;
+        }
+        final upcoming = _queue
+            .skip(max(0, _currentQueueIndex + 1))
+            .where((item) => item.id != playable.id)
+            .toList(growable: false);
+        await _play(request.track, [request.track, ...upcoming]);
+        playbackChanged = _current?.id == playable.id;
+      } else if (action == ListeningRoomRequestAction.playNext) {
+        if (!_canQueueListeningRoomRequest(request.track)) {
+          _showFeedback(
+            'This song cannot be added to the current local queue. Choose Play now or use a matching download.',
+          );
+          return;
+        }
+        _enqueueTrack(request.track);
+        final playable = _resolvePlayableTrack(request.track);
+        if (!_queue.any((item) => item.id == playable.id)) return;
+      }
+
+      final snapshot = await _listeningRoomRepository.resolveTrackRequest(
+        code: code,
+        requestId: request.id,
+        action: action,
+      );
+      if (!mounted || _listenTogetherView.value.roomCode != code) return;
+      _listenTogetherView.value = ListenTogetherViewState(
+        snapshot: snapshot,
+        roomCode: code,
+        inviteLink: state.inviteLink,
+        isHost: true,
+        message: switch (action) {
+          ListeningRoomRequestAction.playNow =>
+            'Playing the requested song for everyone.',
+          ListeningRoomRequestAction.playNext =>
+            'The requested song was added to play next.',
+          ListeningRoomRequestAction.reject => 'Song request dismissed.',
+        },
+      );
+    } catch (error) {
+      if (mounted && _listenTogetherView.value.roomCode == code) {
+        _setListeningRoomFailure(error, roomCode: code, preserveRoom: true);
+      }
+    } finally {
+      _listeningRoomRequestInFlight = false;
+      if (playbackChanged && mounted) {
+        unawaited(_syncHostListeningRoom(force: true));
+      }
+    }
+  }
+
   Future<void> _createListeningRoom({int durationMinutes = 30}) async {
     final track = _current;
-    if (track == null || track.isLocal) {
-      _listenTogetherView.value = const _ListenTogetherViewState(
-        error: 'Start an online Luma track before creating a room.',
+    if (track == null || !ListeningRoomTrackPolicy.canShare(track)) {
+      _listenTogetherView.value = const ListenTogetherViewState(
+        error: 'This track has no matching online Luma version to share with guests.',
       );
       return;
     }
-    _listenTogetherView.value = const _ListenTogetherViewState(
+    _listenTogetherView.value = const ListenTogetherViewState(
       isBusy: true,
       message: 'Creating a private invite…',
     );
@@ -6064,7 +6639,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       if (!mounted) return;
       _lastListeningRoomHostSync = DateTime.now();
       _lastListeningRoomParticipantPing = DateTime.now();
-      _listenTogetherView.value = _ListenTogetherViewState(
+      _listenTogetherView.value = ListenTogetherViewState(
         snapshot: invite.snapshot,
         roomCode: invite.code,
         inviteLink: invite.link,
@@ -6091,7 +6666,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       );
     } catch (error) {
       if (mounted) {
-        _listenTogetherView.value = _ListenTogetherViewState(
+        _listenTogetherView.value = ListenTogetherViewState(
           snapshot: state.snapshot,
           roomCode: state.roomCode,
           inviteLink: state.inviteLink,
@@ -6124,7 +6699,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
     }
     _lastListeningRoomParticipantPing = null;
-    _listenTogetherView.value = const _ListenTogetherViewState();
+    _listenTogetherView.value = const ListenTogetherViewState();
   }
 
   void _startListeningRoomPolling() {
@@ -6153,7 +6728,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       return;
     }
     if (_listeningRoomRequestInFlight) return;
-    if (track.isLocal) {
+    if (!ListeningRoomTrackPolicy.canShare(track)) {
       await _leaveListeningRoom();
       return;
     }
@@ -6176,7 +6751,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       );
       if (!mounted || _listenTogetherView.value.roomCode != code) return;
       _lastListeningRoomHostSync = DateTime.now();
-      _listenTogetherView.value = _ListenTogetherViewState(
+      _listenTogetherView.value = ListenTogetherViewState(
         snapshot: snapshot,
         roomCode: code,
         inviteLink: state.inviteLink,
@@ -6213,7 +6788,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           : await _listeningRoomRepository.read(code);
       if (shouldTouch) _lastListeningRoomParticipantPing = DateTime.now();
       if (!mounted || _listenTogetherView.value.roomCode != code) return;
-      _listenTogetherView.value = _ListenTogetherViewState(
+      _listenTogetherView.value = ListenTogetherViewState(
         snapshot: snapshot,
         roomCode: code,
         message: 'Following the host’s playback.',
@@ -6273,7 +6848,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   void _setListeningRoomStatus(String message) {
     final state = _listenTogetherView.value;
-    _listenTogetherView.value = _ListenTogetherViewState(
+    _listenTogetherView.value = ListenTogetherViewState(
       snapshot: state.snapshot,
       roomCode: state.roomCode,
       inviteLink: state.inviteLink,
@@ -6310,7 +6885,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         unawaited(_listeningRoomRepository.forgetHostCapability(expiredCode));
       }
     }
-    _listenTogetherView.value = _ListenTogetherViewState(
+    _listenTogetherView.value = ListenTogetherViewState(
       snapshot: preserveRoom ? previous.snapshot : null,
       roomCode: roomCode ?? previous.roomCode,
       inviteLink: preserveRoom && !expired ? previous.inviteLink : null,
@@ -6334,164 +6909,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     );
   }
 
-  Widget _moreSectionLabel(BuildContext context, String label) => Text(
-    label,
-    style: Theme.of(context).textTheme.labelSmall
-        ?.copyWith(letterSpacing: 1, fontWeight: FontWeight.w700),
-  );
-
-  Widget _moreSwitchTile({
-    required BuildContext context,
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required bool value,
-    required ValueChanged<bool> onChanged,
-  }) => SwitchListTile.adaptive(
-    value: value,
-    onChanged: (next) {
-      HapticFeedback.selectionClick();
-      onChanged(next);
-    },
-    secondary: Icon(icon, color: LumaColors.muted),
-    title: Text(title, style: Theme.of(context).textTheme.titleMedium),
-    subtitle: Text(subtitle, style: Theme.of(context).textTheme.bodySmall),
-    activeTrackColor: widget.artworkAccent.value,
-    activeThumbColor: LumaColors.background,
-    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-  );
-
-  Widget _morePreferenceDivider() => Divider(
-    height: 1,
-    thickness: 1,
-    indent: 54,
-    endIndent: 12,
-    color: LumaColors.ink.withValues(alpha: .06),
-  );
-
-  Widget _moreHubCard({
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required VoidCallback onTap,
-  }) => Material(
-    color: LumaColors.surface,
-    borderRadius: BorderRadius.circular(LumaRadii.control),
-    child: InkWell(
-      borderRadius: BorderRadius.circular(LumaRadii.control),
-      onTap: onTap,
-      child: Container(
-        constraints: const BoxConstraints(minHeight: 82),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        child: Row(
-          children: [
-            Icon(icon, size: 21, color: LumaColors.muted),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: LumaColors.muted,
-                      fontSize: 11,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-
-  Widget _moreActionGroup() => Material(
-    color: LumaColors.surface,
-    borderRadius: BorderRadius.circular(LumaRadii.card),
-    clipBehavior: Clip.antiAlias,
-    child: Column(
-      children: [
-        _moreActionTile(
-          icon: Icons.public_rounded,
-          title: 'Community',
-          subtitle: 'Shared playlists',
-          onTap: () => unawaited(_openCommunityPlaylists()),
-        ),
-        _morePreferenceDivider(),
-        _moreActionTile(
-          icon: Icons.feedback_outlined,
-          title: 'Feedback',
-          subtitle: 'Report an issue',
-          onTap: () => unawaited(_openReportComposer()),
-        ),
-        _morePreferenceDivider(),
-        _moreActionTile(
-          icon: Icons.headphones_rounded,
-          title: 'Listen together',
-          subtitle: 'Join a friend or start a temporary room',
-          onTap: () => unawaited(_openListenTogetherSheet()),
-        ),
-      ],
-    ),
-  );
-
-  Widget _moreActionTile({
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required VoidCallback onTap,
-  }) => InkWell(
-    onTap: onTap,
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 68),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-        child: Row(
-          children: [
-            Icon(icon, size: 21, color: LumaColors.muted),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    subtitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: LumaColors.muted,
-                      fontSize: 11,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const Icon(Icons.chevron_right_rounded, color: LumaColors.muted),
-          ],
-        ),
-      ),
-    ),
-  );
-
   Future<void> _openAccountSettings() async {
+    final profileNameController = TextEditingController(text: _profileName);
+    var editAccent = _profileAccent;
+    var profileEditorSaving = false;
+    var profileDetailsExpanded = false;
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -6516,9 +6938,207 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   _sheetBottomClearance(sheetContext),
                 ),
                 children: [
-                  Text(
-                    'Listener profile',
-                    style: Theme.of(sheetContext).textTheme.titleLarge,
+                  StatefulBuilder(
+                    builder: (detailsContext, setDetailsState) => Column(
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                'Listener profile',
+                                style: Theme.of(detailsContext)
+                                    .textTheme
+                                    .titleLarge,
+                              ),
+                            ),
+                            TextButton.icon(
+                              onPressed: () => setDetailsState(
+                                () => profileDetailsExpanded =
+                                    !profileDetailsExpanded,
+                              ),
+                              icon: const Icon(Icons.edit_outlined, size: 17),
+                              label: Text(
+                                profileDetailsExpanded ? 'Done' : 'Edit',
+                              ),
+                            ),
+                          ],
+                        ),
+                        AnimatedSize(
+                          duration: LumaMotion.duration(
+                            detailsContext,
+                            LumaMotion.ui,
+                          ),
+                          curve: LumaMotion.enterCurve,
+                          alignment: Alignment.topCenter,
+                          child: profileDetailsExpanded
+                              ? StatefulBuilder(
+                                  builder: (editorContext, setEditorState) => Container(
+                                    padding: const EdgeInsets.all(14),
+                                    decoration: BoxDecoration(
+                                      color: LumaColors.surfaceRaised,
+                                      borderRadius: BorderRadius.circular(
+                                        LumaRadii.card,
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          'PROFILE DETAILS',
+                                          style: Theme.of(editorContext)
+                                              .textTheme
+                                              .labelSmall
+                                              ?.copyWith(letterSpacing: 1),
+                                        ),
+                                        const SizedBox(height: 9),
+                                        TextField(
+                                          controller: profileNameController,
+                                          maxLength: 60,
+                                          decoration: const InputDecoration(
+                                            labelText: 'Listener name',
+                                            counterText: '',
+                                          ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                        const Text('Profile color'),
+                                        const SizedBox(height: 9),
+                                        Wrap(
+                                          spacing: 9,
+                                          runSpacing: 9,
+                                          children: [
+                                            for (final color
+                                                in LumaColors.profilePalette)
+                                              InkWell(
+                                                onTap: () => setEditorState(
+                                                  () => editAccent = _colorHex(
+                                                    color,
+                                                  ),
+                                                ),
+                                                borderRadius:
+                                                    BorderRadius.circular(99),
+                                                child: AnimatedContainer(
+                                                  duration: LumaMotion.duration(
+                                                    editorContext,
+                                                    LumaMotion.ui,
+                                                  ),
+                                                  width: 30,
+                                                  height: 30,
+                                                  decoration: BoxDecoration(
+                                                    color: color,
+                                                    shape: BoxShape.circle,
+                                                    border: Border.all(
+                                                      color:
+                                                          editAccent ==
+                                                              _colorHex(color)
+                                                          ? LumaColors.ink
+                                                          : Colors.transparent,
+                                                      width: 2,
+                                                    ),
+                                                  ),
+                                                  child:
+                                                      editAccent ==
+                                                          _colorHex(color)
+                                                      ? const Icon(
+                                                          Icons.check_rounded,
+                                                          size: 16,
+                                                          color: LumaColors.ink,
+                                                        )
+                                                      : null,
+                                                ),
+                                              ),
+                                          ],
+                                        ),
+                                        const SizedBox(height: 12),
+                                        Row(
+                                          children: [
+                                            Expanded(
+                                              child: TextButton.icon(
+                                                onPressed: _editProfile,
+                                                icon: const Icon(
+                                                  Icons.photo_camera_outlined,
+                                                  size: 17,
+                                                ),
+                                                label: const Text(
+                                                  'Photo & privacy',
+                                                ),
+                                              ),
+                                            ),
+                                            FilledButton.icon(
+                                              onPressed:
+                                                  _accountBusy ||
+                                                      profileEditorSaving
+                                                  ? null
+                                                  : () async {
+                                                      final name =
+                                                          profileNameController
+                                                              .text
+                                                              .trim();
+                                                      if (name.isEmpty) {
+                                                        return;
+                                                      }
+                                                      if (editorContext
+                                                          .mounted) {
+                                                        setEditorState(
+                                                          () =>
+                                                              profileEditorSaving =
+                                                                  true,
+                                                        );
+                                                      }
+                                                      try {
+                                                        await _persistProfileEdits(
+                                                          name: name,
+                                                          avatar:
+                                                              _profileAvatar
+                                                                  .isEmpty
+                                                              ? _googleAccount
+                                                                        ?.avatarUrl ??
+                                                                    ''
+                                                              : _profileAvatar,
+                                                          accent: editAccent,
+                                                          shareListeningStats:
+                                                              _publicProfileEnabled ??
+                                                              false,
+                                                        );
+                                                      } finally {
+                                                        if (editorContext
+                                                            .mounted) {
+                                                          setEditorState(
+                                                            () =>
+                                                                profileEditorSaving =
+                                                                    false,
+                                                          );
+                                                        }
+                                                      }
+                                                    },
+                                              icon: profileEditorSaving
+                                                  ? const SizedBox.square(
+                                                      dimension: 16,
+                                                      child:
+                                                          CircularProgressIndicator(
+                                                            strokeWidth: 2,
+                                                          ),
+                                                    )
+                                                  : const Icon(
+                                                      Icons.check_rounded,
+                                                      size: 18,
+                                                    ),
+                                              label: Text(
+                                                profileEditorSaving
+                                                    ? 'Saving'
+                                                    : 'Save',
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                              : const SizedBox.shrink(),
+                        ),
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 6),
                   const Text(
@@ -6529,12 +7149,36 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   _profileListeningStatsCard(),
                   const SizedBox(height: 16),
                   if (_googleAccount == null) ...[
-                    const ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: Icon(Icons.cloud_off_outlined),
-                      title: Text('Saved on this device'),
-                      subtitle: Text(
-                        'Connect Google to use this library on other devices.',
+                    Container(
+                      padding: const EdgeInsets.all(13),
+                      decoration: BoxDecoration(
+                        color: LumaColors.surfaceRaised,
+                        borderRadius: BorderRadius.circular(LumaRadii.card),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(Icons.cloud_off_outlined, color: accent),
+                          const SizedBox(width: 11),
+                          const Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'Saved on this device',
+                                  style: TextStyle(fontWeight: FontWeight.w700),
+                                ),
+                                SizedBox(height: 2),
+                                Text(
+                                  'Connect Google to use this library on other devices.',
+                                  style: TextStyle(
+                                    color: LumaColors.muted,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                     if (_accountError != null) ...[
@@ -6595,72 +7239,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       label: const Text('Connect Google account'),
                     ),
                   ] else ...[
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: widget.artworkAccent.value.withValues(
-                          alpha: .10,
-                        ),
-                        borderRadius: BorderRadius.circular(LumaRadii.card),
-                      ),
-                      child: Row(
-                        children: [
-                          _profileAvatarWidget(
-                            avatar: _profileAvatar.isEmpty
-                                ? _googleAccount!.avatarUrl
-                                : _profileAvatar,
-                            name: _profileName,
-                            accent: _profileAccent,
-                            radius: 21,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'ACTIVE LISTENER',
-                                  style: TextStyle(
-                                    color: LumaColors.muted,
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w700,
-                                    letterSpacing: .8,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  _profileName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                                Text(
-                                  _googleAccount!.email,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: LumaColors.muted,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          Icon(
-                            Icons.check_circle_rounded,
-                            color: widget.artworkAccent.value,
-                            size: 19,
-                          ),
-                        ],
-                      ),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: () => _editProfile(),
-                      icon: const Icon(Icons.manage_accounts_outlined),
-                      label: const Text('Edit profile'),
-                    ),
                     OutlinedButton.icon(
                       onPressed: _accountBusy || _cloudProfileId == null
                           ? null
@@ -6785,8 +7363,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                                     .labelLarge
                                                     ?.copyWith(
                                                       fontWeight: active
-                                                          ? FontWeight.w800
-                                                          : FontWeight.w600,
+                                                          ? FontWeight.w700
+                                                          : FontWeight.w500,
                                                     ),
                                               ),
                                               const SizedBox(height: 4),
@@ -6844,6 +7422,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         ),
       ),
     );
+    profileNameController.dispose();
   }
 
   Future<void> _createListenerProfile() async {
@@ -7227,9 +7806,25 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       ),
     );
     final name = nameController.text.trim();
+    nameController.dispose();
     if (saved != true || !mounted) return;
+    await _persistProfileEdits(
+      name: name,
+      avatar: avatar,
+      accent: accent,
+      shareListeningStats: shareListeningStats,
+    );
+  }
+
+  Future<void> _persistProfileEdits({
+    required String name,
+    required String avatar,
+    required String accent,
+    required bool shareListeningStats,
+  }) async {
+    if (name.trim().isEmpty || !mounted) return;
     setState(() {
-      _profileName = name;
+      _profileName = name.trim();
       _profileAvatar = avatar;
       _profileAccent = accent;
       _publicProfileEnabled = shareListeningStats;
@@ -7292,206 +7887,228 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       showDragHandle: true,
       sheetAnimationStyle: _sheetAnimation(context),
       backgroundColor: LumaColors.surface,
-      builder: (sheetContext) => SafeArea(
-        top: false,
-        bottom: false,
-        child: StatefulBuilder(
-          builder: (context, setSheetState) {
-            final query = searchText.trim().toLowerCase();
-            final items = _communityPlaylists.where((item) {
-              if (query.isEmpty) return true;
-              return [
-                item['name'],
-                item['description'],
-                item['ownerName'],
-              ].any((value) => '$value'.toLowerCase().contains(query));
-            }).toList();
-            items.sort((left, right) {
-              if (sortOrder == 'popular') {
-                final countOrder = ((right['trackCount'] as num?)?.toInt() ?? 0)
-                    .compareTo((left['trackCount'] as num?)?.toInt() ?? 0);
-                if (countOrder != 0) return countOrder;
-              } else if (sortOrder == 'az') {
-                return '${left['name'] ?? ''}'.toLowerCase().compareTo(
-                  '${right['name'] ?? ''}'.toLowerCase(),
-                );
-              } else {
-                int timestamp(Map<String, dynamic> playlist) {
-                  final raw = playlist['publishedAt'];
-                  if (raw is num) return raw.toInt();
-                  return DateTime.tryParse('$raw')?.millisecondsSinceEpoch ?? 0;
+      builder: (sheetContext) => ValueListenableBuilder<Color>(
+        valueListenable: widget.artworkAccent,
+        builder: (themeContext, accent, _) => Theme(
+          data: _themeWithAccent(themeContext, accent),
+          child: SafeArea(
+            top: false,
+            bottom: false,
+            child: StatefulBuilder(
+              builder: (context, setSheetState) {
+                final query = searchText.trim().toLowerCase();
+                final items = _communityPlaylists.where((item) {
+                  if (query.isEmpty) return true;
+                  return [
+                    item['name'],
+                    item['description'],
+                    item['ownerName'],
+                  ].any((value) => '$value'.toLowerCase().contains(query));
+                }).toList();
+                items.sort((left, right) {
+                  if (sortOrder == 'popular') {
+                    final countOrder =
+                        ((right['trackCount'] as num?)?.toInt() ?? 0).compareTo(
+                          (left['trackCount'] as num?)?.toInt() ?? 0,
+                        );
+                    if (countOrder != 0) return countOrder;
+                  } else if (sortOrder == 'az') {
+                    return '${left['name'] ?? ''}'.toLowerCase().compareTo(
+                      '${right['name'] ?? ''}'.toLowerCase(),
+                    );
+                  } else {
+                    int timestamp(Map<String, dynamic> playlist) {
+                      final raw = playlist['publishedAt'];
+                      if (raw is num) return raw.toInt();
+                      return DateTime.tryParse('$raw')
+                              ?.millisecondsSinceEpoch ??
+                          0;
+                    }
+
+                    final dateOrder = timestamp(right)
+                        .compareTo(timestamp(left));
+                    if (dateOrder != 0) return dateOrder;
+                  }
+                  return '${left['name'] ?? ''}'.toLowerCase().compareTo(
+                    '${right['name'] ?? ''}'.toLowerCase(),
+                  );
+                });
+                final shownCount = min(visibleCount, items.length);
+                final visibleItems = items
+                    .take(shownCount)
+                    .toList(growable: false);
+
+                Widget sortPill(String value, String label) {
+                  final selected = sortOrder == value;
+                  return Semantics(
+                    button: true,
+                    selected: selected,
+                    child: Material(
+                      color: selected
+                          ? accent.withValues(alpha: .14)
+                          : LumaColors.surfaceRaised,
+                      borderRadius: BorderRadius.circular(999),
+                      child: InkWell(
+                        onTap: () => setSheetState(() => sortOrder = value),
+                        borderRadius: BorderRadius.circular(999),
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 40),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          alignment: Alignment.center,
+                          child: Text(
+                            label,
+                            style: TextStyle(
+                              color: selected ? accent : LumaColors.muted,
+                              fontSize: 12,
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
                 }
 
-                final dateOrder = timestamp(right).compareTo(timestamp(left));
-                if (dateOrder != 0) return dateOrder;
-              }
-              return '${left['name'] ?? ''}'.toLowerCase().compareTo(
-                '${right['name'] ?? ''}'.toLowerCase(),
-              );
-            });
-            final shownCount = min(visibleCount, items.length);
-            final visibleItems = items.take(shownCount).toList(growable: false);
-            return SizedBox(
-              height: min(
-                MediaQuery.sizeOf(context).height *
-                    (_communityPlaylists.length <= 2
-                        ? .62
-                        : _communityPlaylists.length <= 4
-                        ? .76
-                        : .84),
-                760,
-              ),
-              child: Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                'Community playlists',
-                                style: Theme.of(context).textTheme.titleLarge,
-                              ),
-                            ),
-                            Text(
-                              '${_communityPlaylists.length}',
-                              style: Theme.of(context).textTheme.titleMedium
-                                  ?.copyWith(color: LumaColors.muted),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        const Text(
-                          'Find a mix by title or listener, then open it to preview or save it.',
-                          style: TextStyle(color: LumaColors.muted),
-                        ),
-                        const SizedBox(height: 14),
-                        TextField(
-                          onChanged: (value) => setSheetState(() {
-                            searchText = value;
-                            visibleCount = 20;
-                          }),
-                          decoration: InputDecoration(
-                            hintText: 'Search playlists or listeners',
-                            prefixIcon: const Icon(Icons.search_rounded),
-                            isDense: true,
-                            filled: true,
-                            fillColor: LumaColors.background,
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(
-                                LumaRadii.control,
-                              ),
-                              borderSide: const BorderSide(
-                                color: LumaColors.border,
-                              ),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(
-                                LumaRadii.control,
-                              ),
-                              borderSide: const BorderSide(
-                                color: LumaColors.border,
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                _communityPlaylists.isEmpty
-                                    ? 'No playlists shared yet'
-                                    : 'Showing $shownCount of ${items.length} matches',
-                                style: const TextStyle(
-                                  color: LumaColors.muted,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                            DropdownButtonHideUnderline(
-                              child: DropdownButton<String>(
-                                value: sortOrder,
-                                isDense: true,
-                                items: const [
-                                  DropdownMenuItem(
-                                    value: 'recent',
-                                    child: Text('Recently shared'),
-                                  ),
-                                  DropdownMenuItem(
-                                    value: 'popular',
-                                    child: Text('Most songs'),
-                                  ),
-                                  DropdownMenuItem(
-                                    value: 'az',
-                                    child: Text('A–Z'),
-                                  ),
-                                ],
-                                onChanged: (value) {
-                                  if (value != null) {
-                                    setSheetState(() => sortOrder = value);
-                                  }
-                                },
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
+                return SizedBox(
+                  height: min(
+                    MediaQuery.sizeOf(context).height *
+                        (_communityPlaylists.length <= 2
+                            ? .62
+                            : _communityPlaylists.length <= 4
+                            ? .76
+                            : .84),
+                    760,
                   ),
-                  Expanded(
-                    child: items.isEmpty
-                        ? Center(
-                            child: Padding(
-                              padding: const EdgeInsets.all(28),
-                              child: Text(
-                                _communityPlaylists.isEmpty
-                                    ? 'Publish a playlist from your library to start the collection.'
-                                    : 'No playlists match “${searchText.trim()}”. Try another title or listener.',
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(color: LumaColors.muted),
+                  child: Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    'Community playlists',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .titleLarge
+                                        ?.copyWith(fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                                Text(
+                                  '${_communityPlaylists.length}',
+                                  style: Theme.of(context).textTheme.titleMedium
+                                      ?.copyWith(color: LumaColors.muted),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            const Text(
+                              'Find a mix by title or listener, then play it or save it to your library.',
+                              style: TextStyle(color: LumaColors.muted),
+                            ),
+                            const SizedBox(height: 14),
+                            TextField(
+                              onChanged: (value) => setSheetState(() {
+                                searchText = value;
+                                visibleCount = 20;
+                              }),
+                              decoration: const InputDecoration(
+                                hintText: 'Search playlists or listeners',
+                                prefixIcon: Icon(Icons.search_rounded),
+                                isDense: true,
+                                filled: true,
+                                fillColor: LumaColors.surfaceRaised,
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
                               ),
                             ),
-                          )
-                        : ListView.builder(
-                            padding: EdgeInsets.fromLTRB(
-                              18,
-                              0,
-                              18,
-                              _sheetBottomClearance(sheetContext),
+                            const SizedBox(height: 10),
+                            Text(
+                              _communityPlaylists.isEmpty
+                                  ? 'No playlists shared yet'
+                                  : 'Showing $shownCount of ${items.length} matches',
+                              style: const TextStyle(
+                                color: LumaColors.muted,
+                                fontSize: 12,
+                              ),
                             ),
-                            itemCount:
-                                shownCount +
-                                (shownCount < items.length ? 1 : 0),
-                            itemBuilder: (listContext, index) {
-                              if (index == shownCount) {
-                                return Padding(
-                                  padding: const EdgeInsets.only(top: 8),
-                                  child: OutlinedButton.icon(
-                                    onPressed: () =>
-                                        setSheetState(() => visibleCount += 20),
-                                    icon: const Icon(Icons.expand_more_rounded),
-                                    label: Text(
-                                      'Show 20 more (${items.length - shownCount} left)',
+                            const SizedBox(height: 8),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: [
+                                sortPill('recent', 'Recent'),
+                                sortPill('popular', 'Popular'),
+                                sortPill('az', 'A–Z'),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      Expanded(
+                        child: items.isEmpty
+                            ? Center(
+                                child: Padding(
+                                  padding: const EdgeInsets.all(28),
+                                  child: Text(
+                                    _communityPlaylists.isEmpty
+                                        ? 'Publish a playlist from your library to start the collection.'
+                                        : 'No playlists match “${searchText.trim()}”. Try another title or listener.',
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: LumaColors.muted,
                                     ),
                                   ),
-                                );
-                              }
-                              final item = visibleItems[index];
-                              return _communityPlaylistCard(
-                                context: sheetContext,
-                                item: item,
-                              );
-                            },
-                          ),
+                                ),
+                              )
+                            : ListView.builder(
+                                padding: EdgeInsets.fromLTRB(
+                                  18,
+                                  0,
+                                  18,
+                                  MediaQuery.viewPaddingOf(sheetContext)
+                                          .bottom +
+                                      16,
+                                ),
+                                itemCount:
+                                    shownCount +
+                                    (shownCount < items.length ? 1 : 0),
+                                itemBuilder: (listContext, index) {
+                                  if (index == shownCount) {
+                                    return Padding(
+                                      padding: const EdgeInsets.only(top: 8),
+                                      child: OutlinedButton.icon(
+                                        onPressed: () => setSheetState(
+                                          () => visibleCount += 20,
+                                        ),
+                                        icon: const Icon(
+                                          Icons.expand_more_rounded,
+                                        ),
+                                        label: Text(
+                                          'Show 20 more (${items.length - shownCount} left)',
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                  return _communityPlaylistCard(
+                                    context: sheetContext,
+                                    item: visibleItems[index],
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
                   ),
-                ],
-              ),
-            );
-          },
+                );
+              },
+            ),
+          ),
         ),
       ),
     );
@@ -7562,7 +8179,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       ),
       const SizedBox(height: 10),
       if (_communityShelfLoading && _communityShelfItems.isEmpty)
-        const _LoadingCardRail()
+        const LoadingCardRail()
       else if (_communityShelfError != null && _communityShelfItems.isEmpty)
         OutlinedButton.icon(
           onPressed: _refreshCommunityPlaylistShelf,
@@ -7692,78 +8309,76 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     required BuildContext context,
     required Map<String, dynamic> item,
   }) => Padding(
-    padding: const EdgeInsets.only(bottom: 10),
+    padding: const EdgeInsets.only(bottom: 8),
     child: Material(
       color: LumaColors.surfaceRaised,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(LumaRadii.control),
-      ),
+      borderRadius: BorderRadius.circular(14),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: () =>
             _openCommunityPlaylistDetail(context, item, addToLibrary: false),
+        borderRadius: BorderRadius.circular(14),
         child: Padding(
-          padding: const EdgeInsets.all(12),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
           child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              _playlistArtwork(item['coverUrl']),
-              const SizedBox(width: 12),
+              _playlistArtwork(item['coverUrl'], size: 52),
+              const SizedBox(width: 10),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(
                       '${item['name'] ?? 'Playlist'}',
-                      maxLines: 2,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 15,
+                        fontSize: 14,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
-                    if ('${item['description'] ?? ''}'.trim().isNotEmpty) ...[
-                      const SizedBox(height: 3),
-                      Text(
-                        '${item['description']}',
-                        maxLines: 2,
-                        style: const TextStyle(
-                          color: LumaColors.muted,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                    const SizedBox(height: 6),
+                    const SizedBox(height: 5),
                     Row(
                       children: [
                         _listenerAvatar(
                           item['ownerAvatarUrl'],
                           item['ownerName'],
-                          radius: 12,
+                          radius: 9,
                         ),
-                        const SizedBox(width: 6),
+                        const SizedBox(width: 5),
                         Flexible(
-                          child: TextButton(
-                            onPressed: '${item['ownerProfileId'] ?? ''}'.isEmpty
+                          child: InkWell(
+                            onTap: '${item['ownerProfileId'] ?? ''}'.isEmpty
                                 ? null
                                 : () => _openPublicListenerProfile(
                                     '${item['ownerProfileId']}',
                                   ),
-                            style: TextButton.styleFrom(
-                              foregroundColor: LumaColors.ink,
-                              minimumSize: const Size(44, 36),
-                              padding: EdgeInsets.zero,
-                              alignment: Alignment.centerLeft,
-                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                            ),
-                            child: Text(
-                              '${item['ownerName'] ?? 'Luma listener'}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Text(
+                                '${item['ownerName'] ?? 'Luma listener'}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: LumaColors.muted,
+                                  fontSize: 11,
+                                ),
+                              ),
                             ),
                           ),
                         ),
+                        const Text(
+                          ' · ',
+                          style: TextStyle(
+                            color: LumaColors.muted,
+                            fontSize: 11,
+                          ),
+                        ),
                         Text(
-                          '· ${item['trackCount'] ?? 0} songs',
+                          '${item['trackCount'] ?? 0} songs',
+                          maxLines: 1,
                           style: const TextStyle(
                             color: LumaColors.muted,
                             fontSize: 11,
@@ -7774,19 +8389,44 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   ],
                 ),
               ),
+              const SizedBox(width: 4),
               IconButton(
-                tooltip: 'Copy playlist link',
-                onPressed: () => _copyPublicPlaylistLink('${item['id'] ?? ''}'),
-                icon: const Icon(Icons.ios_share_rounded),
+                tooltip: 'Play playlist',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints.tightFor(
+                  width: 40,
+                  height: 40,
+                ),
+                onPressed: () => _openCommunityPlaylistDetail(
+                  context,
+                  item,
+                  addToLibrary: false,
+                ),
+                icon: const Icon(Icons.play_arrow_rounded, size: 22),
               ),
               IconButton(
-                tooltip: 'Add to my library',
+                tooltip: 'Save to library',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints.tightFor(
+                  width: 40,
+                  height: 40,
+                ),
                 onPressed: () => _openCommunityPlaylistDetail(
                   context,
                   item,
                   addToLibrary: true,
                 ),
-                icon: const Icon(Icons.add_rounded),
+                icon: const Icon(Icons.add_rounded, size: 21),
+              ),
+              IconButton(
+                tooltip: 'Copy playlist link',
+                visualDensity: VisualDensity.compact,
+                constraints: const BoxConstraints.tightFor(
+                  width: 36,
+                  height: 40,
+                ),
+                onPressed: () => _copyPublicPlaylistLink('${item['id'] ?? ''}'),
+                icon: const Icon(Icons.ios_share_rounded, size: 18),
               ),
             ],
           ),
@@ -7901,7 +8541,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             style: TextStyle(
               color: color ?? LumaColors.ink,
               fontSize: size * .42,
-              fontWeight: FontWeight.w800,
+              fontWeight: FontWeight.w700,
             ),
           )
         : Icon(
@@ -8061,7 +8701,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                           style: TextStyle(
                                             color: LumaColors.muted,
                                             fontSize: 10,
-                                            fontWeight: FontWeight.w600,
+                                            fontWeight: FontWeight.w500,
                                             letterSpacing: 1.1,
                                           ),
                                         ),
@@ -8312,28 +8952,30 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
     final topArtists = artistCounts.entries.toList()
       ..sort((left, right) => right.value.compareTo(left.value));
-    final topTracks = [...records]
-      ..sort(
-        (left, right) =>
-            _profilePlayCount(right).compareTo(_profilePlayCount(left)),
+    final playsByTrackId = <String, ({Track track, int plays})>{};
+    for (final record in records) {
+      final track = Track.fromJson(
+        Map<String, dynamic>.from(record['track'] as Map),
       );
+      final trackId = track.id.trim().isNotEmpty
+          ? track.id
+          : '${track.title.trim().toLowerCase()}|${track.artist.trim().toLowerCase()}';
+      final previous = playsByTrackId[trackId];
+      playsByTrackId[trackId] = (
+        track: previous?.track ?? track,
+        plays: (previous?.plays ?? 0) + _profilePlayCount(record),
+      );
+    }
+    final topTracks = playsByTrackId.values.toList()
+      ..sort((left, right) => right.plays.compareTo(left.plays));
 
-    final accent = widget.artworkAccent.value;
+    final accent = _accentColor(_profileAccent);
     final avatar = _profileAvatar.isNotEmpty
         ? _profileAvatar
         : (_googleAccount?.avatarUrl ?? '');
     return Container(
-      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            accent.withValues(alpha: .08),
-            LumaColors.surfaceRaised,
-            LumaColors.surface,
-          ],
-        ),
+        color: LumaColors.surfaceRaised,
         borderRadius: BorderRadius.circular(LumaRadii.card),
         boxShadow: [
           BoxShadow(
@@ -8342,199 +8984,233 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           ),
         ],
       ),
-      child: AnimatedSize(
-        duration: LumaMotion.duration(
-          context,
-          const Duration(milliseconds: 180),
-        ),
-        curve: LumaMotion.enterCurve,
-        alignment: Alignment.topCenter,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(LumaRadii.card),
+        child: Stack(
           children: [
-            Row(
-              children: [
-                _profileAvatarWidget(
-                  avatar: avatar,
-                  name: _profileName,
-                  accent: _profileAccent,
-                  radius: 20,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'YOUR LISTENING',
-                        style: TextStyle(
-                          color: LumaColors.muted,
-                          fontSize: 9,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1,
-                        ),
-                      ),
-                      const SizedBox(height: 3),
-                      Text(
-                        _profileName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w800),
-                      ),
-                      const SizedBox(height: 2),
-                      const Text(
-                        'Stats for this listener profile',
-                        style: TextStyle(color: LumaColors.muted, fontSize: 11),
-                      ),
-                    ],
+            Positioned.fill(
+              child: IgnorePointer(
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: RadialGradient(
+                      center: const Alignment(-.85, -.95),
+                      radius: 1.2,
+                      colors: [
+                        accent.withValues(alpha: .17),
+                        accent.withValues(alpha: .035),
+                        Colors.transparent,
+                      ],
+                      stops: const [0, .42, 1],
+                    ),
                   ),
-                ),
-                Icon(Icons.graphic_eq_rounded, color: accent, size: 22),
-              ],
-            ),
-            const SizedBox(height: 16),
-            Row(
-              children: [
-                Expanded(
-                  child: _profileMetric(
-                    Icons.play_arrow_rounded,
-                    '$totalPlays',
-                    'recorded plays',
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _profileMetric(
-                    Icons.favorite_border_rounded,
-                    '${_liked.length}',
-                    'liked',
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _profileMetric(
-                    Icons.queue_music_rounded,
-                    '${_playlists.length}',
-                    'lists',
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-            _weeklyActivityChart(records, accent),
-            if (records.isEmpty) ...[
-              const SizedBox(height: 14),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: LumaColors.surface,
-                  borderRadius: BorderRadius.circular(LumaRadii.control),
-                ),
-                child: const Text(
-                  'Your top songs and artists will appear as you listen.',
-                  style: TextStyle(color: LumaColors.muted, fontSize: 12),
                 ),
               ),
-            ] else ...[
-              const SizedBox(height: 16),
-              if (topArtists.isNotEmpty)
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 10,
-                  ),
-                  decoration: BoxDecoration(
-                    color: accent.withValues(alpha: .09),
-                    borderRadius: BorderRadius.circular(LumaRadii.control),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.mic_rounded, color: accent, size: 17),
-                      const SizedBox(width: 9),
-                      const Text(
-                        'Top artist',
-                        style: TextStyle(color: LumaColors.muted, fontSize: 11),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          topArtists.first.key,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: AnimatedSize(
+                duration: LumaMotion.duration(
+                  context,
+                  const Duration(milliseconds: 180),
+                ),
+                curve: LumaMotion.enterCurve,
+                alignment: Alignment.topCenter,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        _profileAvatarWidget(
+                          avatar: avatar,
+                          name: _profileName,
+                          accent: _profileAccent,
+                          radius: 20,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text(
+                                'YOUR LISTENING',
+                                style: TextStyle(
+                                  color: LumaColors.muted,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 1,
+                                ),
+                              ),
+                              const SizedBox(height: 3),
+                              Text(
+                                _profileName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                _googleAccount?.email ?? 'Saved on this device',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: LumaColors.muted,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                '$totalPlays plays  ·  ${_liked.length} liked  ·  ${_playlists.length} lists',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: LumaColors.ink,
+                                  fontSize: 11,
+                                  fontFeatures: LumaTypography.tabularFigures,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Icon(Icons.graphic_eq_rounded, color: accent, size: 22),
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                    _weeklyActivityChart(records, accent),
+                    if (records.isEmpty) ...[
+                      const SizedBox(height: 14),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: LumaColors.surface,
+                          borderRadius: BorderRadius.circular(
+                            LumaRadii.control,
+                          ),
+                        ),
+                        child: const Text(
+                          'Your top songs and artists will appear as you listen.',
+                          style: TextStyle(
+                            color: LumaColors.muted,
+                            fontSize: 12,
+                          ),
                         ),
                       ),
-                    ],
-                  ),
-                ),
-              const SizedBox(height: 10),
-              for (final record in topTracks.take(2))
-                Builder(
-                  builder: (context) {
-                    final trackData = Map<String, dynamic>.from(
-                      record['track'] as Map,
-                    );
-                    final track = Track.fromJson(trackData);
-                    return Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: Row(
-                        children: [
-                          TrackCover(track: track, size: 40, radius: 6),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  track.title,
+                    ] else ...[
+                      const SizedBox(height: 16),
+                      if (topArtists.isNotEmpty)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          decoration: BoxDecoration(
+                            color: accent.withValues(alpha: .09),
+                            borderRadius: BorderRadius.circular(
+                              LumaRadii.control,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(Icons.mic_rounded, color: accent, size: 17),
+                              const SizedBox(width: 9),
+                              const Text(
+                                'Top artist',
+                                style: TextStyle(
+                                  color: LumaColors.muted,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  topArtists.first.key,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
-                                    fontSize: 12,
                                     fontWeight: FontWeight.w700,
                                   ),
                                 ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  track.artist,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    color: LumaColors.muted,
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 9,
-                              vertical: 5,
-                            ),
-                            decoration: BoxDecoration(
-                              color: LumaColors.surface,
-                              borderRadius: BorderRadius.circular(20),
-                            ),
-                            child: Text(
-                              '${_profilePlayCount(record)} plays',
-                              style: const TextStyle(
-                                color: LumaColors.muted,
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
                               ),
-                            ),
+                            ],
                           ),
-                        ],
+                        ),
+                      const SizedBox(height: 10),
+                      const Text(
+                        'Most replayed',
+                        style: TextStyle(
+                          color: LumaColors.muted,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
                       ),
-                    );
-                  },
+                      for (final entry in topTracks.take(2))
+                        Builder(
+                          builder: (context) {
+                            final track = entry.track;
+                            return Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: Row(
+                                children: [
+                                  TrackCover(track: track, size: 40, radius: 6),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          track.title,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 2),
+                                        Text(
+                                          track.artist,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: LumaColors.muted,
+                                            fontSize: 11,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 9,
+                                      vertical: 5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: LumaColors.surface,
+                                      borderRadius: BorderRadius.circular(20),
+                                    ),
+                                    child: Text(
+                                      '${entry.plays} plays',
+                                      style: const TextStyle(
+                                        color: LumaColors.muted,
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                    ],
+                  ],
                 ),
-            ],
+              ),
+            ),
           ],
         ),
       ),
@@ -8594,12 +9270,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'Tracks last played · 7 days',
+            'Your listening week',
             style: Theme.of(context).textTheme.labelLarge,
           ),
           const SizedBox(height: 3),
           Text(
-            'One saved history entry per track, grouped by its latest play.',
+            'Tracks played each day · last 7 days',
             style: Theme.of(context).textTheme.bodySmall,
           ),
           const SizedBox(height: 12),
@@ -8694,7 +9370,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w800,
+                  fontWeight: FontWeight.w700,
                   fontFeatures: LumaTypography.tabularFigures,
                 ),
               ),
@@ -8771,274 +9447,417 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       showDragHandle: true,
       sheetAnimationStyle: _sheetAnimation(context),
       backgroundColor: LumaColors.surface,
-      builder: (sheetContext) => SafeArea(
-        top: false,
-        bottom: false,
-        child: StatefulBuilder(
-          builder: (context, setSheetState) => SizedBox(
-            height: min(MediaQuery.sizeOf(context).height * .9, 820),
-            child: ListView(
-              padding: EdgeInsets.fromLTRB(
-                20,
-                4,
-                20,
-                max(
-                  20,
-                  MediaQuery.viewInsetsOf(context).bottom +
-                      _sheetBottomClearance(context),
-                ),
-              ),
-              children: [
-                Text(
-                  'Send a report',
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'Your note goes to the Luma report inbox. It is reviewed before any code changes.',
-                  style: Theme.of(context).textTheme.bodySmall
-                      ?.copyWith(color: LumaColors.muted),
-                ),
-                const SizedBox(height: 14),
-                Card(
-                  color: LumaColors.surfaceRaised,
-                  child: ListTile(
-                    leading: _listenerAvatar(
-                      _profileAvatar.isNotEmpty
-                          ? _profileAvatar
-                          : _googleAccount?.avatarUrl,
-                      _profileName,
-                      radius: 21,
+      builder: (sheetContext) => ValueListenableBuilder<Color>(
+        valueListenable: widget.artworkAccent,
+        builder: (themeContext, accent, _) => Theme(
+          data: _themeWithAccent(themeContext, accent),
+          child: SafeArea(
+            top: false,
+            bottom: false,
+            child: StatefulBuilder(
+              builder: (context, setSheetState) {
+                Widget categoryPill(String value, String label, IconData icon) {
+                  final selected = category == value;
+                  return Semantics(
+                    button: true,
+                    selected: selected,
+                    child: Material(
+                      color: selected
+                          ? accent.withValues(alpha: .14)
+                          : LumaColors.surfaceRaised,
+                      borderRadius: BorderRadius.circular(999),
+                      child: InkWell(
+                        onTap: sending
+                            ? null
+                            : () => setSheetState(() => category = value),
+                        borderRadius: BorderRadius.circular(999),
+                        child: Container(
+                          constraints: const BoxConstraints(minHeight: 44),
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                icon,
+                                size: 16,
+                                color: selected ? accent : LumaColors.muted,
+                              ),
+                              const SizedBox(width: 6),
+                              Text(
+                                label,
+                                style: TextStyle(
+                                  color: selected ? accent : LumaColors.muted,
+                                  fontSize: 12,
+                                  fontWeight: selected
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
-                    title: const Text('Reporting as'),
-                    subtitle: Text(
-                      _googleAccount?.email ?? _profileName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                  );
+                }
+
+                return SizedBox(
+                  height: min(MediaQuery.sizeOf(context).height * .9, 820),
+                  child: ListView(
+                    padding: EdgeInsets.fromLTRB(
+                      20,
+                      4,
+                      20,
+                      max(
+                        20,
+                        MediaQuery.viewInsetsOf(context).bottom +
+                            MediaQuery.viewPaddingOf(context).bottom +
+                            16,
+                      ),
                     ),
-                  ),
-                ),
-                const SizedBox(height: 20),
-                const Text('What is this about?'),
-                const SizedBox(height: 6),
-                DropdownButtonFormField<String>(
-                  initialValue: category,
-                  items: const [
-                    DropdownMenuItem(
-                      value: 'bug',
-                      child: Text('A bug or something broken'),
-                    ),
-                    DropdownMenuItem(
-                      value: 'suggestion',
-                      child: Text('An idea for Luma'),
-                    ),
-                    DropdownMenuItem(
-                      value: 'preference',
-                      child: Text('A product preference'),
-                    ),
-                  ],
-                  onChanged: sending
-                      ? null
-                      : (value) =>
-                            setSheetState(() => category = value ?? 'bug'),
-                ),
-                const SizedBox(height: 16),
-                TextField(
-                  controller: titleController,
-                  maxLength: 100,
-                  decoration: const InputDecoration(
-                    labelText: 'Short title',
-                    hintText: 'For example: Queue does not keep my order',
-                  ),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: detailsController,
-                  minLines: 5,
-                  maxLines: 8,
-                  maxLength: 2400,
-                  decoration: const InputDecoration(
-                    labelText: 'What happened?',
-                    hintText: 'What did you do, what did you expect, and what happened instead?',
-                    alignLabelWithHint: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Card(
-                  color: LumaColors.surfaceRaised,
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
+                    children: [
+                      Text(
+                        'Send feedback',
+                        style: Theme.of(context).textTheme.headlineSmall
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Tell us what happened or what would make Luma better.',
+                        style: Theme.of(context).textTheme.bodySmall
+                            ?.copyWith(color: LumaColors.muted),
+                      ),
+                      const SizedBox(height: 14),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: LumaColors.surfaceRaised,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Row(
                           children: [
-                            const Icon(Icons.image_outlined, size: 18),
-                            const SizedBox(width: 8),
-                            const Expanded(
-                              child: Text(
-                                'Screenshot (optional)',
-                                style: TextStyle(fontWeight: FontWeight.w600),
+                            _listenerAvatar(
+                              _profileAvatar.isNotEmpty
+                                  ? _profileAvatar
+                                  : _googleAccount?.avatarUrl,
+                              _profileName,
+                              radius: 17,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  const Text(
+                                    'REPORTING AS',
+                                    style: TextStyle(
+                                      color: LumaColors.muted,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: .8,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    _googleAccount?.email ?? _profileName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                            if (screenshot.isEmpty)
-                              OutlinedButton.icon(
-                                onPressed: sending
-                                    ? null
-                                    : () async {
-                                        try {
-                                          final image =
-                                              await _chooseReportScreenshotDataUrl();
-                                          if (image != null &&
-                                              context.mounted) {
-                                            setSheetState(
-                                              () => screenshot = image,
-                                            );
-                                          }
-                                        } catch (error) {
-                                          if (context.mounted) {
-                                            ScaffoldMessenger.of(
-                                              context,
-                                            ).showSnackBar(
-                                              SnackBar(content: Text('$error')),
-                                            );
-                                          }
-                                        }
-                                      },
-                                icon: const Icon(
-                                  Icons.add_photo_alternate_outlined,
-                                ),
-                                label: const Text('Add image'),
-                              )
-                            else
-                              IconButton(
-                                tooltip: 'Remove screenshot',
-                                onPressed: sending
-                                    ? null
-                                    : () =>
-                                          setSheetState(() => screenshot = ''),
-                                icon: const Icon(Icons.close_rounded),
-                              ),
                           ],
                         ),
-                        const SizedBox(height: 4),
-                        Text(
-                          screenshot.isEmpty
-                              ? 'JPEG · compressed to 280 KB · avoid passwords or private information.'
-                              : 'Screenshot attached · compressed before upload.',
-                          style: Theme.of(context).textTheme.bodySmall
-                              ?.copyWith(color: LumaColors.muted),
-                        ),
-                        if (screenshot.isNotEmpty) ...[
-                          const SizedBox(height: 10),
-                          ClipRRect(
-                            borderRadius: BorderRadius.circular(5),
-                            child: Image.memory(
-                              base64Decode(
-                                screenshot.substring(
-                                  screenshot.indexOf(',') + 1,
-                                ),
-                              ),
-                              height: 150,
-                              width: double.infinity,
-                              fit: BoxFit.cover,
-                            ),
+                      ),
+                      const SizedBox(height: 18),
+                      const Text(
+                        'Category',
+                        style: TextStyle(fontWeight: FontWeight.w500),
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          categoryPill('bug', 'Bug', Icons.bug_report_outlined),
+                          categoryPill(
+                            'suggestion',
+                            'Idea',
+                            Icons.lightbulb_outline_rounded,
+                          ),
+                          categoryPill(
+                            'preference',
+                            'Preference',
+                            Icons.tune_rounded,
                           ),
                         ],
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 18),
-                FilledButton.icon(
-                  onPressed: sending
-                      ? null
-                      : () async {
-                          final title = titleController.text.trim();
-                          final description = detailsController.text.trim();
-                          if (title.length < 8 || description.length < 20) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text(
-                                  'Add a title of at least 8 characters and details of at least 20 characters.',
+                      ),
+                      const SizedBox(height: 16),
+                      TextField(
+                        controller: titleController,
+                        maxLength: 100,
+                        buildCounter: (
+                          _, {
+                          required currentLength,
+                          required isFocused,
+                          maxLength,
+                        }) => null,
+                        decoration: const InputDecoration(
+                          labelText: 'Short title',
+                          hintText: 'For example: Queue does not keep my order',
+                          filled: true,
+                          fillColor: LumaColors.surfaceRaised,
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: detailsController,
+                        minLines: 5,
+                        maxLines: 8,
+                        maxLength: 2400,
+                        buildCounter: (
+                          _, {
+                          required currentLength,
+                          required isFocused,
+                          maxLength,
+                        }) => null,
+                        decoration: const InputDecoration(
+                          labelText: 'What happened?',
+                          hintText: 'What did you do, what did you expect, and what happened instead?',
+                          alignLabelWithHint: true,
+                          filled: true,
+                          fillColor: LumaColors.surfaceRaised,
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
+                          contentPadding: EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 14,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Material(
+                        color: LumaColors.surfaceRaised,
+                        borderRadius: BorderRadius.circular(14),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.image_outlined, size: 19),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Text(
+                                      'Screenshot',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                    ),
+                                    Text(
+                                      screenshot.isEmpty
+                                          ? 'Optional · compressed before upload'
+                                          : 'Screenshot attached',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall
+                                          ?.copyWith(color: LumaColors.muted),
+                                    ),
+                                  ],
                                 ),
                               ),
-                            );
-                            return;
-                          }
-                          setSheetState(() => sending = true);
-                          final account = ref.read(accountRepositoryProvider);
-                          try {
-                            final profileId =
-                                _cloudProfileId ??
-                                _googleAccount?.profileId ??
-                                await account.deviceId();
-                            final joinGoogleGroup = _googleAccount != null;
-                            if (_cloudProfileId == null) {
-                              _cloudProfileId = profileId;
-                              await account.setActiveProfileId(profileId);
-                            }
-                            final report = {
-                              'profileId': profileId,
-                              'profileName': _profileName,
-                              'category': category,
-                              'title': title,
-                              'description': description,
-                              'pagePath': '/android',
-                              'joinGoogleGroup': joinGoogleGroup,
-                              if (screenshot.isNotEmpty)
-                                'screenshot': screenshot,
-                            };
-                            try {
-                              await _ensureCloudProfile(
-                                requestedId: profileId,
-                                joinGoogleGroup: joinGoogleGroup,
-                                displayName: _profileName,
-                              );
-                              await account.submitReport(
-                                profileId: profileId,
-                                category: category,
-                                title: title,
-                                description: description,
-                                pagePath: '/android',
-                                screenshot: screenshot,
-                              );
-                            } on AccountRepositoryException catch (error) {
-                              if (error.statusCode != null &&
-                                  error.statusCode! < 500) {
-                                rethrow;
-                              }
-                              await ref
-                                  .read(profileSyncRepositoryProvider)
-                                  .enqueueReport(report);
-                            } catch (_) {
-                              await ref
-                                  .read(profileSyncRepositoryProvider)
-                                  .enqueueReport(report);
-                            }
-                            if (context.mounted) Navigator.pop(context, true);
-                          } catch (error) {
-                            setSheetState(() => sending = false);
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text(
-                                    'Could not prepare the report: $error',
+                              if (screenshot.isEmpty)
+                                TextButton.icon(
+                                  onPressed: sending
+                                      ? null
+                                      : () async {
+                                          try {
+                                            final image =
+                                                await _chooseReportScreenshotDataUrl();
+                                            if (image != null &&
+                                                context.mounted) {
+                                              setSheetState(
+                                                () => screenshot = image,
+                                              );
+                                            }
+                                          } catch (error) {
+                                            if (context.mounted) {
+                                              ScaffoldMessenger.of(context)
+                                                  .showSnackBar(
+                                                    SnackBar(
+                                                      content: Text('$error'),
+                                                    ),
+                                                  );
+                                            }
+                                          }
+                                        },
+                                  icon: const Icon(
+                                    Icons.add_photo_alternate_outlined,
+                                    size: 18,
                                   ),
+                                  label: const Text('Attach'),
+                                )
+                              else
+                                IconButton(
+                                  tooltip: 'Remove screenshot',
+                                  onPressed: sending
+                                      ? null
+                                      : () => setSheetState(
+                                          () => screenshot = '',
+                                        ),
+                                  icon: const Icon(Icons.close_rounded),
                                 ),
-                              );
-                            }
-                          }
-                        },
-                  icon: sending
-                      ? const SizedBox.square(
-                          dimension: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.send_rounded),
-                  label: Text(sending ? 'Sending…' : 'Send report'),
-                ),
-              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (screenshot.isNotEmpty) ...[
+                        const SizedBox(height: 10),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(6),
+                          child: Image.memory(
+                            base64Decode(
+                              screenshot.substring(screenshot.indexOf(',') + 1),
+                            ),
+                            height: 150,
+                            width: double.infinity,
+                            fit: BoxFit.cover,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 18),
+                      FilledButton.icon(
+                        onPressed: sending
+                            ? null
+                            : () async {
+                                final title = titleController.text.trim();
+                                final description = detailsController.text
+                                    .trim();
+                                if (title.length < 8 ||
+                                    description.length < 20) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    const SnackBar(
+                                      content: Text(
+                                        'Add a title of at least 8 characters and details of at least 20 characters.',
+                                      ),
+                                    ),
+                                  );
+                                  return;
+                                }
+                                setSheetState(() => sending = true);
+                                final account = ref.read(
+                                  accountRepositoryProvider,
+                                );
+                                try {
+                                  final profileId =
+                                      _cloudProfileId ??
+                                      _googleAccount?.profileId ??
+                                      await account.deviceId();
+                                  final joinGoogleGroup =
+                                      _googleAccount != null;
+                                  if (_cloudProfileId == null) {
+                                    _cloudProfileId = profileId;
+                                    await account.setActiveProfileId(profileId);
+                                  }
+                                  final report = {
+                                    'profileId': profileId,
+                                    'profileName': _profileName,
+                                    'category': category,
+                                    'title': title,
+                                    'description': description,
+                                    'pagePath': '/android',
+                                    'joinGoogleGroup': joinGoogleGroup,
+                                    if (screenshot.isNotEmpty)
+                                      'screenshot': screenshot,
+                                  };
+                                  try {
+                                    await _ensureCloudProfile(
+                                      requestedId: profileId,
+                                      joinGoogleGroup: joinGoogleGroup,
+                                      displayName: _profileName,
+                                    );
+                                    await account.submitReport(
+                                      profileId: profileId,
+                                      category: category,
+                                      title: title,
+                                      description: description,
+                                      pagePath: '/android',
+                                      screenshot: screenshot,
+                                    );
+                                  } on AccountRepositoryException catch (
+                                    error
+                                  ) {
+                                    if (error.statusCode != null &&
+                                        error.statusCode! < 500) {
+                                      rethrow;
+                                    }
+                                    await ref
+                                        .read(profileSyncRepositoryProvider)
+                                        .enqueueReport(report);
+                                  } catch (_) {
+                                    await ref
+                                        .read(profileSyncRepositoryProvider)
+                                        .enqueueReport(report);
+                                  }
+                                  if (context.mounted) {
+                                    Navigator.pop(context, true);
+                                  }
+                                } catch (error) {
+                                  setSheetState(() => sending = false);
+                                  if (context.mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          'Could not prepare the report: $error',
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                }
+                              },
+                        icon: sending
+                            ? const SizedBox.square(
+                                dimension: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.send_rounded),
+                        label: Text(sending ? 'Sending…' : 'Send report'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: accent,
+                          foregroundColor: LumaColors.onAccent(accent),
+                          minimumSize: const Size.fromHeight(52),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          textStyle: Theme.of(context).textTheme.titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
             ),
           ),
         ),
@@ -9075,6 +9894,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _exploreScrollController.dispose();
     _libraryScrollController.dispose();
     _queueSnapshot.dispose();
+    _playerUiChanges.dispose();
+    _compactNavDragOffset.dispose();
     _navigationTransitionController.dispose();
     super.dispose();
   }
@@ -9117,27 +9938,31 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           final content = ValueListenableBuilder<Color>(
             valueListenable: widget.artworkAccent,
             builder: (context, accent, _) {
-              final activeView = _activeView();
               return Theme(
                 data: _themeWithAccent(context, accent),
-                child: compact
-                    ? activeView
-                    : Row(
-                        children: [
-                          _wideNavigation(constraints.maxWidth),
-                          const VerticalDivider(width: 1, thickness: 1),
-                          Expanded(
-                            child: Center(
-                              child: ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxWidth: 1440,
+                child: Builder(
+                  builder: (themedContext) {
+                    final activeView = _activeView(themedContext);
+                    return compact
+                        ? activeView
+                        : Row(
+                            children: [
+                              _wideNavigation(constraints.maxWidth),
+                              const VerticalDivider(width: 1, thickness: 1),
+                              Expanded(
+                                child: Center(
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 1440,
+                                    ),
+                                    child: activeView,
+                                  ),
                                 ),
-                                child: activeView,
                               ),
-                            ),
-                          ),
-                        ],
-                      ),
+                            ],
+                          );
+                  },
+                ),
               );
             },
           );
@@ -9197,32 +10022,49 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           _downloadProgressBanner(downloadProgress),
                         Expanded(
                           child: compact
-                              ? GestureDetector(
-                                  behavior: HitTestBehavior.deferToChild,
-                                  onHorizontalDragStart:
-                                      _onCompactNavigationDragStart,
-                                  onHorizontalDragUpdate:
-                                      _onCompactNavigationDragUpdate,
-                                  onHorizontalDragEnd:
-                                      _onCompactNavigationDragEnd,
-                                  child: AnimatedBuilder(
-                                    animation: _navigationTransitionController,
-                                    child: content,
-                                    builder: (context, child) {
-                                      final progress = LumaMotion.enterCurve
-                                          .transform(
-                                            _navigationTransitionController
-                                                .value,
-                                          );
-                                      final offset =
-                                          _navigationTransitionDirection *
-                                          (1 - progress) *
-                                          18;
-                                      return Transform.translate(
-                                        offset: Offset(offset, 0),
-                                        child: child,
-                                      );
-                                    },
+                              ? Listener(
+                                  behavior: HitTestBehavior.translucent,
+                                  onPointerDown:
+                                      _onCompactNavigationPointerDown,
+                                  onPointerMove:
+                                      _onCompactNavigationPointerMove,
+                                  onPointerUp: _onCompactNavigationPointerUp,
+                                  onPointerCancel:
+                                      _onCompactNavigationPointerCancel,
+                                  child: NotificationListener<ScrollNotification>(
+                                    onNotification: _onCompactNavigationScroll,
+                                    child: ValueListenableBuilder<double>(
+                                      valueListenable: _compactNavDragOffset,
+                                      child: content,
+                                      builder: (context, dragOffset, child) =>
+                                          AnimatedBuilder(
+                                            animation:
+                                                _navigationTransitionController,
+                                            child: child,
+                                            builder: (context, child) {
+                                              final progress = LumaMotion
+                                                  .enterCurve
+                                                  .transform(
+                                                    _navigationTransitionController
+                                                        .value,
+                                                  );
+                                              final transitionOffset =
+                                                  _navigationTransitionDirection *
+                                                  (1 - progress) *
+                                                  18;
+                                              return ClipRect(
+                                                child: Transform.translate(
+                                                  offset: Offset(
+                                                    transitionOffset +
+                                                        dragOffset,
+                                                    0,
+                                                  ),
+                                                  child: child,
+                                                ),
+                                              );
+                                            },
+                                          ),
+                                    ),
                                   ),
                                 )
                               : content,
@@ -9402,7 +10244,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   'Switching to ${_switchingProfileName.isEmpty ? 'your listener' : _switchingProfileName}',
                   textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.titleMedium
-                      ?.copyWith(fontWeight: FontWeight.w800),
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 8),
                 Text(
@@ -9433,281 +10275,56 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return theme.copyWith(
       colorScheme: theme.colorScheme.copyWith(
         primary: accent,
-        onPrimary: LumaColors.background,
+        onPrimary: LumaColors.onAccent(accent),
       ),
       extensions: extensions,
     );
   }
 
-  Widget _activeView() => switch (_navIndex) {
-    0 => _homeView(),
-    1 => _exploreView(),
-    2 => _libraryView(),
-    3 => _moreView(),
-    4 => _catalogEntity == null ? _albumsView() : _catalogDetailView(),
-    5 => _catalogEntity == null ? _artistsView() : _catalogDetailView(),
-    _ => _homeView(),
-  };
+  Widget _activeView(BuildContext themedContext) {
+    final accent = LumaTokens.of(themedContext).playbackAccent;
+    return switch (_navIndex) {
+      0 => _homeView(accent),
+      1 => _exploreView(accent),
+      2 => _libraryView(accent),
+      3 => _moreView(),
+      4 => _catalogEntity == null ? _albumsView() : _catalogDetailView(),
+      5 => _catalogEntity == null ? _artistsView() : _catalogDetailView(),
+      _ => _homeView(accent),
+    };
+  }
 
-  Widget _moreView() => Column(
-    children: [
-      _topBar(),
-      Expanded(
-        child: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 760),
-            child: ListView(
-              padding: EdgeInsets.fromLTRB(
-                18,
-                8,
-                18,
-                _bottomScrollClearance(context),
-              ),
-              children: [
-                Text('More', style: Theme.of(context).textTheme.headlineMedium),
-                const SizedBox(height: 4),
-                Text(
-                  'Your listener, shared music, and playback preferences.',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-                const SizedBox(height: 16),
-                Material(
-                  color: LumaColors.surfaceRaised,
-                  borderRadius: BorderRadius.circular(LumaRadii.card),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(LumaRadii.card),
-                    onTap: () => unawaited(_openAccountSettings()),
-                    child: Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: Row(
-                        children: [
-                          _profileAvatarWidget(
-                            avatar: _profileAvatar.isEmpty
-                                ? _googleAccount?.avatarUrl ?? ''
-                                : _profileAvatar,
-                            name: _profileName,
-                            accent: _profileAccent,
-                            radius: 25,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  _profileName,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .titleMedium,
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  _googleAccount?.email ??
-                                      'Saved on this device',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  'Active listener · manage profiles and sync',
-                                  style: Theme.of(context).textTheme.labelSmall
-                                      ?.copyWith(color: LumaColors.muted),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const Icon(
-                            Icons.chevron_right_rounded,
-                            color: LumaColors.muted,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 20),
-                _moreSectionLabel(context, 'COMMUNITY'),
-                const SizedBox(height: 8),
-                _moreActionGroup(),
-                const SizedBox(height: 20),
-                _moreSectionLabel(context, 'PLAYBACK & APPEARANCE'),
-                const SizedBox(height: 8),
-                Material(
-                  color: LumaColors.surfaceRaised,
-                  borderRadius: BorderRadius.circular(LumaRadii.card),
-                  clipBehavior: Clip.antiAlias,
-                  child: Column(
-                    children: [
-                      _moreSwitchTile(
-                        context: context,
-                        icon: Icons.palette_outlined,
-                        title: 'Dynamic color',
-                        subtitle: 'Tint controls from the current album cover',
-                        value: _dynamicArtworkColorEnabled,
-                        onChanged: (value) =>
-                            unawaited(_setDynamicArtworkColorEnabled(value)),
-                      ),
-                      _morePreferenceDivider(),
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                Icon(
-                                  Icons.graphic_eq_rounded,
-                                  color: widget.artworkAccent.value,
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        'Seek bar style',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .titleMedium,
-                                      ),
-                                      Text(
-                                        'Choose how playback progress is drawn',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 10),
-                            SizedBox(
-                              width: double.infinity,
-                              child: SegmentedButton<SeekBarStyle>(
-                                showSelectedIcon: false,
-                                segments: const [
-                                  ButtonSegment(
-                                    value: SeekBarStyle.wave,
-                                    label: Text('Wave'),
-                                  ),
-                                  ButtonSegment(
-                                    value: SeekBarStyle.bars,
-                                    label: Text('Bars'),
-                                  ),
-                                  ButtonSegment(
-                                    value: SeekBarStyle.line,
-                                    label: Text('Line'),
-                                  ),
-                                ],
-                                selected: {_seekBarStyle},
-                                onSelectionChanged: (selection) {
-                                  if (selection.isEmpty) return;
-                                  unawaited(_setSeekBarStyle(selection.first));
-                                },
-                                style: ButtonStyle(
-                                  backgroundColor:
-                                      WidgetStateProperty.resolveWith((states) {
-                                        if (states.contains(
-                                          WidgetState.selected,
-                                        )) {
-                                          return widget.artworkAccent.value
-                                              .withValues(alpha: .18);
-                                        }
-                                        return LumaColors.surfaceRaised;
-                                      }),
-                                  foregroundColor:
-                                      WidgetStateProperty.resolveWith((states) {
-                                        if (states.contains(
-                                          WidgetState.selected,
-                                        )) {
-                                          return widget.artworkAccent.value;
-                                        }
-                                        return LumaColors.muted;
-                                      }),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      _morePreferenceDivider(),
-                      _moreSwitchTile(
-                        context: context,
-                        icon: Icons.view_agenda_outlined,
-                        title: 'Compact recents',
-                        subtitle:
-                            'Use compact rows in Browse · Recently played',
-                        value: _browseRecentCompact,
-                        onChanged: (value) =>
-                            unawaited(_setBrowseRecentCompactEnabled(value)),
-                      ),
-                      _morePreferenceDivider(),
-                      _moreSwitchTile(
-                        context: context,
-                        icon: Icons.compare_arrows_rounded,
-                        title: 'Segmented crossfade',
-                        subtitle: _segmentedCrossfadeEnabled
-                            ? 'DJ Mix blends the next track over 6 seconds'
-                            : 'DJ Mix uses a short 0.9 second handoff',
-                        value: _segmentedCrossfadeEnabled,
-                        onChanged: (value) =>
-                            unawaited(_setSegmentedCrossfadeEnabled(value)),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 20),
-                _moreSectionLabel(context, 'EXPLORE'),
-                const SizedBox(height: 8),
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final cards = [
-                      _moreHubCard(
-                        icon: Icons.album_outlined,
-                        title: 'Albums',
-                        subtitle: 'From your listening',
-                        onTap: () => _changeNav(4),
-                      ),
-                      _moreHubCard(
-                        icon: Icons.person_outline_rounded,
-                        title: 'Artists',
-                        subtitle: 'In your rotation',
-                        onTap: () => _changeNav(5),
-                      ),
-                    ];
-                    return constraints.maxWidth < 440
-                        ? Column(
-                            children: [
-                              cards[0],
-                              const SizedBox(height: 8),
-                              cards[1],
-                            ],
-                          )
-                        : Row(
-                            children: [
-                              Expanded(child: cards[0]),
-                              const SizedBox(width: 10),
-                              Expanded(child: cards[1]),
-                            ],
-                          );
-                  },
-                ),
-                const SizedBox(height: 18),
-                Text(
-                  'Playlists, likes, downloads, and music on this device are in Library.',
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ],
+  Widget _moreView() => MoreScreen(
+    topBar: _topBar(),
+    bottomPadding: _bottomScrollClearance(context),
+    profileAvatar: _profileAvatarWidget(
+      avatar: _profileAvatar.isEmpty
+          ? _googleAccount?.avatarUrl ?? ''
+          : _profileAvatar,
+      name: _profileName,
+      accent: _profileAccent,
+      radius: 25,
+    ),
+    profileName: _profileName,
+    accountLabel: _googleAccount?.email ?? 'Saved on this device',
+    dynamicColorEnabled: _dynamicArtworkColorEnabled,
+    seekBarStyle: _seekBarStyle,
+    compactRecentsEnabled: _browseRecentCompact,
+    segmentedCrossfadeEnabled: _segmentedCrossfadeEnabled,
+    artworkAccent: widget.artworkAccent,
+    onOpenAccount: () => unawaited(_openAccountSettings()),
+    onDynamicColorChanged: (value) =>
+        unawaited(_setDynamicArtworkColorEnabled(value)),
+    onSeekBarStyleChanged: (value) => unawaited(_setSeekBarStyle(value)),
+    onCompactRecentsChanged: (value) =>
+        unawaited(_setBrowseRecentCompactEnabled(value)),
+    onSegmentedCrossfadeChanged: (value) =>
+        unawaited(_setSegmentedCrossfadeEnabled(value)),
+    onOpenCommunity: () => unawaited(_openCommunityPlaylists()),
+    onOpenFeedback: () => unawaited(_openReportComposer()),
+    onOpenListenTogether: () => unawaited(_openListenTogetherSheet()),
+    onOpenAlbums: () => _changeNav(4),
+    onOpenArtists: () => _changeNav(5),
   );
 
   Widget _wideNavigation(double availableWidth) {
@@ -9924,16 +10541,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         recommended.putIfAbsent(track.id, () => track);
       }
       if (_recentSearches.isEmpty && recent.isEmpty && recommended.isEmpty) {
-        return [_searchGenreTiles(controller), const _SearchWelcomePanel()];
+        return [_searchGenreTiles(controller), const SearchWelcomePanel()];
       }
       return [
-        const _SearchSectionLabel(label: 'Explore by mood'),
+        const SearchSectionLabel(label: 'Explore by mood'),
         _searchGenreTiles(controller),
         if (_recentSearches.isNotEmpty) ...[
           Row(
             children: [
               const Expanded(
-                child: _SearchSectionLabel(label: 'Recent searches'),
+                child: SearchSectionLabel(label: 'Recent searches'),
               ),
               Padding(
                 padding: const EdgeInsets.only(right: 8),
@@ -9973,7 +10590,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           ),
         ],
         if (recent.isNotEmpty) ...[
-          const _SearchSectionLabel(label: 'Pick up where you left off'),
+          const SearchSectionLabel(label: 'Pick up where you left off'),
           _searchTrackShelf(
             recent.values.take(8).toList(growable: false),
             controller,
@@ -9981,7 +10598,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           ),
         ],
         if (recommended.isNotEmpty) ...[
-          const _SearchSectionLabel(label: 'Made for your next listen'),
+          const SearchSectionLabel(label: 'Made for your next listen'),
           _searchTrackShelf(
             recommended.values.take(8).toList(growable: false),
             controller,
@@ -9992,11 +10609,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
 
     if (query.length < 2) {
-      return const [_SearchHintPanel()];
+      return const [SearchHintPanel()];
     }
 
     if (_baseUrl.isEmpty) {
-      return const [_SearchLoadingPanel(label: 'Connecting to Luma…')];
+      return const [SearchLoadingPanel(label: 'Connecting to Luma…')];
     }
 
     return [
@@ -10006,7 +10623,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           if (snapshot.connectionState != ConnectionState.done) {
             return _searchStateTransition(
               'loading',
-              const _SearchLoadingPanel(
+              const SearchLoadingPanel(
                 label: 'Searching songs, artists, and albums…',
               ),
             );
@@ -10014,7 +10631,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           if (snapshot.hasError) {
             return _searchStateTransition(
               'error',
-              const _SearchMessagePanel(
+              const SearchMessagePanel(
                 icon: Icons.wifi_off_rounded,
                 title: 'Search is unavailable right now',
                 detail: 'Check your connection or try the search again.',
@@ -10032,7 +10649,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           if (count == 0) {
             return _searchStateTransition(
               'empty',
-              const _SearchMessagePanel(
+              const SearchMessagePanel(
                 icon: Icons.search_rounded,
                 title: 'No close matches yet',
                 detail: 'Try another spelling or browse the full results.',
@@ -10045,9 +10662,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                _SearchSectionLabel(label: 'Results', count: count),
+                SearchSectionLabel(label: 'Results', count: count),
                 if (bundle.tracks.isNotEmpty) ...[
-                  _SearchSectionLabel(
+                  SearchSectionLabel(
                     label: 'Search',
                     count: bundle.tracks.length,
                   ),
@@ -10070,7 +10687,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   ],
                 ],
                 if (bundle.artists.isNotEmpty) ...[
-                  _SearchSectionLabel(
+                  SearchSectionLabel(
                     label: 'Artists',
                     count: bundle.artists.length,
                   ),
@@ -10081,7 +10698,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   ),
                 ],
                 if (bundle.albums.isNotEmpty)
-                  _SearchSectionLabel(
+                  SearchSectionLabel(
                     label: 'Albums',
                     count: bundle.albums.length,
                   ),
@@ -10096,20 +10713,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   Widget _searchGenreTiles(SearchController controller) {
-    const genres = <(String, IconData)>[
-      ('Pop', Icons.auto_awesome_rounded),
-      ('Latin', Icons.graphic_eq_rounded),
-      ('R&B', Icons.nightlight_round),
-      ('Electronic', Icons.bolt_rounded),
-      ('Indie', Icons.spa_rounded),
-      ('Rock', Icons.music_note_rounded),
-    ];
-    final artwork = <Track>[
-      ..._suggestedTracks,
-      ..._recent,
-      ..._liked,
-      ..._online,
-    ];
+    final genres = MoodGenreCarousel.genres;
+    final artworkByGenre = _genreArtworkSelections(
+      genres.map((entry) => entry.name),
+    );
     return SizedBox(
       height: 108,
       child: ListView.separated(
@@ -10118,10 +10725,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         itemCount: genres.length,
         separatorBuilder: (_, _) => const SizedBox(width: 10),
         itemBuilder: (context, index) {
-          final (genre, icon) = genres[index];
-          final track = artwork.isEmpty
-              ? null
-              : artwork[index % artwork.length];
+          final genre = genres[index].name;
+          final icon = genres[index].icon;
+          final track = artworkByGenre[genre]?.firstOrNull;
           final accent = LumaColors
               .profilePalette[index % LumaColors.profilePalette.length];
           return SizedBox(
@@ -10344,7 +10950,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 ),
                 child: Row(
                   children: [
-                    _SearchEntityCover(
+                    SearchEntityCover(
                       entity: entity,
                       circular: circular,
                       size: 48,
@@ -10572,7 +11178,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             padding: const EdgeInsets.all(9),
             child: Row(
               children: [
-                _SearchEntityCover(entity: entity, circular: false, size: 52),
+                SearchEntityCover(entity: entity, circular: false, size: 52),
                 const SizedBox(width: 11),
                 Expanded(
                   child: Column(
@@ -10693,7 +11299,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          _LumaMark(
+                          LumaMark(
                             size: LumaLayout.brandMarkSize,
                             accent: widget.artworkAccent,
                           ),
@@ -10736,7 +11342,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   viewLeading: IconButton(
                     tooltip: 'Go to Luma home',
                     onPressed: _goToBrowseHome,
-                    icon: _LumaMark(size: 25, accent: widget.artworkAccent),
+                    icon: LumaMark(size: 25, accent: widget.artworkAccent),
                   ),
                   viewTrailing: [
                     ValueListenableBuilder<TextEditingValue>(
@@ -10771,7 +11377,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   viewBackgroundColor: LumaColors.background,
                   viewElevation: 0,
                   viewSide: BorderSide.none,
-                  viewShape: const StadiumBorder(),
+                  viewShape: const RoundedRectangleBorder(
+                    borderRadius: BorderRadius.zero,
+                  ),
                   headerHeight: 60,
                   headerTextStyle: const TextStyle(
                     color: LumaColors.ink,
@@ -10925,7 +11533,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ]);
   }
 
-  Widget _homeView() => RefreshIndicator(
+  Widget _homeView(Color accent) => RefreshIndicator(
     onRefresh: _refreshBrowse,
     color: LumaColors.ink,
     backgroundColor: LumaColors.surface,
@@ -10978,7 +11586,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               ),
               const SizedBox(height: 22),
               if (_current != null) ...[
-                _hero(_current!),
+                _hero(_current!, accent),
                 const SizedBox(height: 28),
               ],
               _recentTracksSection(limit: 6, browse: true),
@@ -10993,7 +11601,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               ),
               const SizedBox(height: 12),
               if (_loadingRecommendations && _suggestedTracks.isEmpty)
-                const _LoadingCardRail()
+                const LoadingCardRail()
               else
                 _horizontalCards(
                   _suggestedTracks.take(12).toList(),
@@ -11121,148 +11729,30 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         (browse && _browseRecentShuffled ? _browseRecentTracks : _recent)
             .take(limit)
             .toList(growable: false);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: _sectionTitle(
-                'Recently played',
-                subtitle: browse && _browseRecentShuffled
-                    ? 'Shuffled from your listening history'
-                    : 'Your latest listening, newest first',
-              ),
-            ),
-            if (_recent.isNotEmpty)
-              TextButton(
-                onPressed: _openRecentLibrary,
-                child: Text('All history · ${_recent.length}'),
-              ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        if (browse) ...[
-          Row(
-            children: [
-              Expanded(
-                child: SegmentedButton<bool>(
-                  showSelectedIcon: false,
-                  segments: const [
-                    ButtonSegment(value: false, label: Text('Standard')),
-                    ButtonSegment(value: true, label: Text('Compact')),
-                  ],
-                  selected: {_browseRecentCompact},
-                  onSelectionChanged: (selection) {
-                    if (selection.isEmpty) return;
-                    unawaited(_setBrowseRecentCompactEnabled(selection.first));
-                  },
-                ),
-              ),
-              const SizedBox(width: 8),
-              IconButton(
-                tooltip: _browseRecentShuffled
-                    ? 'Show latest first'
-                    : 'Shuffle recent picks',
-                onPressed: () => setState(() {
-                  _browseRecentShuffled = !_browseRecentShuffled;
-                  if (_browseRecentShuffled) {
-                    _updateBrowseRecentSelection(force: true);
-                  }
-                }),
-                icon: Icon(
-                  _browseRecentShuffled
-                      ? Icons.sort_rounded
-                      : Icons.shuffle_rounded,
-                  size: 20,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-        ],
-        if (tracks.isEmpty)
-          _emptyMusicShelf('Songs you play will appear here.')
-        else
-          AnimatedSize(
-            duration: LumaMotion.duration(context, LumaMotion.ui),
-            curve: LumaMotion.enterCurve,
-            alignment: Alignment.topCenter,
-            child: Column(
-              children: [
-                for (var index = 0; index < tracks.length; index++)
-                  browse && _browseRecentCompact
-                      ? _compactRecentRow(tracks[index])
-                      : _recentTrackRow(
-                          tracks[index],
-                          index: index,
-                          isLast: index == tracks.length - 1,
-                          showTimeline: true,
-                        ),
-              ],
-            ),
-          ),
-      ],
+    return RecentTracksSection(
+      tracks: tracks,
+      historyCount: _recent.length,
+      current: _current,
+      isPlaying: _playback.isPlaying,
+      preparingTrackId: _preparingTrackId,
+      browse: browse,
+      compact: browse && _browseRecentCompact,
+      shuffled: browse && _browseRecentShuffled,
+      timeLabel: _recentTimeLabel,
+      onPlay: (track) => unawaited(_play(track, _recent)),
+      onOpenAll: _openRecentLibrary,
+      onCompactChanged: (value) =>
+          unawaited(_setBrowseRecentCompactEnabled(value)),
+      onShuffleChanged: (value) {
+        if (_browseRecentShuffled == value) return;
+        setState(() {
+          _browseRecentShuffled = value;
+          if (value) _updateBrowseRecentSelection(force: true);
+        });
+      },
     );
   }
 
-  Widget _compactRecentRow(Track track) => Column(
-    children: [
-      Material(
-        color: _current?.id == track.id
-            ? LumaColors.surfaceRaised
-            : Colors.transparent,
-        child: InkWell(
-          onTap: () => unawaited(_play(track, _recent)),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 56),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              child: Row(
-                children: [
-                  TrackCover(track: track, size: 40, radius: 4),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text(
-                          track.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.labelLarge,
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          track.artist,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Icon(
-                    _current?.id == track.id && _playback.isPlaying
-                        ? Icons.graphic_eq_rounded
-                        : Icons.play_arrow_rounded,
-                    size: 19,
-                    color: LumaColors.ink,
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-      const Padding(
-        padding: EdgeInsets.only(left: 58),
-        child: Divider(height: 1, thickness: .5),
-      ),
-    ],
-  );
   String _recentTimeLabel(Track track) {
     final record = _listeningHistory
         .where(
@@ -11289,109 +11779,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
     return '${localizations.formatShortDate(playedAt)} · $time';
   }
-
-  Widget _recentTrackRow(
-    Track track, {
-    required int index,
-    required bool isLast,
-    bool showTimeline = true,
-  }) => Material(
-    color: Colors.transparent,
-    child: InkWell(
-      onTap: () => unawaited(_play(track, _recent)),
-      borderRadius: BorderRadius.circular(6),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 5),
-        child: SizedBox(
-          height: 68,
-          child: Row(
-            children: [
-              if (showTimeline)
-                SizedBox(
-                  width: 18,
-                  child: Stack(
-                    alignment: Alignment.center,
-                    children: [
-                      Positioned(
-                        top: index == 0 ? 34 : 0,
-                        bottom: isLast ? 34 : 0,
-                        child: Container(width: 1, color: LumaColors.border),
-                      ),
-                      Container(
-                        width: 7,
-                        height: 7,
-                        decoration: const BoxDecoration(
-                          color: LumaColors.muted,
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                    ],
-                  ),
-                )
-              else
-                const SizedBox(width: 18),
-              TrackCover(track: track, size: 44, radius: 4),
-              const SizedBox(width: 11),
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      track.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: LumaColors.ink,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text(
-                      track.artist,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: LumaColors.muted,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 8),
-              SizedBox(
-                width: 82,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Text(
-                      _recentTimeLabel(track),
-                      maxLines: 2,
-                      textAlign: TextAlign.end,
-                      style: const TextStyle(
-                        color: LumaColors.muted,
-                        fontSize: 9,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Icon(
-                      _current?.id == track.id && _playback.isPlaying
-                          ? Icons.equalizer_rounded
-                          : Icons.play_arrow_rounded,
-                      color: LumaColors.ink,
-                      size: 19,
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    ),
-  );
 
   Widget _artistRail(List<Track> artists) => SizedBox(
     height: 158,
@@ -11448,52 +11835,23 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   );
 
   Widget _moodGenreSection() {
-    const moods = <String>[
-      'Pop',
-      'Latin',
-      'R&B',
-      'Electronic',
-      'Indie',
-      'Chill',
-      'Workout',
-      'Rock',
-    ];
+    final genres = MoodGenreCarousel.genres;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _sectionTitle('Moods & genres'),
-        const SizedBox(height: 14),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: moods.map((genre) {
-            final selected = _activeChip == genre;
-            return OutlinedButton(
-              onPressed: () => _openGenre(genre),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: selected ? LumaColors.ink : LumaColors.muted,
-                backgroundColor: selected
-                    ? LumaTokens.of(context).playbackAccent
-                          .withValues(alpha: .14)
-                    : LumaColors.surfaceRaised,
-                side: BorderSide.none,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 14,
-                  vertical: 11,
-                ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(6),
-                ),
-              ),
-              child: Text(genre),
-            );
-          }).toList(),
+        const SizedBox(height: 12),
+        MoodGenreCarousel(
+          artworkByGenre: _genreArtworkSelections(
+            genres.map((genre) => genre.name),
+          ),
+          onSelected: _openGenre,
         ),
       ],
     );
   }
 
-  Widget _hero(Track track) => LayoutBuilder(
+  Widget _hero(Track track, Color accent) => LayoutBuilder(
     builder: (context, constraints) {
       final narrow = constraints.maxWidth < 480;
       final coverSize = narrow ? 104.0 : 136.0;
@@ -11540,7 +11898,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: narrow ? 17 : 21,
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w700,
                               height: 1.12,
                               letterSpacing: -.4,
                             ),
@@ -11608,7 +11966,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     return LinearProgressIndicator(
                       value: progress,
                       minHeight: 3,
-                      color: LumaTokens.of(context).playbackAccent,
+                      color: accent,
                       backgroundColor: LumaColors.border,
                     );
                   },
@@ -11644,11 +12002,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               separatorBuilder: (_, _) => const SizedBox(width: 13),
               itemBuilder: (_, index) {
                 final track = tracks[index];
-                return _StaggerReveal(
+                return StaggerReveal(
                   index: index,
                   child: SizedBox(
                     width: 148,
-                    child: _PressScale(
+                    child: PressScale(
                       onTap: useAlbumTitle
                           ? () => _openAlbumFromTrack(track)
                           : () => _play(track, tracks),
@@ -11757,7 +12115,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         if (isSearch && _loading && _searchAlbums.isEmpty)
           const SliverPadding(
             padding: EdgeInsets.symmetric(horizontal: 18),
-            sliver: SliverToBoxAdapter(child: _LoadingRows()),
+            sliver: SliverToBoxAdapter(child: LoadingRows()),
           )
         else if (isSearch && _searchAlbums.isEmpty)
           SliverPadding(
@@ -11841,7 +12199,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         if (isSearch && _loading && _searchArtists.isEmpty)
           const SliverPadding(
             padding: EdgeInsets.symmetric(horizontal: 18),
-            sliver: SliverToBoxAdapter(child: _LoadingRows()),
+            sliver: SliverToBoxAdapter(child: LoadingRows()),
           )
         else if (isSearch && _searchArtists.isEmpty)
           SliverPadding(
@@ -12041,7 +12399,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   title,
                   style: const TextStyle(
                     fontSize: 30,
-                    fontWeight: FontWeight.w800,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -12092,7 +12450,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                             style: TextStyle(
                               color: LumaColors.muted,
                               fontSize: 10,
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w700,
                               letterSpacing: 1.3,
                             ),
                           ),
@@ -12104,7 +12462,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                             style: const TextStyle(
                               fontSize: 25,
                               height: 1.05,
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w700,
                               letterSpacing: -.7,
                             ),
                           ),
@@ -12183,7 +12541,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                             style: TextStyle(
                               color: LumaColors.muted,
                               fontSize: 10,
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w700,
                               letterSpacing: 1.3,
                             ),
                           ),
@@ -12195,7 +12553,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                             style: const TextStyle(
                               fontSize: 27,
                               height: 1.05,
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w700,
                               letterSpacing: -.7,
                             ),
                           ),
@@ -12932,7 +13290,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                         ? Icons.graphic_eq_rounded
                         : Icons.play_arrow_rounded,
                     color: _current?.id == track.id
-                        ? LumaTokens.of(context).playbackAccent
+                        ? widget.artworkAccent.value
                         : LumaColors.muted,
                   ),
                   const SizedBox(width: 10),
@@ -12967,7 +13325,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             ),
             child: Row(
               children: [
-                _SearchEntityCover(entity: entity, circular: isArtist),
+                SearchEntityCover(entity: entity, circular: isArtist),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -12988,7 +13346,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                             style: const TextStyle(
                               color: LumaColors.muted,
                               fontSize: 9,
-                              fontWeight: FontWeight.w800,
+                              fontWeight: FontWeight.w700,
                               letterSpacing: 1,
                             ),
                           ),
@@ -13032,184 +13390,305 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     );
   }
 
-  Widget _exploreView() => CustomScrollView(
-    key: const ValueKey('songs'),
-    controller: _exploreScrollController,
-    slivers: [
-      SliverToBoxAdapter(child: _topBar()),
-      SliverPadding(
-        padding: EdgeInsets.fromLTRB(
-          18,
-          14,
-          18,
-          _bottomScrollClearance(context),
-        ),
-        sliver: SliverList(
-          delegate: SliverChildListDelegate([
-            Text(
-              _activeGenre ??
-                  (_search.text.trim().isEmpty ? 'Discover' : 'Search results'),
-              style: Theme.of(context).textTheme.displayMedium,
-            ),
-            const SizedBox(height: 8),
-            Text(
-              _activeGenre != null
-                  ? 'A genre-led mix, extended with artists and sounds connected to it.'
-                  : _search.text.trim().isEmpty
-                  ? 'Search songs, albums, and artists—or browse by mood.'
-                  : 'Songs, albums, and artists matching “${_search.text.trim()}”.',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            if (_activeGenre == null) ...[
-              const SizedBox(height: 14),
-              _catalogTabs(),
+  Widget _genreStationPreview(String genre, List<Track> covers, Color accent) =>
+      Container(
+        margin: const EdgeInsets.only(bottom: 12),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: LumaColors.border),
+          gradient: LinearGradient(
+            begin: Alignment.centerLeft,
+            end: Alignment.centerRight,
+            colors: [
+              accent.withValues(alpha: LumaEffects.genrePreviewAccentOpacity),
+              LumaColors.surfaceRaised.withValues(
+                alpha: LumaEffects.genrePreviewSurfaceOpacity,
+              ),
             ],
-            const SizedBox(height: 22),
-            if (_activeGenre != null) ...[
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: () => setState(() {
-                    _activeGenre = null;
-                    _activeGenreParams = null;
-                    _genreTracks = const [];
-                    _genrePage = 0;
-                    _genreCanLoadMore = true;
-                    _message = '';
-                  }),
-                  icon: const Icon(Icons.arrow_back_rounded, size: 17),
-                  label: const Text('All songs and genres'),
-                ),
+          ),
+        ),
+        child: Row(
+          children: [
+            SizedBox(
+              width: 88,
+              height: 78,
+              child: Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  if (covers.length > 1)
+                    Positioned(
+                      left: 0,
+                      top: 12,
+                      child: _genreCoverWithShadow(covers[1], 54, -.12),
+                    ),
+                  if (covers.isNotEmpty)
+                    Positioned(
+                      right: 0,
+                      top: 0,
+                      child: _genreCoverWithShadow(covers.first, 72, .08),
+                    )
+                  else
+                    Positioned(
+                      right: 5,
+                      top: 10,
+                      child: Icon(
+                        Icons.graphic_eq_rounded,
+                        size: 50,
+                        color: accent,
+                      ),
+                    ),
+                ],
               ),
-              if (_genreLoading && _genreTracks.isEmpty)
-                const _LoadingRows()
-              else if (_genreTracks.isEmpty)
-                _emptyLibrary(
-                  message: _message.isEmpty
-                      ? 'No tracks are available in this mix yet.'
-                      : _message,
-                )
-              else ...[
-                _sectionTitle(
-                  'Popular in $_activeGenre',
-                  subtitle: _activeGenreParams == null
-                      ? 'Songs matching this style.'
-                      : 'A curated genre station, followed by related discoveries.',
-                ),
-                const SizedBox(height: 8),
-                ..._animatedTrackTiles(_genreTracks),
-                const SizedBox(height: 10),
-                if (_loadingMoreDiscover)
-                  const _GenreLoadingFooter()
-                else
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      OutlinedButton.icon(
-                        onPressed: () =>
-                            _fetchMoreGenreDiscover(maxAppends: 12),
-                        icon: const Icon(Icons.add_rounded, size: 18),
-                        label: Text(
-                          _genreCanLoadMore
-                              ? 'More like $_activeGenre'
-                              : 'Another $_activeGenre mix',
-                        ),
-                      ),
-                      IconButton.outlined(
-                        tooltip: 'Show another $_activeGenre mix',
-                        onPressed: () => _fetchMoreGenreDiscover(
-                          maxAppends: 12,
-                          replaceVisible: true,
-                        ),
-                        icon: const Icon(Icons.refresh_rounded, size: 18),
-                      ),
-                    ],
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'GENRE STATION',
+                    style: TextStyle(
+                      color: LumaColors.muted,
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: .8,
+                    ),
                   ),
-              ],
-            ] else if (_search.text.trim().isEmpty) ...[
-              _sectionTitle('Moods & genres'),
-              const SizedBox(height: 14),
-              _genreGrid(),
-              const SizedBox(height: 24),
-              _sectionTitle('Suggested songs'),
-              const SizedBox(height: 12),
-              _horizontalCards(
-                _suggestedTracks.take(12).toList(),
-                emptyMessage: 'Play or like tracks to shape your mix.',
-                emptyActionLabel: 'Play a mix',
-                onEmptyAction: _startSuggestedMix,
+                  const SizedBox(height: 5),
+                  Text(
+                    'A fresh mix of $genre',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ],
               ),
-              if (_recent.isNotEmpty) ...[
-                const SizedBox(height: 24),
-                _recentTracksSection(),
+            ),
+          ],
+        ),
+      );
+
+  Widget _genreCoverWithShadow(Track track, double size, double angle) =>
+      Transform.rotate(
+        angle: angle,
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(LumaRadii.artwork),
+            boxShadow: [
+              BoxShadow(
+                color: LumaColors.background.withValues(
+                  alpha: LumaEffects.artworkShadowOpacity,
+                ),
+                blurRadius: LumaEffects.artworkShadowBlur,
+              ),
+            ],
+          ),
+          child: TrackCover(
+            track: track,
+            size: size,
+            radius: LumaRadii.artwork,
+          ),
+        ),
+      );
+
+  Widget _exploreView(Color accent) {
+    final activeGenre = _activeGenre;
+    final loadedGenreCovers = _firstGenreCovers(_genreTracks);
+    final genrePreviewCovers = loadedGenreCovers.isNotEmpty
+        ? loadedGenreCovers
+        : activeGenre == null
+        ? const <Track>[]
+        : _genrePreviewCache[activeGenre] ?? const <Track>[];
+    return CustomScrollView(
+      key: const ValueKey('songs'),
+      controller: _exploreScrollController,
+      slivers: [
+        SliverToBoxAdapter(child: _topBar()),
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(
+            18,
+            14,
+            18,
+            _bottomScrollClearance(context),
+          ),
+          sliver: SliverList(
+            delegate: SliverChildListDelegate([
+              Text(
+                _activeGenre ??
+                    (_search.text.trim().isEmpty
+                        ? 'Discover'
+                        : 'Search results'),
+                style: Theme.of(context).textTheme.displayMedium,
+              ),
+              const SizedBox(height: 8),
+              Text(
+                _activeGenre != null
+                    ? 'A genre-led mix, extended with artists and sounds connected to it.'
+                    : _search.text.trim().isEmpty
+                    ? 'Search songs, albums, and artists—or browse by mood.'
+                    : 'Songs, albums, and artists matching “${_search.text.trim()}”.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              if (_activeGenre == null) ...[
+                const SizedBox(height: 14),
+                _catalogTabs(),
               ],
-              if (_artistPicks.isNotEmpty) ...[
-                const SizedBox(height: 24),
-                _sectionTitle('Artists in your rotation'),
-                const SizedBox(height: 12),
-                _artistRail(_artistPicks),
-              ],
-              if (_albumPicks.isNotEmpty) ...[
-                const SizedBox(height: 24),
-                _sectionTitle('Albums for you'),
-                const SizedBox(height: 12),
-                _horizontalCards(_albumPicks, useAlbumTitle: true),
-              ],
-            ] else if (_loading && _online.isEmpty)
-              const _LoadingRows()
-            else if (_online.isEmpty &&
-                _searchAlbums.isEmpty &&
-                _searchArtists.isEmpty)
-              _emptyLibrary(
-                message: 'Try another spelling or search for an artist.',
-              )
-            else ...[
-              if (_searchArtists.isNotEmpty) ...[
-                const SizedBox(height: 4),
-                _sectionTitle('Artists'),
-                const SizedBox(height: 6),
-                for (final artist in _searchArtists) _catalogEntityTile(artist),
-              ],
-              if (_searchAlbums.isNotEmpty) ...[
-                const SizedBox(height: 18),
-                _sectionTitle('Albums'),
-                const SizedBox(height: 6),
-                for (final album in _searchAlbums) _catalogEntityTile(album),
-              ],
-              if (_online.isNotEmpty) ...[
-                const SizedBox(height: 18),
-                _sectionTitle('Songs', subtitle: _songCount(_online.length)),
-                const SizedBox(height: 8),
-                ..._animatedTrackTiles(_online),
-              ],
-              if (_current != null)
+              const SizedBox(height: 22),
+              if (_activeGenre != null) ...[
                 Align(
                   alignment: Alignment.centerLeft,
                   child: TextButton.icon(
-                    onPressed: _loadingMoreDiscover
-                        ? null
-                        : () => _fetchMoreDiscover(),
-                    icon: const Icon(Icons.auto_awesome_outlined, size: 17),
-                    label: Text(
-                      _loadingMoreDiscover
-                          ? 'Finding related songs…'
-                          : 'Find related songs',
-                    ),
-                    style: TextButton.styleFrom(
-                      foregroundColor: LumaColors.ink,
-                    ),
+                    onPressed: () => setState(() {
+                      _activeGenre = null;
+                      _activeGenreParams = null;
+                      _genreTracks = const [];
+                      _genrePage = 0;
+                      _genreCanLoadMore = true;
+                      _message = '';
+                    }),
+                    icon: const Icon(Icons.arrow_back_rounded, size: 17),
+                    label: const Text('All songs and genres'),
+                    style: TextButton.styleFrom(foregroundColor: accent),
                   ),
                 ),
-            ],
-            if (_message.isNotEmpty && _message != 'Finding more music…')
-              _messageBox(),
-          ]),
+                _genreStationPreview(activeGenre!, genrePreviewCovers, accent),
+                if (_genreLoading && _genreTracks.isEmpty)
+                  const LoadingRows()
+                else if (_genreTracks.isEmpty)
+                  _emptyLibrary(
+                    message: _message.isEmpty
+                        ? 'No tracks are available in this mix yet.'
+                        : _message,
+                  )
+                else ...[
+                  _sectionTitle(
+                    'Popular in $_activeGenre',
+                    subtitle: _activeGenreParams == null
+                        ? 'Songs matching this style.'
+                        : 'A curated genre station, followed by related discoveries.',
+                  ),
+                  const SizedBox(height: 8),
+                  ..._animatedTrackTiles(_genreTracks),
+                  const SizedBox(height: 10),
+                  if (_loadingMoreDiscover)
+                    const GenreLoadingFooter()
+                  else
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: () =>
+                              _fetchMoreGenreDiscover(maxAppends: 12),
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                          label: Text(
+                            _genreCanLoadMore
+                                ? 'More like $_activeGenre'
+                                : 'Another $_activeGenre mix',
+                          ),
+                        ),
+                        IconButton.outlined(
+                          tooltip: 'Show another $_activeGenre mix',
+                          onPressed: () => _fetchMoreGenreDiscover(
+                            maxAppends: 12,
+                            replaceVisible: true,
+                          ),
+                          icon: const Icon(Icons.refresh_rounded, size: 18),
+                        ),
+                      ],
+                    ),
+                ],
+              ] else if (_search.text.trim().isEmpty) ...[
+                _sectionTitle('Moods & genres'),
+                const SizedBox(height: 14),
+                MoodGenreCarousel(
+                  artworkByGenre: _genreArtworkSelections(
+                    MoodGenreCarousel.genres.map((genre) => genre.name),
+                  ),
+                  onSelected: _openGenre,
+                ),
+                const SizedBox(height: 24),
+                _sectionTitle('Suggested songs'),
+                const SizedBox(height: 12),
+                _horizontalCards(
+                  _suggestedTracks.take(12).toList(),
+                  emptyMessage: 'Play or like tracks to shape your mix.',
+                  emptyActionLabel: 'Play a mix',
+                  onEmptyAction: _startSuggestedMix,
+                ),
+                if (_recent.isNotEmpty) ...[
+                  const SizedBox(height: 24),
+                  _recentTracksSection(),
+                ],
+                if (_artistPicks.isNotEmpty) ...[
+                  const SizedBox(height: 24),
+                  _sectionTitle('Artists in your rotation'),
+                  const SizedBox(height: 12),
+                  _artistRail(_artistPicks),
+                ],
+                if (_albumPicks.isNotEmpty) ...[
+                  const SizedBox(height: 24),
+                  _sectionTitle('Albums for you'),
+                  const SizedBox(height: 12),
+                  _horizontalCards(_albumPicks, useAlbumTitle: true),
+                ],
+              ] else if (_loading && _online.isEmpty)
+                const LoadingRows()
+              else if (_online.isEmpty &&
+                  _searchAlbums.isEmpty &&
+                  _searchArtists.isEmpty)
+                _emptyLibrary(
+                  message: 'Try another spelling or search for an artist.',
+                )
+              else ...[
+                if (_searchArtists.isNotEmpty) ...[
+                  const SizedBox(height: 4),
+                  _sectionTitle('Artists'),
+                  const SizedBox(height: 6),
+                  for (final artist in _searchArtists)
+                    _catalogEntityTile(artist),
+                ],
+                if (_searchAlbums.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  _sectionTitle('Albums'),
+                  const SizedBox(height: 6),
+                  for (final album in _searchAlbums) _catalogEntityTile(album),
+                ],
+                if (_online.isNotEmpty) ...[
+                  const SizedBox(height: 18),
+                  _sectionTitle('Songs', subtitle: _songCount(_online.length)),
+                  const SizedBox(height: 8),
+                  ..._animatedTrackTiles(_online),
+                ],
+                if (_current != null)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: _loadingMoreDiscover
+                          ? null
+                          : () => _fetchMoreDiscover(),
+                      icon: const Icon(Icons.auto_awesome_outlined, size: 17),
+                      label: Text(
+                        _loadingMoreDiscover
+                            ? 'Finding related songs…'
+                            : 'Find related songs',
+                      ),
+                      style: TextButton.styleFrom(foregroundColor: accent),
+                    ),
+                  ),
+              ],
+              if (_message.isNotEmpty && _message != 'Finding more music…')
+                _messageBox(),
+            ]),
+          ),
         ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 
   Widget _catalogTabs() => SizedBox(
     width: double.infinity,
@@ -13227,162 +13706,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ),
   );
 
-  Widget _genreGrid() {
-    const genres = <({String name, String detail, IconData icon})>[
-      (
-        name: 'Pop',
-        detail: 'Hooks, charts & new releases',
-        icon: Icons.equalizer_rounded,
-      ),
-      (
-        name: 'Latin',
-        detail: 'Reggaeton, salsa & Latin pop',
-        icon: Icons.graphic_eq_rounded,
-      ),
-      (
-        name: 'R&B',
-        detail: 'Soulful vocals & smooth beats',
-        icon: Icons.multitrack_audio_rounded,
-      ),
-      (
-        name: 'Electronic',
-        detail: 'Dancefloor & electronic',
-        icon: Icons.album_outlined,
-      ),
-      (
-        name: 'Indie',
-        detail: 'Independent sounds',
-        icon: Icons.headphones_rounded,
-      ),
-      (
-        name: 'Urban',
-        detail: 'Rap, trap & urbano',
-        icon: Icons.mic_none_rounded,
-      ),
-      (
-        name: 'Chill',
-        detail: 'Low-key listening',
-        icon: Icons.nightlight_outlined,
-      ),
-      (name: 'Workout', detail: 'High-energy tracks', icon: Icons.bolt_rounded),
-    ];
-    final artworkTracks = <Track>[
-      ?_current,
-      ..._suggestedTracks,
-      ..._browseRecentTracks,
-      ..._recent,
-      ..._liked,
-      ..._offline,
-      ..._online,
-    ].where((track) => track.cover.isNotEmpty).toList(growable: false);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final columns = constraints.maxWidth >= 840
-            ? 4
-            : constraints.maxWidth >= 600
-            ? 3
-            : 2;
-        return GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: columns,
-            childAspectRatio: constraints.maxWidth < 380 ? 1.9 : 2.2,
-            mainAxisSpacing: 10,
-            crossAxisSpacing: 10,
-          ),
-          itemCount: genres.length,
-          itemBuilder: (_, index) => Semantics(
-            button: true,
-            label:
-                '${genres[index].name}. ${genres[index].detail}. Explore tracks.',
-            child: Card(
-              margin: EdgeInsets.zero,
-              clipBehavior: Clip.antiAlias,
-              color: LumaColors.surface,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(LumaRadii.control),
-              ),
-              child: InkWell(
-                onTap: () => _openGenre(genres[index].name),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 9, 9, 9),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                              genres[index].name,
-                              maxLines: 1,
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              genres[index].detail,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 7),
-                      _genreArtwork(index, artworkTracks, genres[index].icon),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _genreArtwork(int index, List<Track> tracks, IconData fallbackIcon) {
-    if (tracks.isEmpty) {
-      return SizedBox.square(
-        dimension: 54,
-        child: Icon(fallbackIcon, color: LumaColors.muted, size: 25),
-      );
-    }
-    final frontTrack = tracks[index % tracks.length];
-    final backTrack = tracks.length > 1
-        ? tracks[(index * 3 + 1) % tracks.length]
-        : null;
-    return SizedBox(
-      width: 58,
-      height: 58,
-      child: Stack(
-        alignment: Alignment.centerRight,
-        children: [
-          if (backTrack != null && backTrack.id != frontTrack.id)
-            Align(
-              alignment: Alignment.centerLeft,
-              child: Transform.rotate(
-                angle: -.16,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(5),
-                  child: TrackCover(track: backTrack, size: 42),
-                ),
-              ),
-            ),
-          Transform.rotate(
-            angle: .08,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(5),
-              child: TrackCover(track: frontTrack, size: 48),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _libraryView() {
+  Widget _libraryView(Color accent) {
     _scheduleLibraryScrubberVisibilityCheck();
     final tracks = _visibleTracks;
     final collectionTracks = _libraryCollectionTracks;
@@ -13397,6 +13721,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         : isDeviceLibrary
         ? _deviceSort == _DeviceTrackSort.title
         : _libraryTrackSort == _LibraryTrackSort.title;
+    final showLetterRail =
+        _showLibraryLetterRail && showLetterSections && tracks.length >= 16;
+    final letterRailLetters = showLetterRail
+        ? _libraryLetters(tracks)
+        : const <String>[];
+    final letterRailHeight = letterRailLetters.isEmpty
+        ? 0.0
+        : min(390.0, max(84.0, letterRailLetters.length * 12.0 + 8));
     final showNowPlaying =
         !isPlaylistOverview &&
         currentTrack != null &&
@@ -13420,12 +13752,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           slivers: [
             SliverToBoxAdapter(child: _topBar()),
             SliverPadding(
-              padding: EdgeInsets.fromLTRB(
-                18,
-                8,
-                _showLibraryLetterRail && showLetterSections ? 46 : 18,
-                0,
-              ),
+              padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
               sliver: SliverList(
                 delegate: SliverChildListDelegate([
                   Text(
@@ -13438,7 +13765,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                   const SizedBox(height: 16),
-                  _libraryFilters(),
+                  _libraryFilters(accent),
                   if (isPlaylistOverview) ...[
                     const SizedBox(height: 16),
                     _libraryQuickAccess(),
@@ -13496,6 +13823,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       totalTracks: collectionTracks.length,
                       visibleTracks: tracks.length,
                       showSort: !isDeviceLibrary,
+                      metadataTracks: collectionTracks,
+                      accent: accent,
                     ),
                     if (isDeviceLibrary) _deviceSortControls(),
                     if (selectedPlaylist != null || _libraryIndex == 0)
@@ -13563,7 +13892,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                         ),
                       ),
                     const SizedBox(height: 8),
-                    if (isLoadingDevice) const _LoadingRows(),
+                    if (isLoadingDevice) const LoadingRows(),
                     if (!isLoadingDevice && tracks.isEmpty)
                       _emptyLibrary(
                         message: _libraryTrackQuery.trim().isNotEmpty
@@ -13590,7 +13919,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 padding: EdgeInsets.fromLTRB(
                   18,
                   0,
-                  showLetterSections ? 46 : 18,
+                  showLetterRail ? 64 : 18,
                   0,
                 ),
                 sliver: SliverReorderableList(
@@ -13624,7 +13953,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 padding: EdgeInsets.fromLTRB(
                   18,
                   0,
-                  showLetterSections ? 46 : 18,
+                  showLetterRail ? 64 : 18,
                   0,
                 ),
                 sliver: SliverList.builder(
@@ -13650,8 +13979,55 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             !isLoadingDevice &&
             tracks.isNotEmpty &&
             showLetterSections &&
-            _showLibraryLetterRail)
-          _libraryLetterRail(tracks),
+            showLetterRail)
+          Positioned.fill(
+            child: AnimatedBuilder(
+              animation: _libraryScrollController,
+              builder: (context, _) {
+                final scrollOffset = _libraryScrollController.hasClients
+                    ? _libraryScrollController.position.pixels
+                    : 0.0;
+                final desiredTop =
+                    (_libraryRowsStartOffset ?? 0) - scrollOffset;
+                return LayoutBuilder(
+                  builder: (context, constraints) {
+                    final bottomClearance = _bottomScrollClearance(context);
+                    final maxTop = max(
+                      0.0,
+                      constraints.maxHeight - bottomClearance,
+                    );
+                    final top = desiredTop.clamp(0.0, maxTop).toDouble();
+                    final availableHeight = max(
+                      0.0,
+                      constraints.maxHeight - top - bottomClearance,
+                    );
+                    final visibleRailHeight = min(
+                      letterRailHeight,
+                      availableHeight,
+                    );
+                    final minimumRailHeight =
+                        letterRailLetters.length * 10.0 + 8;
+                    return Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        if (visibleRailHeight >= minimumRailHeight)
+                          Positioned(
+                            right: 0,
+                            top: top,
+                            child: _libraryLetterRail(
+                              tracks,
+                              accent,
+                              letters: letterRailLetters,
+                              railHeight: visibleRailHeight,
+                            ),
+                          ),
+                      ],
+                    );
+                  },
+                );
+              },
+            ),
+          ),
       ],
     );
   }
@@ -13715,6 +14091,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     required int totalTracks,
     required int visibleTracks,
     required bool showSort,
+    required List<Track> metadataTracks,
+    required Color accent,
   }) => Padding(
     padding: const EdgeInsets.only(top: 10),
     child: Column(
@@ -13758,8 +14136,19 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           scrollDirection: Axis.horizontal,
           child: Row(
             children: [
-              for (final option in _LibrarySearchWithin.values) ...[
-                if (option != _LibrarySearchWithin.values.first)
+              for (final option in _LibrarySearchWithin.values.where((option) {
+                if (option == _LibrarySearchWithin.all) return true;
+                return metadataTracks.any(
+                  (track) => switch (option) {
+                    _LibrarySearchWithin.all => true,
+                    _LibrarySearchWithin.artist =>
+                      track.artist.trim().isNotEmpty,
+                    _LibrarySearchWithin.year => track.year.trim().isNotEmpty,
+                    _LibrarySearchWithin.genre => track.genre.trim().isNotEmpty,
+                  },
+                );
+              })) ...[
+                if (option != _LibrarySearchWithin.all)
                   const SizedBox(width: 8),
                 FilterChip(
                   label: Text(switch (option) {
@@ -13771,16 +14160,24 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   selected: _librarySearchWithin == option,
                   showCheckmark: false,
                   backgroundColor: LumaColors.surface,
-                  selectedColor: LumaTokens.of(context).playbackAccent
-                      .withValues(alpha: .16),
+                  selectedColor: accent.withValues(alpha: .16),
                   labelStyle: TextStyle(
                     color: _librarySearchWithin == option
-                        ? LumaTokens.of(context).playbackAccent
+                        ? accent
                         : LumaColors.muted,
                   ),
                   side: BorderSide.none,
                   onSelected: (_) => setState(() {
                     _librarySearchWithin = option;
+                    if (_libraryTrackQuery.isEmpty) {
+                      _libraryTrackSort = switch (option) {
+                        _LibrarySearchWithin.all =>
+                          _LibraryTrackSort.collection,
+                        _LibrarySearchWithin.artist => _LibraryTrackSort.artist,
+                        _LibrarySearchWithin.year => _LibraryTrackSort.year,
+                        _LibrarySearchWithin.genre => _LibraryTrackSort.genre,
+                      };
+                    }
                   }),
                 ),
               ],
@@ -13809,24 +14206,37 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 tooltip: 'Sort songs',
                 initialValue: _libraryTrackSort,
                 onSelected: _setLibraryTrackSort,
-                itemBuilder: (context) => const [
-                  PopupMenuItem(
+                itemBuilder: (context) => [
+                  const PopupMenuItem(
                     value: _LibraryTrackSort.collection,
                     child: Text('Collection order'),
                   ),
-                  PopupMenuItem(
+                  const PopupMenuItem(
                     value: _LibraryTrackSort.title,
                     child: Text('A–Z'),
                   ),
-                  PopupMenuItem(
-                    value: _LibraryTrackSort.artist,
-                    child: Text('Artist · A to Z'),
-                  ),
-                  PopupMenuItem(
-                    value: _LibraryTrackSort.year,
-                    child: Text('Year · newest first'),
-                  ),
-                  PopupMenuItem(
+                  if (metadataTracks.any(
+                    (track) => track.artist.trim().isNotEmpty,
+                  ))
+                    const PopupMenuItem(
+                      value: _LibraryTrackSort.artist,
+                      child: Text('Artist · A to Z'),
+                    ),
+                  if (metadataTracks.any(
+                    (track) => track.year.trim().isNotEmpty,
+                  ))
+                    const PopupMenuItem(
+                      value: _LibraryTrackSort.year,
+                      child: Text('Year · newest first'),
+                    ),
+                  if (metadataTracks.any(
+                    (track) => track.genre.trim().isNotEmpty,
+                  ))
+                    const PopupMenuItem(
+                      value: _LibraryTrackSort.genre,
+                      child: Text('Genre · A to Z'),
+                    ),
+                  const PopupMenuItem(
                     value: _LibraryTrackSort.recent,
                     child: Text('Recently played'),
                   ),
@@ -13854,6 +14264,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                         _LibraryTrackSort.title => 'A–Z',
                         _LibraryTrackSort.artist => 'Artist A–Z',
                         _LibraryTrackSort.year => 'Year',
+                        _LibraryTrackSort.genre => 'Genre',
                         _LibraryTrackSort.recent => 'Recent',
                       }, style: const TextStyle(fontSize: 11)),
                       const SizedBox(width: 3),
@@ -13870,6 +14281,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   );
 
   Widget _trackTile(Track track, List<Track> tracks) => TrackRowTile(
+    key: ValueKey('row-${track.id}'),
     track: track,
     queue: tracks,
     isLiked: _isLiked(track),
@@ -14058,7 +14470,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return 'No songs match “${_libraryTrackQuery.trim()}” in $searchBy.';
   }
 
-  Widget _libraryFilters() {
+  Widget _libraryFilters(Color accent) {
     const entries = <(int, String, IconData)>[
       (4, 'Playlists', Icons.queue_music_rounded),
       (1, 'Recent', Icons.history_rounded),
@@ -14081,20 +14493,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             avatar: Icon(
               icon,
               size: 17,
-              color: selected
-                  ? LumaTokens.of(context).playbackAccent
-                  : LumaColors.muted,
+              color: selected ? accent : LumaColors.muted,
             ),
             label: Text(label),
-            labelStyle: TextStyle(
-              color: selected
-                  ? LumaTokens.of(context).playbackAccent
-                  : LumaColors.ink,
-            ),
+            labelStyle: TextStyle(color: selected ? accent : LumaColors.ink),
             onSelected: (_) => _selectLibraryFilter(value),
             backgroundColor: LumaColors.surface,
-            selectedColor: LumaTokens.of(context).playbackAccent
-                .withValues(alpha: .16),
+            selectedColor: accent.withValues(alpha: .16),
             side: BorderSide.none,
           );
         },
@@ -14130,12 +14535,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 680),
                       child: Padding(
-                        padding: EdgeInsets.fromLTRB(
-                          18,
-                          4,
-                          18,
-                          _sheetBottomClearance(context),
-                        ),
+                        padding: EdgeInsets.fromLTRB(18, 4, 18, 0),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -14162,7 +14562,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                     ],
                                   ),
                                 ),
-                                IconButton(
+                                IconButton.filledTonal(
                                   tooltip: 'New playlist',
                                   onPressed: () {
                                     Navigator.pop(sheetContext);
@@ -14201,9 +14601,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                       ),
                                     )
                                   : ListView.separated(
+                                      padding: EdgeInsets.only(
+                                        bottom:
+                                            MediaQuery.viewPaddingOf(
+                                              sheetContext,
+                                            ).bottom +
+                                            16,
+                                      ),
                                       itemCount: filtered.length,
                                       separatorBuilder: (_, _) =>
-                                          const Divider(),
+                                          const SizedBox(height: 8),
                                       itemBuilder: (context, index) {
                                         final playlist = filtered[index];
                                         final cover =
@@ -14213,32 +14620,73 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                                   .tracks
                                                   .firstOrNull
                                                   ?.cover;
-                                        return ListTile(
-                                          contentPadding:
-                                              const EdgeInsets.symmetric(
-                                                horizontal: 4,
+                                        return Material(
+                                          color: LumaColors.surfaceRaised,
+                                          borderRadius: BorderRadius.circular(
+                                            LumaRadii.playlistRow,
+                                          ),
+                                          clipBehavior: Clip.antiAlias,
+                                          child: InkWell(
+                                            borderRadius: BorderRadius.circular(
+                                              LumaRadii.playlistRow,
+                                            ),
+                                            onTap: () => Navigator.pop(
+                                              sheetContext,
+                                              playlist.id,
+                                            ),
+                                            child: Padding(
+                                              padding: const EdgeInsets.all(10),
+                                              child: Row(
+                                                children: [
+                                                  _playlistArtwork(
+                                                    cover,
+                                                    size: 48,
+                                                    placeholderColor:
+                                                        _playlistAccentColor(
+                                                          playlist
+                                                              .accentColorIndex,
+                                                        ),
+                                                  ),
+                                                  const SizedBox(width: 12),
+                                                  Expanded(
+                                                    child: Column(
+                                                      crossAxisAlignment:
+                                                          CrossAxisAlignment
+                                                              .start,
+                                                      children: [
+                                                        Text(
+                                                          playlist.name,
+                                                          maxLines: 2,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                          style:
+                                                              Theme.of(context)
+                                                                  .textTheme
+                                                                  .titleSmall,
+                                                        ),
+                                                        const SizedBox(
+                                                          height: 4,
+                                                        ),
+                                                        Text(
+                                                          '${playlist.tracks.length} ${playlist.tracks.length == 1 ? 'song' : 'songs'} · ${playlist.published ? 'Public' : 'Private'}',
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow
+                                                              .ellipsis,
+                                                          style: Theme.of(
+                                                            context,
+                                                          ).textTheme.bodySmall,
+                                                        ),
+                                                      ],
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 6),
+                                                  const Icon(
+                                                    Icons.chevron_right_rounded,
+                                                    color: LumaColors.muted,
+                                                  ),
+                                                ],
                                               ),
-                                          leading: _playlistArtwork(
-                                            cover,
-                                            placeholderColor:
-                                                _playlistAccentColor(
-                                                  playlist.accentColorIndex,
-                                                ),
-                                          ),
-                                          title: Text(
-                                            playlist.name,
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                          ),
-                                          subtitle: Text(
-                                            '${_songCount(playlist.tracks.length)}${playlist.published ? ' · Public' : ''}',
-                                          ),
-                                          trailing: const Icon(
-                                            Icons.chevron_right_rounded,
-                                          ),
-                                          onTap: () => Navigator.pop(
-                                            sheetContext,
-                                            playlist.id,
+                                            ),
                                           ),
                                         );
                                       },
@@ -14418,7 +14866,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     style: const TextStyle(
                       color: LumaColors.ink,
                       fontSize: 13,
-                      fontWeight: FontWeight.w800,
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                 ),
@@ -14509,7 +14957,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           style: const TextStyle(
             color: LumaColors.muted,
             fontSize: 10,
-            fontWeight: FontWeight.w800,
+            fontWeight: FontWeight.w700,
             letterSpacing: 1.2,
           ),
         ),
@@ -14800,139 +15248,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   Widget _miniPlayer() {
     final track = _current!;
-    return Semantics(
-      button: true,
-      explicitChildNodes: true,
-      label: 'Now playing: ${track.title} by ${track.artist}',
-      hint: 'Tap or swipe up to open the player',
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => unawaited(_openPlayer()),
-        onVerticalDragStart: (_) => _miniPlayerDragDistance = 0,
-        onVerticalDragUpdate: (details) {
-          _miniPlayerDragDistance += details.primaryDelta ?? 0;
-        },
-        onVerticalDragEnd: (details) {
-          final velocity = details.primaryVelocity ?? 0;
-          if (velocity < -250 || _miniPlayerDragDistance < -42) {
-            HapticFeedback.lightImpact();
-            unawaited(_openPlayer());
-          }
-          _miniPlayerDragDistance = 0;
-        },
-        child: Container(
-          height: LumaLayout.miniPlayerHeight,
-          margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: LumaTokens.of(context).glassSurface,
-            borderRadius: BorderRadius.circular(LumaRadii.card),
-            border: Border.all(color: LumaTokens.of(context).glassBorder),
-          ),
-          child: RepaintBoundary(
-            child: BackdropFilter(
-              filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
-              child: Column(
-                children: [
-                  StreamBuilder<Duration>(
-                    stream: _playback.positionStream,
-                    builder: (context, snapshot) {
-                      final duration =
-                          _playback.activeDuration?.inMilliseconds ?? 0;
-                      final position = snapshot.data?.inMilliseconds ?? 0;
-                      final progress = duration <= 0
-                          ? 0.0
-                          : (position / duration).clamp(0.0, 1.0);
-                      return ValueListenableBuilder<Color>(
-                        valueListenable: widget.artworkAccent,
-                        builder: (context, accent, _) =>
-                            LinearProgressIndicator(
-                              value: progress,
-                              minHeight: 2,
-                              color: accent,
-                              backgroundColor: LumaColors.surfaceRaised,
-                            ),
-                      );
-                    },
-                  ),
-                  Expanded(
-                    child: Row(
-                      children: [
-                        const SizedBox(width: 8),
-                        SizedBox.square(
-                          dimension: 46,
-                          child: TrackCover(track: track, size: 46),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Text(
-                                track.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme.titleMedium,
-                              ),
-                              const SizedBox(height: 3),
-                              Text(
-                                track.artist,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                            ],
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: _isLiked(track)
-                              ? 'Remove from liked songs'
-                              : 'Like song',
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => _toggleLike(track),
-                          icon: Icon(
-                            _isLiked(track)
-                                ? Icons.favorite_rounded
-                                : Icons.favorite_border_rounded,
-                            color: _isLiked(track)
-                                ? LumaColors.ink
-                                : LumaColors.muted,
-                            size: 21,
-                          ),
-                        ),
-                        ValueListenableBuilder<Color>(
-                          valueListenable: widget.artworkAccent,
-                          builder: (context, accent, _) => IconButton.filled(
-                            tooltip: _player.playing ? 'Pause' : 'Play',
-                            constraints: const BoxConstraints.tightFor(
-                              width: 42,
-                              height: 42,
-                            ),
-                            padding: EdgeInsets.zero,
-                            visualDensity: VisualDensity.compact,
-                            onPressed: _togglePlayback,
-                            style: IconButton.styleFrom(
-                              backgroundColor: accent,
-                              foregroundColor: LumaColors.background,
-                            ),
-                            icon: Icon(
-                              _player.playing
-                                  ? Icons.pause_rounded
-                                  : Icons.play_arrow_rounded,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 7),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
+    return MiniPlayerBar(
+      track: track,
+      isLiked: _isLiked(track),
+      isPlaying: _player.playing,
+      positionStream: _playback.positionStream,
+      duration: () => _playback.activeDuration,
+      artworkAccent: widget.artworkAccent,
+      onOpen: () => unawaited(_openPlayer()),
+      onToggleLike: () => _toggleLike(track),
+      onTogglePlayback: _togglePlayback,
     );
   }
 
@@ -14991,6 +15316,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     onShuffle: _togglePlaybackShuffle,
                     onRepeat: () {
                       setState(() => _repeat = !_repeat);
+                      _notifyPlayerUiChanged();
                       _player.setLoopMode(
                         _repeat ? LoopMode.one : LoopMode.off,
                       );
@@ -15008,6 +15334,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     retryLyrics: () => _loadLyrics(force: true),
                     seekBarStyle: () => _seekBarStyle,
                     artworkAccent: widget.artworkAccent,
+                    uiStateChanges: _playerUiChanges,
                     initialLyrics: lyrics,
                   ),
                 ),
@@ -15026,1189 +15353,4 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _playerOpen = false;
     }
   }
-}
-
-class _ListenTogetherSheet extends StatefulWidget {
-  const _ListenTogetherSheet({
-    required this.track,
-    required this.roomState,
-    required this.onJoinRoom,
-    required this.onCreateRoom,
-    required this.onShareRoom,
-    required this.onLeaveRoom,
-    required this.onShareTrack,
-  });
-
-  final Track? track;
-  final ValueListenable<_ListenTogetherViewState> roomState;
-  final Future<void> Function(String code) onJoinRoom;
-  final Future<void> Function(int durationMinutes) onCreateRoom;
-  final Future<void> Function() onShareRoom;
-  final Future<void> Function() onLeaveRoom;
-  final VoidCallback? onShareTrack;
-
-  @override
-  State<_ListenTogetherSheet> createState() => _ListenTogetherSheetState();
-}
-
-class _ListenTogetherSheetState extends State<_ListenTogetherSheet> {
-  int _selectedDurationMinutes = 30;
-  Timer? _countdownTicker;
-  final TextEditingController _inviteController = TextEditingController();
-  String? _joinInputError;
-
-  Track? get track => widget.track;
-  ValueListenable<_ListenTogetherViewState> get roomState => widget.roomState;
-  Future<void> Function(String code) get onJoinRoom => widget.onJoinRoom;
-  Future<void> Function(int durationMinutes) get onCreateRoom =>
-      widget.onCreateRoom;
-  Future<void> Function() get onShareRoom => widget.onShareRoom;
-  Future<void> Function() get onLeaveRoom => widget.onLeaveRoom;
-  VoidCallback? get onShareTrack => widget.onShareTrack;
-
-  @override
-  void initState() {
-    super.initState();
-    _countdownTicker = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && roomState.value.snapshot?.expiresAtMs != null) {
-        setState(() {});
-      }
-    });
-  }
-
-  @override
-  void dispose() {
-    _countdownTicker?.cancel();
-    _inviteController.dispose();
-    super.dispose();
-  }
-
-  String? _sessionCodeFrom(String input) {
-    final value = input.trim();
-    if (RegExp(r'^[A-Za-z0-9_-]{16,64}$').hasMatch(value)) return value;
-    final uri = Uri.tryParse(value);
-    final queriedCode = uri?.queryParameters['code'];
-    if (queriedCode != null &&
-        RegExp(r'^[A-Za-z0-9_-]{16,64}$').hasMatch(queriedCode)) {
-      return queriedCode;
-    }
-    final segments = uri?.pathSegments ?? const <String>[];
-    for (final segment in segments.reversed) {
-      if (RegExp(r'^[A-Za-z0-9_-]{16,64}$').hasMatch(segment)) {
-        return segment;
-      }
-    }
-    return null;
-  }
-
-  Future<void> _joinInvite() async {
-    final code = _sessionCodeFrom(_inviteController.text);
-    if (code == null) {
-      setState(
-        () => _joinInputError = 'Paste a Luma invite link or room code.',
-      );
-      return;
-    }
-    setState(() => _joinInputError = null);
-    HapticFeedback.selectionClick();
-    await onJoinRoom(code);
-  }
-
-  @override
-  Widget build(BuildContext context) => SafeArea(
-    top: false,
-    bottom: false,
-    child: ValueListenableBuilder<_ListenTogetherViewState>(
-      valueListenable: roomState,
-      builder: (context, state, _) {
-        final activeTrack = state.snapshot?.track ?? track;
-        final participants = state.snapshot?.participants ?? const [];
-        final canCreate = track != null && !track!.isLocal;
-        final expiresAt = state.snapshot?.expiresAtMs;
-        final remainingSeconds = expiresAt == null
-            ? null
-            : max(
-                0,
-                (expiresAt - DateTime.now().millisecondsSinceEpoch) ~/ 1000,
-              );
-        String countdownLabel(int seconds) {
-          final hours = seconds ~/ 3600;
-          final minutes = (seconds ~/ 60) % 60;
-          final remainder = seconds % 60;
-          String twoDigits(int value) => value.toString().padLeft(2, '0');
-          return hours > 0
-              ? '${twoDigits(hours)}:${twoDigits(minutes)}:${twoDigits(remainder)}'
-              : '${twoDigits(minutes)}:${twoDigits(remainder)}';
-        }
-
-        return SingleChildScrollView(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            4,
-            20,
-            MediaQuery.paddingOf(context).bottom + 24,
-          ),
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 520),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'Listen together',
-                    style: Theme.of(context).textTheme.headlineSmall,
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    'Create a temporary room. Guests follow the host’s song, playback state, and position.',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 18),
-                  if (activeTrack != null)
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: LumaColors.surfaceRaised,
-                        borderRadius: BorderRadius.circular(LumaRadii.card),
-                      ),
-                      child: Row(
-                        children: [
-                          TrackCover(
-                            track: activeTrack,
-                            size: 56,
-                            radius: LumaRadii.control,
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  activeTrack.title,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .titleMedium,
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  activeTrack.artist,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                ),
-                              ],
-                            ),
-                          ),
-                          Icon(
-                            state.snapshot?.isPlaying == true
-                                ? Icons.graphic_eq_rounded
-                                : Icons.pause_circle_outline_rounded,
-                            color: LumaTokens.of(context).playbackAccent,
-                          ),
-                        ],
-                      ),
-                    )
-                  else
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: LumaColors.surfaceRaised,
-                        borderRadius: BorderRadius.circular(LumaRadii.card),
-                      ),
-                      child: const Text(
-                        'Start an online Luma track to create a listening room.',
-                        style: TextStyle(color: LumaColors.muted),
-                      ),
-                    ),
-                  if (state.roomCode != null) ...[
-                    const SizedBox(height: 14),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: LumaColors.background,
-                        borderRadius: BorderRadius.circular(LumaRadii.card),
-                        border: Border.all(
-                          color: LumaTokens.of(context).playbackAccent
-                              .withValues(alpha: .28),
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            state.isHost ? 'Your room code' : 'Joined room',
-                            style: Theme.of(context).textTheme.labelLarge,
-                          ),
-                          const SizedBox(height: 4),
-                          SelectableText(
-                            state.roomCode!,
-                            style: Theme.of(context).textTheme.titleLarge
-                                ?.copyWith(
-                                  letterSpacing: 1.4,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                          ),
-                          if (remainingSeconds != null) ...[
-                            const SizedBox(height: 4),
-                            Text(
-                              remainingSeconds == 0
-                                  ? 'Invite expires now'
-                                  : 'Invite expires in ${countdownLabel(remainingSeconds)}',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
-                  ],
-                  if (state.roomCode != null) ...[
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            'Listeners',
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                        ),
-                        Text(
-                          '${participants.length}',
-                          style: Theme.of(context).textTheme.labelLarge
-                              ?.copyWith(
-                                fontFeatures: LumaTypography.tabularFigures,
-                              ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    if (participants.isEmpty)
-                      const Text(
-                        'Waiting for listeners to join the invite.',
-                        style: TextStyle(color: LumaColors.muted, fontSize: 12),
-                      )
-                    else
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (final participant in participants)
-                            InputChip(
-                              avatar: CircleAvatar(
-                                backgroundColor: participant.isHost
-                                    ? LumaTokens.of(context).playbackAccent
-                                          .withValues(alpha: .16)
-                                    : LumaColors.surfaceRaised,
-                                child: Text(
-                                  participant.name.trim().isEmpty
-                                      ? 'L'
-                                      : participant.name
-                                            .trim()[0]
-                                            .toUpperCase(),
-                                  style: TextStyle(
-                                    color: participant.isHost
-                                        ? LumaTokens.of(context).playbackAccent
-                                        : LumaColors.ink,
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w800,
-                                  ),
-                                ),
-                              ),
-                              label: Text(
-                                participant.isHost
-                                    ? '${participant.name} · Host'
-                                    : participant.name,
-                              ),
-                              onPressed: null,
-                              showCheckmark: false,
-                              backgroundColor: LumaColors.surfaceRaised,
-                              side: BorderSide.none,
-                            ),
-                        ],
-                      ),
-                  ],
-                  if (state.message != null || state.error != null) ...[
-                    const SizedBox(height: 12),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: state.error == null
-                            ? LumaColors.surfaceRaised
-                            : Theme.of(context).colorScheme.error
-                                  .withValues(alpha: .1),
-                        borderRadius: BorderRadius.circular(LumaRadii.control),
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Icon(
-                            state.error == null
-                                ? Icons.sync_rounded
-                                : Icons.error_outline_rounded,
-                            size: 18,
-                            color: state.error == null
-                                ? LumaTokens.of(context).playbackAccent
-                                : Theme.of(context).colorScheme.error,
-                          ),
-                          const SizedBox(width: 9),
-                          Expanded(
-                            child: Text(
-                              state.error ?? state.message!,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 14),
-                  if (state.roomCode == null) ...[
-                    Text(
-                      'Join a friend’s session',
-                      style: Theme.of(context).textTheme.labelLarge,
-                    ),
-                    const SizedBox(height: 8),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _inviteController,
-                            enabled: !state.isBusy,
-                            textInputAction: TextInputAction.join,
-                            onSubmitted: (_) => unawaited(_joinInvite()),
-                            decoration: InputDecoration(
-                              hintText: 'Paste invite link or code',
-                              isDense: true,
-                              filled: true,
-                              fillColor: LumaColors.surfaceRaised,
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(
-                                  LumaRadii.playerPanel,
-                                ),
-                                borderSide: BorderSide.none,
-                              ),
-                              enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(
-                                  LumaRadii.playerPanel,
-                                ),
-                                borderSide: BorderSide.none,
-                              ),
-                              errorText: _joinInputError,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        IconButton.filled(
-                          tooltip: 'Join session',
-                          onPressed: state.isBusy ? null : _joinInvite,
-                          icon: const Icon(Icons.arrow_forward_rounded),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                  ],
-                  if (state.roomCode == null && canCreate) ...[
-                    Text(
-                      'Invite duration',
-                      style: Theme.of(context).textTheme.labelLarge,
-                    ),
-                    const SizedBox(height: 8),
-                    SegmentedButton<int>(
-                      showSelectedIcon: false,
-                      segments: const [
-                        ButtonSegment(value: 15, label: Text('15 min')),
-                        ButtonSegment(value: 30, label: Text('30 min')),
-                        ButtonSegment(value: 60, label: Text('1 hour')),
-                      ],
-                      selected: {_selectedDurationMinutes},
-                      onSelectionChanged: state.isBusy
-                          ? null
-                          : (selection) {
-                              if (selection.isEmpty) return;
-                              HapticFeedback.selectionClick();
-                              setState(
-                                () =>
-                                    _selectedDurationMinutes = selection.first,
-                              );
-                            },
-                    ),
-                    const SizedBox(height: 10),
-                  ],
-                  if (state.roomCode == null)
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton.icon(
-                        onPressed: !canCreate || state.isBusy
-                            ? null
-                            : () => unawaited(
-                                onCreateRoom(_selectedDurationMinutes),
-                              ),
-                        icon: state.isBusy
-                            ? const SizedBox.square(
-                                dimension: 18,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.headphones_rounded),
-                        label: Text(
-                          state.isBusy
-                              ? 'Creating room…'
-                              : 'Create listening room',
-                        ),
-                      ),
-                    )
-                  else ...[
-                    if (state.isHost)
-                      SizedBox(
-                        width: double.infinity,
-                        child: FilledButton.icon(
-                          onPressed: state.inviteLink == null
-                              ? null
-                              : () => unawaited(onShareRoom()),
-                          icon: const Icon(Icons.share_rounded),
-                          label: const Text('Share invite'),
-                        ),
-                      ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: () => unawaited(onLeaveRoom()),
-                        icon: Icon(
-                          state.isHost
-                              ? Icons.stop_circle_outlined
-                              : Icons.logout_rounded,
-                        ),
-                        label: Text(
-                          state.isHost ? 'Stop listening room' : 'Leave room',
-                        ),
-                      ),
-                    ),
-                  ],
-                  if (track != null && onShareTrack != null) ...[
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: TextButton.icon(
-                        onPressed: onShareTrack,
-                        icon: const Icon(Icons.link_rounded),
-                        label: const Text('Share this track only'),
-                      ),
-                    ),
-                  ],
-                  if (track?.isLocal == true && state.roomCode == null) ...[
-                    const SizedBox(height: 4),
-                    Text(
-                      'Local and downloaded-only files cannot be streamed to guests.',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        );
-      },
-    ),
-  );
-}
-
-class _StaggerReveal extends StatefulWidget {
-  final int index;
-  final Widget child;
-
-  const _StaggerReveal({required this.index, required this.child});
-
-  @override
-  State<_StaggerReveal> createState() => _StaggerRevealState();
-}
-
-class _StaggerRevealState extends State<_StaggerReveal> {
-  Timer? _timer;
-  bool _visible = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer(
-      Duration(
-        milliseconds: min(widget.index, 7) * LumaMotion.stagger.inMilliseconds,
-      ),
-      () {
-        if (mounted) setState(() => _visible = true);
-      },
-    );
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    if (MediaQuery.disableAnimationsOf(context)) return widget.child;
-    return AnimatedSlide(
-      offset: _visible ? Offset.zero : const Offset(0, .025),
-      duration: LumaMotion.duration(context, LumaMotion.ui),
-      curve: LumaMotion.enterCurve,
-      child: AnimatedOpacity(
-        opacity: _visible ? 1 : 0,
-        duration: LumaMotion.duration(context, LumaMotion.ui),
-        curve: LumaMotion.enterCurve,
-        child: widget.child,
-      ),
-    );
-  }
-}
-
-class _PressScale extends StatefulWidget {
-  final VoidCallback onTap;
-  final Widget child;
-
-  const _PressScale({required this.onTap, required this.child});
-
-  @override
-  State<_PressScale> createState() => _PressScaleState();
-}
-
-class _PressScaleState extends State<_PressScale>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  late final Animation<double> _scale;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(vsync: this, duration: LumaMotion.press);
-    _scale = Tween<double>(begin: 1, end: LumaMotion.pressScale).animate(
-      CurvedAnimation(parent: _controller, curve: LumaMotion.enterCurve),
-    );
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _controller.duration = LumaMotion.duration(context, LumaMotion.press);
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _setPressed(bool pressed) {
-    if (pressed) {
-      unawaited(_controller.forward());
-    } else {
-      unawaited(_controller.reverse());
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => GestureDetector(
-    behavior: HitTestBehavior.opaque,
-    onTap: () {
-      unawaited(HapticFeedback.selectionClick());
-      widget.onTap();
-    },
-    onTapDown: (_) => _setPressed(true),
-    onTapCancel: () => _setPressed(false),
-    onTapUp: (_) => _setPressed(false),
-    child: ScaleTransition(scale: _scale, child: widget.child),
-  );
-}
-
-class _LumaMark extends StatelessWidget {
-  final double size;
-  final ValueListenable<Color> accent;
-  const _LumaMark({required this.size, required this.accent});
-
-  @override
-  Widget build(BuildContext context) => ValueListenableBuilder<Color>(
-    valueListenable: accent,
-    builder: (context, color, _) => Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.end,
-        children: [
-          _bar(size * .24),
-          const SizedBox(width: 3),
-          _bar(size * .46),
-          const SizedBox(width: 3),
-          _bar(size * .33),
-        ],
-      ),
-    ),
-  );
-
-  Widget _bar(double height) => Container(
-    width: 3.5,
-    height: height,
-    margin: EdgeInsets.only(bottom: size * .22),
-    decoration: BoxDecoration(
-      color: LumaColors.background,
-      borderRadius: BorderRadius.circular(4),
-    ),
-  );
-}
-
-class _LoadingRows extends StatelessWidget {
-  const _LoadingRows();
-
-  @override
-  Widget build(BuildContext context) => Column(
-    children: List.generate(
-      4,
-      (index) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
-        child: Row(
-          children: [
-            Container(
-              width: 58,
-              height: 58,
-              decoration: BoxDecoration(
-                color: Colors.white10,
-                borderRadius: BorderRadius.circular(8),
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    height: 11,
-                    width: double.infinity,
-                    color: Colors.white10,
-                  ),
-                  const SizedBox(height: 9),
-                  Container(height: 9, width: 130, color: Colors.white10),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
-class _LoadingCardRail extends StatefulWidget {
-  const _LoadingCardRail();
-
-  @override
-  State<_LoadingCardRail> createState() => _LoadingCardRailState();
-}
-
-class _LoadingCardRailState extends State<_LoadingCardRail>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _pulse;
-
-  @override
-  void initState() {
-    super.initState();
-    _pulse = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 900),
-    );
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncMotion());
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncMotion();
-  }
-
-  void _syncMotion() {
-    if (!mounted) return;
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _pulse.stop();
-      _pulse.value = .5;
-    } else if (!_pulse.isAnimating) {
-      _pulse.repeat(reverse: true);
-    }
-  }
-
-  @override
-  void dispose() {
-    _pulse.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    height: 204,
-    child: AnimatedBuilder(
-      animation: _pulse,
-      builder: (context, _) => ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: 3,
-        separatorBuilder: (_, _) => const SizedBox(width: 12),
-        itemBuilder: (context, index) => Opacity(
-          opacity: .62 + _pulse.value * .22,
-          child: SizedBox(
-            width: 148,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: LumaColors.surfaceRaised,
-                      borderRadius: BorderRadius.circular(LumaRadii.card),
-                    ),
-                    child: const SizedBox.expand(),
-                  ),
-                ),
-                const SizedBox(height: 9),
-                Container(
-                  width: 112,
-                  height: 12,
-                  decoration: BoxDecoration(
-                    color: LumaColors.surfaceRaised,
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                ),
-                const SizedBox(height: 7),
-                Container(
-                  width: 76,
-                  height: 10,
-                  decoration: BoxDecoration(
-                    color: LumaColors.surface,
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-class _GenreLoadingFooter extends StatelessWidget {
-  const _GenreLoadingFooter();
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: EdgeInsets.symmetric(vertical: 18),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        LinearProgressIndicator(
-          minHeight: 2,
-          color: Theme.of(context).colorScheme.primary,
-          backgroundColor: LumaColors.border,
-        ),
-        SizedBox(height: 10),
-        Text(
-          'Finding the next tracks for your mix…',
-          style: TextStyle(color: LumaColors.muted, fontSize: 12),
-        ),
-      ],
-    ),
-  );
-}
-
-class _SearchSectionLabel extends StatelessWidget {
-  const _SearchSectionLabel({required this.label, this.count});
-
-  final String label;
-  final int? count;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(14, 20, 14, 8),
-    child: Row(
-      children: [
-        Expanded(
-          child: Text(
-            label,
-            style: const TextStyle(
-              color: LumaColors.ink,
-              fontSize: 15,
-              fontWeight: FontWeight.w700,
-              letterSpacing: -.2,
-            ),
-          ),
-        ),
-        if (count != null)
-          Text(
-            '$count',
-            style: const TextStyle(color: LumaColors.muted, fontSize: 11),
-          ),
-      ],
-    ),
-  );
-}
-
-class _SearchEntityCover extends StatelessWidget {
-  const _SearchEntityCover({
-    required this.entity,
-    required this.circular,
-    this.size = 44,
-  });
-
-  final SearchEntity entity;
-  final bool circular;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    final pixelSize = (size * MediaQuery.devicePixelRatioOf(context)).round();
-    final image = entity.cover.isEmpty
-        ? const ColoredBox(
-            color: LumaColors.surfaceRaised,
-            child: Center(
-              child: Icon(Icons.music_note_rounded, color: LumaColors.muted),
-            ),
-          )
-        : Image.network(
-            entity.cover,
-            fit: BoxFit.cover,
-            cacheWidth: pixelSize,
-            cacheHeight: pixelSize,
-            loadingBuilder: (_, child, progress) => progress == null
-                ? child
-                : const ColoredBox(color: LumaColors.surfaceRaised),
-            errorBuilder: (context, error, stackTrace) => const ColoredBox(
-              color: LumaColors.surfaceRaised,
-              child: Center(
-                child: Icon(Icons.music_note_rounded, color: LumaColors.muted),
-              ),
-            ),
-          );
-    return SizedBox.square(
-      dimension: size,
-      child: circular
-          ? ClipOval(child: image)
-          : ClipRRect(borderRadius: BorderRadius.circular(4), child: image),
-    );
-  }
-}
-
-class _SearchWelcomePanel extends StatelessWidget {
-  const _SearchWelcomePanel();
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(14, 22, 14, 12),
-    child: DecoratedBox(
-      decoration: BoxDecoration(
-        color: LumaColors.surface,
-        borderRadius: BorderRadius.circular(LumaRadii.card),
-      ),
-      child: const Padding(
-        padding: EdgeInsets.all(16),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.search_rounded, color: LumaColors.muted, size: 20),
-            SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Find your next listen',
-                    style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
-                  ),
-                  SizedBox(height: 5),
-                  Text(
-                    'Search songs, artists, and albums. Your recent plays and picks will show up here.',
-                    style: TextStyle(
-                      color: LumaColors.muted,
-                      fontSize: 12,
-                      height: 1.35,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
-}
-
-class _SearchHintPanel extends StatelessWidget {
-  const _SearchHintPanel();
-
-  @override
-  Widget build(BuildContext context) => const Padding(
-    padding: EdgeInsets.fromLTRB(14, 12, 14, 4),
-    child: Row(
-      children: [
-        Icon(Icons.search_rounded, color: LumaColors.muted, size: 19),
-        SizedBox(width: 10),
-        Expanded(
-          child: Text(
-            'Add a little more to search songs, artists, and albums.',
-            style: TextStyle(color: LumaColors.muted, fontSize: 12),
-          ),
-        ),
-      ],
-    ),
-  );
-}
-
-class _SearchLoadingPanel extends StatefulWidget {
-  const _SearchLoadingPanel({required this.label});
-
-  final String label;
-
-  @override
-  State<_SearchLoadingPanel> createState() => _SearchLoadingPanelState();
-}
-
-class _SearchLoadingPanelState extends State<_SearchLoadingPanel>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _shimmer;
-
-  @override
-  void initState() {
-    super.initState();
-    _shimmer = AnimationController(
-      vsync: this,
-      duration: LumaMotion.signalCycle,
-    );
-    WidgetsBinding.instance.addPostFrameCallback((_) => _syncMotion());
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncMotion();
-  }
-
-  void _syncMotion() {
-    if (!mounted) return;
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _shimmer.stop();
-      _shimmer.value = .5;
-    } else if (!_shimmer.isAnimating) {
-      _shimmer.repeat();
-    }
-  }
-
-  @override
-  void dispose() {
-    _shimmer.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final skeleton = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const SizedBox(height: 16),
-        const _SearchSectionLabel(label: 'Songs'),
-        const _SearchSkeletonRow(featured: true),
-        const _SearchSkeletonRow(),
-        const _SearchSkeletonRow(),
-        const _SearchSectionLabel(label: 'Artists'),
-        SizedBox(
-          height: 84,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: List.generate(
-              5,
-              (_) => const Column(
-                children: [
-                  _SearchSkeletonBlock(width: 48, height: 48, radius: 24),
-                  SizedBox(height: 7),
-                  _SearchSkeletonBlock(width: 38, height: 7, radius: 4),
-                ],
-              ),
-            ),
-          ),
-        ),
-        const _SearchSectionLabel(label: 'Albums'),
-        const _SearchSkeletonRow(),
-        const _SearchSkeletonRow(),
-      ],
-    );
-    return Semantics(
-      label: widget.label,
-      liveRegion: true,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                SizedBox.square(
-                  dimension: 16,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: LumaTokens.of(context).playbackAccent,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    widget.label,
-                    style: const TextStyle(
-                      color: LumaColors.muted,
-                      fontSize: 12,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            AnimatedBuilder(
-              animation: _shimmer,
-              child: ExcludeSemantics(child: skeleton),
-              builder: (context, child) => ShaderMask(
-                blendMode: BlendMode.srcATop,
-                shaderCallback: (bounds) {
-                  final edge = -1.35 + _shimmer.value * 2.7;
-                  return LinearGradient(
-                    begin: Alignment(edge, 0),
-                    end: Alignment(edge + 1.2, 0),
-                    colors: const [
-                      LumaColors.surfaceRaised,
-                      LumaColors.border,
-                      LumaColors.surfaceRaised,
-                    ],
-                    stops: const [0, .5, 1],
-                  ).createShader(bounds);
-                },
-                child: child,
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SearchSkeletonRow extends StatelessWidget {
-  const _SearchSkeletonRow({this.featured = false});
-
-  final bool featured;
-
-  @override
-  Widget build(BuildContext context) {
-    final coverSize = featured ? 62.0 : 48.0;
-    final titleWidth = min(
-      featured ? 172.0 : 140.0,
-      MediaQuery.sizeOf(context).width * .42,
-    );
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 5, 14, 9),
-      child: Row(
-        children: [
-          _SearchSkeletonBlock(width: coverSize, height: coverSize, radius: 6),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                _SearchSkeletonBlock(width: titleWidth, height: 12, radius: 5),
-                const SizedBox(height: 8),
-                const _SearchSkeletonBlock(width: 112, height: 8, radius: 4),
-              ],
-            ),
-          ),
-          if (!featured) const SizedBox(width: 22),
-        ],
-      ),
-    );
-  }
-}
-
-class _SearchSkeletonBlock extends StatelessWidget {
-  const _SearchSkeletonBlock({
-    required this.width,
-    required this.height,
-    this.radius = 5,
-  });
-
-  final double width;
-  final double height;
-  final double radius;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    width: width,
-    height: height,
-    child: DecoratedBox(
-      decoration: BoxDecoration(
-        color: LumaColors.surfaceRaised,
-        borderRadius: BorderRadius.circular(radius),
-      ),
-    ),
-  );
-}
-
-class _SearchMessagePanel extends StatelessWidget {
-  const _SearchMessagePanel({
-    required this.icon,
-    required this.title,
-    required this.detail,
-  });
-
-  final IconData icon;
-  final String title;
-  final String detail;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(14, 20, 14, 8),
-    child: DecoratedBox(
-      decoration: BoxDecoration(
-        color: LumaColors.surface,
-        borderRadius: BorderRadius.circular(LumaRadii.card),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(icon, color: LumaColors.muted, size: 20),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    style: const TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    detail,
-                    style: const TextStyle(
-                      color: LumaColors.muted,
-                      fontSize: 12,
-                      height: 1.35,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-  );
 }
