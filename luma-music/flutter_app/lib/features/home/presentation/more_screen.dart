@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../../core/theme/luma_theme.dart';
+import '../../../core/theme/luma_visual_theme.dart';
 import '../../player/presentation/now_playing_sheet.dart';
 
 /// Preferences and account entry points for the More tab.
@@ -65,252 +66,268 @@ class MoreScreen extends StatelessWidget {
             constraints: const BoxConstraints(maxWidth: 760),
             child: ValueListenableBuilder<Color>(
               valueListenable: artworkAccent,
-              builder: (context, accent, _) => ListView(
-                padding: EdgeInsets.fromLTRB(18, 8, 18, bottomPadding),
-                children: [
-                  Text(
-                    'More',
-                    style: Theme.of(context).textTheme.headlineMedium,
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Your listener, shared music, and playback preferences.',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 16),
-                  Material(
-                    color: LumaColors.surfaceRaised,
-                    borderRadius: BorderRadius.circular(LumaRadii.card),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(LumaRadii.card),
-                      onTap: onOpenAccount,
-                      child: Padding(
-                        padding: const EdgeInsets.all(14),
-                        child: Row(
-                          children: [
-                            profileAvatar,
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    profileName,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .titleMedium,
-                                  ),
-                                  const SizedBox(height: 3),
-                                  Text(
-                                    accountLabel,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .bodySmall,
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    'Active listener · manage profiles and sync',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelSmall
-                                        ?.copyWith(color: LumaColors.muted),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const Icon(
-                              Icons.chevron_right_rounded,
-                              color: LumaColors.muted,
-                            ),
-                          ],
-                        ),
-                      ),
+              builder: (context, artworkColor, _) {
+                final visualTheme = LumaVisualTheme.of(context);
+                final accent = visualTheme.resolveAccent(artworkColor);
+                final cardSurface = visualTheme.cardSurfaceColor(artworkColor);
+                final cardShape = visualTheme.cardShape(accent);
+                return ListView(
+                  padding: EdgeInsets.fromLTRB(18, 8, 18, bottomPadding),
+                  children: [
+                    Text(
+                      'More',
+                      style: Theme.of(context).textTheme.headlineMedium,
                     ),
-                  ),
-                  const SizedBox(height: 20),
-                  _sectionLabel(context, 'COMMUNITY'),
-                  const SizedBox(height: 8),
-                  _actionGroup(),
-                  const SizedBox(height: 20),
-                  _sectionLabel(context, 'PLAYBACK & APPEARANCE'),
-                  const SizedBox(height: 8),
-                  Material(
-                    color: LumaColors.surfaceRaised,
-                    borderRadius: BorderRadius.circular(LumaRadii.card),
-                    clipBehavior: Clip.antiAlias,
-                    child: Column(
-                      children: [
-                        _switchTile(
-                          context: context,
-                          icon: Icons.palette_outlined,
-                          title: 'Dynamic color',
-                          subtitle:
-                              'Tint controls from the current album cover',
-                          value: dynamicColorEnabled,
-                          accent: accent,
-                          onChanged: onDynamicColorChanged,
-                        ),
-                        _preferenceDivider(),
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                    const SizedBox(height: 4),
+                    Text(
+                      'Your listener, shared music, and playback preferences.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 16),
+                    Material(
+                      color: cardSurface,
+                      shape: cardShape,
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        customBorder: cardShape,
+                        onTap: onOpenAccount,
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Row(
                             children: [
-                              Row(
-                                children: [
-                                  Icon(Icons.graphic_eq_rounded, color: accent),
-                                  const SizedBox(width: 12),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          'Seek bar style',
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .titleMedium,
-                                        ),
-                                        Text(
-                                          'Choose how playback progress is drawn',
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodySmall,
-                                        ),
-                                      ],
+                              profileAvatar,
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      profileName,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .titleMedium,
                                     ),
-                                  ),
-                                ],
-                              ),
-                              const SizedBox(height: 10),
-                              SizedBox(
-                                width: double.infinity,
-                                child: SegmentedButton<SeekBarStyle>(
-                                  showSelectedIcon: false,
-                                  segments: const [
-                                    ButtonSegment(
-                                      value: SeekBarStyle.wave,
-                                      label: Text('Wave'),
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      accountLabel,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall,
                                     ),
-                                    ButtonSegment(
-                                      value: SeekBarStyle.bars,
-                                      label: Text('Bars'),
-                                    ),
-                                    ButtonSegment(
-                                      value: SeekBarStyle.line,
-                                      label: Text('Line'),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      'Active listener · manage profiles and sync',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelSmall
+                                          ?.copyWith(color: LumaColors.muted),
                                     ),
                                   ],
-                                  selected: {seekBarStyle},
-                                  onSelectionChanged: (selection) {
-                                    if (selection.isNotEmpty) {
-                                      onSeekBarStyleChanged(selection.first);
-                                    }
-                                  },
-                                  style: ButtonStyle(
-                                    backgroundColor:
-                                        WidgetStateProperty.resolveWith((
-                                          states,
-                                        ) {
-                                          if (states.contains(
-                                            WidgetState.selected,
-                                          )) {
-                                            return accent.withValues(
-                                              alpha: .18,
-                                            );
-                                          }
-                                          return LumaColors.surfaceRaised;
-                                        }),
-                                    foregroundColor:
-                                        WidgetStateProperty.resolveWith((
-                                          states,
-                                        ) {
-                                          if (states.contains(
-                                            WidgetState.selected,
-                                          )) {
-                                            return accent;
-                                          }
-                                          return LumaColors.muted;
-                                        }),
-                                  ),
                                 ),
+                              ),
+                              const Icon(
+                                Icons.chevron_right_rounded,
+                                color: LumaColors.muted,
                               ),
                             ],
                           ),
                         ),
-                        _preferenceDivider(),
-                        _switchTile(
-                          context: context,
-                          icon: Icons.view_agenda_outlined,
-                          title: 'Compact recents',
-                          subtitle:
-                              'Use compact rows in Browse · Recently played',
-                          value: compactRecentsEnabled,
-                          accent: accent,
-                          onChanged: onCompactRecentsChanged,
-                        ),
-                        _preferenceDivider(),
-                        _switchTile(
-                          context: context,
-                          icon: Icons.compare_arrows_rounded,
-                          title: 'Segmented crossfade',
-                          subtitle: segmentedCrossfadeEnabled
-                              ? 'DJ Mix blends the next track over 6 seconds'
-                              : 'DJ Mix uses a short 0.9 second handoff',
-                          value: segmentedCrossfadeEnabled,
-                          accent: accent,
-                          onChanged: onSegmentedCrossfadeChanged,
-                        ),
-                      ],
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 20),
-                  _sectionLabel(context, 'EXPLORE'),
-                  const SizedBox(height: 8),
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final cards = [
-                        _hubCard(
-                          icon: Icons.album_outlined,
-                          title: 'Albums',
-                          subtitle: 'From your listening',
-                          onTap: onOpenAlbums,
-                        ),
-                        _hubCard(
-                          icon: Icons.person_outline_rounded,
-                          title: 'Artists',
-                          subtitle: 'In your rotation',
-                          onTap: onOpenArtists,
-                        ),
-                      ];
-                      return constraints.maxWidth < 440
-                          ? Column(
+                    const SizedBox(height: 20),
+                    _sectionLabel(context, 'COMMUNITY'),
+                    const SizedBox(height: 8),
+                    _actionGroup(context, visualTheme, artworkColor),
+                    const SizedBox(height: 20),
+                    _sectionLabel(context, 'PLAYBACK & APPEARANCE'),
+                    const SizedBox(height: 8),
+                    Material(
+                      color: cardSurface,
+                      shape: cardShape,
+                      clipBehavior: Clip.antiAlias,
+                      child: Column(
+                        children: [
+                          _switchTile(
+                            context: context,
+                            icon: Icons.palette_outlined,
+                            title: 'Dynamic color',
+                            subtitle:
+                                'Tint controls from the current album cover',
+                            value: dynamicColorEnabled,
+                            accent: accent,
+                            onChanged: onDynamicColorChanged,
+                          ),
+                          _preferenceDivider(context),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                cards[0],
-                                const SizedBox(height: 8),
-                                cards[1],
+                                Row(
+                                  children: [
+                                    Icon(
+                                      Icons.graphic_eq_rounded,
+                                      color: accent,
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            'Seek bar style',
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .titleMedium,
+                                          ),
+                                          Text(
+                                            'Choose how playback progress is drawn',
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodySmall,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: SegmentedButton<SeekBarStyle>(
+                                    showSelectedIcon: false,
+                                    segments: const [
+                                      ButtonSegment(
+                                        value: SeekBarStyle.wave,
+                                        label: Text('Wave'),
+                                      ),
+                                      ButtonSegment(
+                                        value: SeekBarStyle.bars,
+                                        label: Text('Bars'),
+                                      ),
+                                      ButtonSegment(
+                                        value: SeekBarStyle.line,
+                                        label: Text('Line'),
+                                      ),
+                                    ],
+                                    selected: {seekBarStyle},
+                                    onSelectionChanged: (selection) {
+                                      if (selection.isNotEmpty) {
+                                        onSeekBarStyleChanged(selection.first);
+                                      }
+                                    },
+                                    style: ButtonStyle(
+                                      backgroundColor:
+                                          WidgetStateProperty.resolveWith((
+                                            states,
+                                          ) {
+                                            if (states.contains(
+                                              WidgetState.selected,
+                                            )) {
+                                              return accent.withValues(
+                                                alpha: .18,
+                                              );
+                                            }
+                                            return cardSurface;
+                                          }),
+                                      foregroundColor:
+                                          WidgetStateProperty.resolveWith((
+                                            states,
+                                          ) {
+                                            if (states.contains(
+                                              WidgetState.selected,
+                                            )) {
+                                              return accent;
+                                            }
+                                            return LumaColors.muted;
+                                          }),
+                                    ),
+                                  ),
+                                ),
                               ],
-                            )
-                          : Row(
-                              children: [
-                                Expanded(child: cards[0]),
-                                const SizedBox(width: 10),
-                                Expanded(child: cards[1]),
-                              ],
-                            );
-                    },
-                  ),
-                  const SizedBox(height: 18),
-                  Text(
-                    'Playlists, likes, downloads, and music on this device are in Library.',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                ],
-              ),
+                            ),
+                          ),
+                          _preferenceDivider(context),
+                          _switchTile(
+                            context: context,
+                            icon: Icons.view_agenda_outlined,
+                            title: 'Compact recents',
+                            subtitle:
+                                'Use compact rows in Browse · Recently played',
+                            value: compactRecentsEnabled,
+                            accent: accent,
+                            onChanged: onCompactRecentsChanged,
+                          ),
+                          _preferenceDivider(context),
+                          _switchTile(
+                            context: context,
+                            icon: Icons.compare_arrows_rounded,
+                            title: 'Segmented crossfade',
+                            subtitle: segmentedCrossfadeEnabled
+                                ? 'DJ Mix blends the next track over 6 seconds'
+                                : 'DJ Mix uses a short 0.9 second handoff',
+                            value: segmentedCrossfadeEnabled,
+                            accent: accent,
+                            onChanged: onSegmentedCrossfadeChanged,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    _sectionLabel(context, 'EXPLORE'),
+                    const SizedBox(height: 8),
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final cards = [
+                          _hubCard(
+                            context: context,
+                            visualTheme: visualTheme,
+                            artworkColor: artworkColor,
+                            icon: Icons.album_outlined,
+                            title: 'Albums',
+                            subtitle: 'From your listening',
+                            onTap: onOpenAlbums,
+                          ),
+                          _hubCard(
+                            context: context,
+                            visualTheme: visualTheme,
+                            artworkColor: artworkColor,
+                            icon: Icons.person_outline_rounded,
+                            title: 'Artists',
+                            subtitle: 'In your rotation',
+                            onTap: onOpenArtists,
+                          ),
+                        ];
+                        return constraints.maxWidth < 440
+                            ? Column(
+                                children: [
+                                  cards[0],
+                                  const SizedBox(height: 8),
+                                  cards[1],
+                                ],
+                              )
+                            : Row(
+                                children: [
+                                  Expanded(child: cards[0]),
+                                  const SizedBox(width: 10),
+                                  Expanded(child: cards[1]),
+                                ],
+                              );
+                      },
+                    ),
+                    const SizedBox(height: 18),
+                    Text(
+                      'Playlists, likes, downloads, and music on this device are in Library.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                );
+              },
             ),
           ),
         ),
@@ -346,17 +363,21 @@ class MoreScreen extends StatelessWidget {
     contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
   );
 
-  Widget _preferenceDivider() => Divider(
+  Widget _preferenceDivider(BuildContext context) => Divider(
     height: 1,
     thickness: 1,
     indent: 54,
     endIndent: 12,
-    color: LumaColors.ink.withValues(alpha: .06),
+    color: LumaTokens.of(context).divider,
   );
 
-  Widget _actionGroup() => Material(
-    color: LumaColors.surfaceRaised,
-    borderRadius: BorderRadius.circular(LumaRadii.card),
+  Widget _actionGroup(
+    BuildContext context,
+    LumaVisualTheme visualTheme,
+    Color artworkColor,
+  ) => Material(
+    color: visualTheme.cardSurfaceColor(artworkColor),
+    shape: visualTheme.cardShape(visualTheme.resolveAccent(artworkColor)),
     clipBehavior: Clip.antiAlias,
     child: Column(
       children: [
@@ -366,14 +387,14 @@ class MoreScreen extends StatelessWidget {
           subtitle: 'Shared playlists',
           onTap: onOpenCommunity,
         ),
-        _preferenceDivider(),
+        _preferenceDivider(context),
         _actionTile(
           icon: Icons.feedback_outlined,
           title: 'Feedback',
           subtitle: 'Report an issue',
           onTap: onOpenFeedback,
         ),
-        _preferenceDivider(),
+        _preferenceDivider(context),
         _actionTile(
           icon: Icons.headphones_rounded,
           title: 'Listen together',
@@ -429,15 +450,21 @@ class MoreScreen extends StatelessWidget {
   );
 
   Widget _hubCard({
+    required BuildContext context,
+    required LumaVisualTheme visualTheme,
+    required Color artworkColor,
     required IconData icon,
     required String title,
     required String subtitle,
     required VoidCallback onTap,
   }) => Material(
-    color: LumaColors.surface,
-    borderRadius: BorderRadius.circular(LumaRadii.control),
+    color: visualTheme.cardSurfaceColor(artworkColor),
+    shape: visualTheme.cardShape(visualTheme.resolveAccent(artworkColor)),
+    clipBehavior: Clip.antiAlias,
     child: InkWell(
-      borderRadius: BorderRadius.circular(LumaRadii.control),
+      customBorder: visualTheme.cardShape(
+        visualTheme.resolveAccent(artworkColor),
+      ),
       onTap: onTap,
       child: Container(
         constraints: const BoxConstraints(minHeight: 82),

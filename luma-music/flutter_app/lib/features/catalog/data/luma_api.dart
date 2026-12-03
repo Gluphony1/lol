@@ -22,6 +22,16 @@ class LumaApi {
               .replace(queryParameters: {'q': query.trim()}),
         )
         .timeout(const Duration(seconds: 20));
+    // Some deployed backend revisions expose /search before the optimized
+    // /suggest route. Keep typeahead usable across that rollout boundary.
+    if (response.statusCode == 404) {
+      return searchBundle(
+        query,
+        trackLimit: 6,
+        entityLimit: 2,
+        timeout: const Duration(seconds: 12),
+      );
+    }
     final data =
         jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
     if (response.statusCode != 200) {
@@ -58,6 +68,58 @@ class LumaApi {
   Future<List<Track>> search(String query) async =>
       (await searchBundle(query, trackLimit: 24, entityLimit: 2)).tracks;
 
+  /// Resolves video thumbnails to square release artwork while preserving the
+  /// original video IDs used for playback. The backend only returns strict
+  /// YouTube Music song matches and caps this request to one screenful.
+  Future<Map<String, String>> resolveAlbumArtwork(
+    Iterable<Track> tracks,
+  ) async {
+    final requestTracks = tracks
+        .take(12)
+        .map(
+          (track) => {
+            'videoId': track.id,
+            'title': track.title,
+            'artist': track.artist,
+            if (track.albumId.isNotEmpty) 'albumId': track.albumId,
+            'durationSeconds': track.durationSeconds,
+          },
+        )
+        .toList(growable: false);
+    if (requestTracks.isEmpty) return const {};
+    final response = await _client
+        .post(
+          Uri.parse('$baseUrl/artwork/resolve'),
+          headers: const {'content-type': 'application/json'},
+          body: jsonEncode({'tracks': requestTracks}),
+        )
+        .timeout(const Duration(seconds: 25));
+    Map<String, dynamic> payload;
+    try {
+      payload = Map<String, dynamic>.from(
+        jsonDecode(utf8.decode(response.bodyBytes)) as Map,
+      );
+    } catch (_) {
+      payload = const {};
+    }
+    if (response.statusCode != 200) {
+      throw LumaApiException(
+        '${payload['error'] ?? 'Album artwork is unavailable.'}',
+      );
+    }
+    final results = <String, String>{};
+    for (final raw in payload['artworks'] as List<dynamic>? ?? const []) {
+      if (raw is! Map) continue;
+      final id = '${raw['videoId'] ?? ''}'.trim();
+      final cover = '${raw['cover'] ?? ''}'.trim();
+      final uri = Uri.tryParse(cover);
+      if (id.isNotEmpty && uri?.scheme == 'https' && cover.isNotEmpty) {
+        results[id] = cover;
+      }
+    }
+    return results;
+  }
+
   Future<AlbumDetails> album(String id) async {
     final payload = await _get('/album', {
       'id': id,
@@ -74,29 +136,23 @@ class LumaApi {
   }
 
   Future<SpotifyArtistDetails> spotifyArtist(String id) async {
-    final payload = await _get(
-      '/spotify-artist',
-      {'id': id},
-      timeout: const Duration(seconds: 35),
-    );
+    final payload = await _get('/spotify-artist', {
+      'id': id,
+    }, timeout: const Duration(seconds: 35));
     return SpotifyArtistDetails.fromJson(payload);
   }
 
   Future<SpotifyAlbumDetails> spotifyAlbum(String id) async {
-    final payload = await _get(
-      '/spotify-album',
-      {'id': id},
-      timeout: const Duration(seconds: 35),
-    );
+    final payload = await _get('/spotify-album', {
+      'id': id,
+    }, timeout: const Duration(seconds: 35));
     return SpotifyAlbumDetails.fromJson(payload);
   }
 
   Future<SpotifyCatalogTrack> spotifyTrack(String id) async {
-    final payload = await _get(
-      '/spotify-track',
-      {'id': id},
-      timeout: const Duration(seconds: 45),
-    );
+    final payload = await _get('/spotify-track', {
+      'id': id,
+    }, timeout: const Duration(seconds: 45));
     return SpotifyCatalogTrack.fromJson(payload);
   }
 
@@ -249,6 +305,7 @@ class LumaApi {
               'id': track.id,
               'title': track.title,
               'artist': track.artist,
+              'album': track.album,
               'duration': '${track.durationSeconds}',
             },
           ),

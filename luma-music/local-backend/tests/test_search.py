@@ -226,6 +226,7 @@ class SearchOptimizationTests(unittest.TestCase):
         server._fallback_audio_cache.clear()
         server._search_inflight.clear()
         server._suggestion_inflight.clear()
+        server._album_artwork_resolution_cache.clear()
         server._mood_categories_cache = None
         server._mood_playlists_cache.clear()
 
@@ -243,6 +244,7 @@ class SearchOptimizationTests(unittest.TestCase):
         server._fallback_audio_cache.clear()
         server._search_inflight.clear()
         server._suggestion_inflight.clear()
+        server._album_artwork_resolution_cache.clear()
         server._mood_categories_cache = None
         server._mood_playlists_cache.clear()
 
@@ -441,6 +443,20 @@ class SearchOptimizationTests(unittest.TestCase):
 
         self.assertIsNone(server.music_catalog_track(user_video))
 
+    def test_catalog_track_rejects_editorial_videos_misclassified_as_songs(self) -> None:
+        editorial_titles = [
+            "2022 Full Biography + Secrets + Best Songs",
+            "Ranking The Weeknd's Discography",
+        ]
+
+        for title in editorial_titles:
+            with self.subTest(title=title):
+                self.assertIsNone(
+                    server.music_catalog_track(
+                        track("vid00000001", title, "The Weeknd")
+                    )
+                )
+
     def test_artist_top_tracks_replaces_official_music_video_with_audio_track(self) -> None:
         video_track = {
             **track("vid00000001", "Agora Hills", "Doja Cat"),
@@ -560,6 +576,39 @@ class SearchOptimizationTests(unittest.TestCase):
             ["¡NUEVAYoL!", "Si te quieres divertir", "Con encanto y con primor", "¿Qué fue?"],
         )
 
+    def test_lrclib_prefers_the_exact_album_over_a_nearby_single_release(self) -> None:
+        payload = [
+            {
+                "trackName": "Into You",
+                "artistName": "Altare.alt, Eclipse",
+                "albumName": "Into You - Single",
+                "duration": 249,
+                "syncedLyrics": "[00:00.00] Single release",
+            },
+            {
+                "trackName": "Into You",
+                "artistName": "Altare.alt, Eclipse",
+                "albumName": "Into You",
+                "duration": 250,
+                "syncedLyrics": "[00:00.00] Album release",
+            },
+        ]
+        with patch.object(
+            server.urllib.request,
+            "urlopen",
+            return_value=BytesIO(json.dumps(payload).encode("utf-8")),
+        ):
+            result = server.fetch_lrclib_lyrics(
+                "Into You",
+                "Altare.alt, Eclipse",
+                249,
+                "Into You",
+            )
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result["lines"][0]["text"], "Album release")
+
     def test_album_omits_music_video_when_no_safe_audio_match_exists(self) -> None:
         unrelated_track = {
             "resultType": "song",
@@ -628,7 +677,7 @@ class SearchOptimizationTests(unittest.TestCase):
 
         self.assertEqual([item["title"] for item in payload["tracks"]], ["Pop hit"])
         self.assertEqual(payload["tracks"][0]["reason"], "Pop mix")
-        self.assertEqual(catalog.search_calls, [("Pop music", "songs", 32)])
+        self.assertEqual(catalog.search_calls, [("Pop music", "songs", 48)])
 
     def test_artist_results_use_views_and_allow_a_more_popular_collaboration_first(self) -> None:
         raw_tracks = [
@@ -701,6 +750,132 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertEqual(self.catalog.artist_calls, ["artist-id"])
         self.assertIn("artist-id", server._artist_search_cache)
         self.assertNotIn("artist-id", server._artist_cache)
+
+    def test_album_artwork_resolution_uses_exact_catalog_release_and_keeps_video_id(self) -> None:
+        video_id = "vid00000001"
+        catalog_entry = {
+            "resultType": "song",
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "videoId": "aud00000001",
+            "title": "First Of The Year (Equinox)",
+            "artists": [{"name": "Skrillex"}],
+            "album": {"name": "Scary Monsters and Nice Sprites", "id": "album000001"},
+            # Music video and catalog audio can have noticeably different
+            # lengths even when they are the same recording.
+            "duration_seconds": 262,
+            "thumbnails": [
+                {"url": "https://lh3.googleusercontent.com/album-art=w120-h120"},
+            ],
+        }
+        release_cover = "https://lh3.googleusercontent.com/release-cover=w320-h320-l90-rj"
+
+        class ArtworkCatalog:
+            def search(self, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+                return [catalog_entry]
+
+            def get_album(self, _album_id: str) -> dict[str, object]:
+                return {
+                    "title": "Scary Monsters and Nice Sprites",
+                    "thumbnails": [{"url": release_cover}],
+                }
+
+        with patch.object(server, "_ytmusic", ArtworkCatalog()):
+            result = server.resolve_album_artwork({
+                "videoId": video_id,
+                "title": "Skrillex - First Of The Year (Equinox) [Official Music Video]",
+                "artist": "Skrillex",
+                "durationSeconds": 201,
+            })
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result["videoId"], video_id)
+        self.assertEqual(result["album"], "Scary Monsters and Nice Sprites")
+        self.assertEqual(result["albumId"], "album000001")
+        self.assertEqual(result["cover"], release_cover)
+
+    def test_album_artwork_resolution_rejects_wrong_title_or_video_frame(self) -> None:
+        unrelated_entry = {
+            "resultType": "song",
+            "videoType": "MUSIC_VIDEO_TYPE_ATV",
+            "videoId": "aud00000002",
+            "title": "A Different Song",
+            "artists": [{"name": "Skrillex"}],
+            "album": {"name": "An Album", "id": "album000002"},
+            "duration_seconds": 203,
+            "thumbnails": [{"url": "https://lh3.googleusercontent.com/album-art=w120-h120"}],
+        }
+
+        class ArtworkCatalog:
+            def search(self, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+                return [unrelated_entry]
+
+        with patch.object(server, "_ytmusic", ArtworkCatalog()):
+            result = server.resolve_album_artwork({
+                "videoId": "vid00000002",
+                "title": "First Of The Year (Equinox)",
+                "artist": "Skrillex",
+                "durationSeconds": 201,
+            })
+
+        self.assertIsNone(result)
+
+    def test_album_artwork_resolution_prefers_requested_release_and_separates_cache(self) -> None:
+        entries = [
+            {
+                "resultType": "song",
+                "videoType": "MUSIC_VIDEO_TYPE_ATV",
+                "videoId": f"audio00000{suffix}",
+                "title": "Same Recording",
+                "artists": [{"name": "Same Artist"}],
+                "album": {"name": f"Edition {suffix}", "id": f"album00000{suffix}"},
+                "duration_seconds": 180,
+                "thumbnails": [{"url": f"https://lh3.googleusercontent.com/song-{suffix}=w120-h120"}],
+            }
+            for suffix in ("1", "2")
+        ]
+
+        class ArtworkCatalog:
+            def search(self, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+                return entries
+
+            def get_album(self, album_id: str) -> dict[str, object]:
+                return {
+                    "title": album_id,
+                    "thumbnails": [{"url": f"https://lh3.googleusercontent.com/{album_id}=w320-h320"}],
+                }
+
+        with patch.object(server, "_ytmusic", ArtworkCatalog()):
+            first = server.resolve_album_artwork({
+                "videoId": "video000001",
+                "title": "Same Recording",
+                "artist": "Same Artist",
+                "albumId": "album000001",
+                "durationSeconds": 180,
+            })
+            second = server.resolve_album_artwork({
+                "videoId": "video000002",
+                "title": "Same Recording",
+                "artist": "Same Artist",
+                "albumId": "album000002",
+                "durationSeconds": 180,
+            })
+
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        assert first is not None and second is not None
+        self.assertEqual(first["albumId"], "album000001")
+        self.assertEqual(second["albumId"], "album000002")
+        self.assertEqual(first["cover"], "https://lh3.googleusercontent.com/album000001=w320-h320-l90-rj")
+        self.assertEqual(second["cover"], "https://lh3.googleusercontent.com/album000002=w320-h320-l90-rj")
+
+    def test_album_artwork_batch_ignores_invalid_ids_and_limits_batch_size(self) -> None:
+        result = server.resolve_album_artwork_batch([
+            {"videoId": "not-a-video-id", "title": "Bad", "artist": "Artist"},
+            {"videoId": "vid00000003", "title": "Song", "artist": "Artist"},
+        ])
+
+        self.assertEqual(result, {"artworks": []})
 
     def test_concurrent_identical_searches_share_one_catalog_lookup(self) -> None:
         started = threading.Event()

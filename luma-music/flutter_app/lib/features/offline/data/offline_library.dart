@@ -11,20 +11,27 @@ import '../../../core/models/lyric_line.dart';
 
 class OfflineLibrary {
   static const _indexKey = 'luma-flutter-offline';
+  static const _albumArtworkCacheKey = 'luma-flutter-album-artwork-cache';
 
   OfflineLibrary({
     Future<Directory> Function()? documentsDirectory,
+    Future<Directory> Function()? supportDirectory,
     this._responseTimeout = const Duration(seconds: 75),
     this._bodyIdleTimeout = const Duration(seconds: 20),
   }) : _documentsDirectory =
-           documentsDirectory ?? getApplicationDocumentsDirectory;
+           documentsDirectory ?? getApplicationDocumentsDirectory,
+       _supportDirectory = supportDirectory ?? getApplicationSupportDirectory;
 
   final Future<Directory> Function() _documentsDirectory;
+  final Future<Directory> Function() _supportDirectory;
   final Duration _responseTimeout;
   final Duration _bodyIdleTimeout;
   final Map<String, Future<Track>> _pendingDownloads = {};
   final Map<String, Future<Track>> _pendingArtwork = {};
+  final Map<String, Future<Track>> _pendingEmbeddedArtwork = {};
+  final Map<String, Future<String?>> _pendingAlbumArtwork = {};
   Future<void> _indexWriteTail = Future<void>.value();
+  Future<void> _albumArtworkWriteTail = Future<void>.value();
 
   Future<List<Track>> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -44,6 +51,71 @@ class OfflineLibrary {
       return available;
     } catch (_) {
       return [];
+    }
+  }
+
+  /// Returns the local album-art override shared by all lists and profiles.
+  /// It is keyed by source video ID because the same recording can be liked,
+  /// downloaded, queued, and shown in recent history as separate Track values.
+  Future<String?> cachedAlbumArtworkPath(String trackId) async {
+    if (trackId.trim().isEmpty) return null;
+    final prefs = await SharedPreferences.getInstance();
+    final overrides = _readAlbumArtworkOverrides(
+      prefs.getString(_albumArtworkCacheKey),
+    );
+    final path = overrides[trackId];
+    if (path == null || path.isEmpty) return null;
+    try {
+      if (await File(path).exists()) return path;
+    } catch (_) {
+      // Drop stale files created by a previous install or interrupted write.
+    }
+    overrides.remove(trackId);
+    await prefs.setString(_albumArtworkCacheKey, jsonEncode(overrides));
+    return null;
+  }
+
+  /// Downloads resolved square release artwork into app-private storage so it
+  /// remains available to likes and offline tracks after connectivity ends.
+  Future<String?> cacheResolvedAlbumArtwork({
+    required String trackId,
+    required String artworkUrl,
+    required String baseUrl,
+    required http.Client client,
+  }) async {
+    final artworkUri = Uri.tryParse(artworkUrl.trim());
+    if (trackId.trim().isEmpty ||
+        artworkUri?.scheme != 'https' ||
+        !{
+          'yt3.googleusercontent.com',
+          'lh3.googleusercontent.com',
+        }.contains(artworkUri?.host.toLowerCase())) {
+      return null;
+    }
+    final existing = await cachedAlbumArtworkPath(trackId);
+    if (existing != null) return existing;
+    final pending = _pendingAlbumArtwork[trackId];
+    if (pending != null) return pending;
+    final operation = () async {
+      final directory = await _albumArtworkDirectory();
+      final path = await _cacheArtwork(
+        artworkUri.toString(),
+        '${_safeName(trackId)}.album',
+        directory,
+        baseUrl,
+        client,
+      );
+      if (path == null) return null;
+      await _rememberAlbumArtwork(trackId, path);
+      return path;
+    }();
+    _pendingAlbumArtwork[trackId] = operation;
+    try {
+      return await operation;
+    } finally {
+      if (identical(_pendingAlbumArtwork[trackId], operation)) {
+        _pendingAlbumArtwork.remove(trackId);
+      }
     }
   }
 
@@ -89,13 +161,18 @@ class OfflineLibrary {
     final baseName = _safeName(track.id);
     // Fetch artwork while the audio stream is downloading so the image does
     // not add a second full network wait to a completed song download.
-    final artworkFuture = _cacheArtwork(
-      track.cover,
-      baseName,
-      directory,
-      baseUrl,
-      client,
-    );
+    final cachedAlbumArtwork = await cachedAlbumArtworkPath(track.id);
+    final Future<String?> artworkFuture = cachedAlbumArtwork != null
+        ? Future.value(cachedAlbumArtwork)
+        : track.usesVideoThumbnailArtwork
+        ? Future.value(null)
+        : _cacheArtwork(
+            track.cover,
+            '$baseName.album',
+            directory,
+            baseUrl,
+            client,
+          );
     final temporaryFile = File(
       '${directory.path}${Platform.pathSeparator}$baseName.part',
     );
@@ -177,7 +254,8 @@ class OfflineLibrary {
       );
       if (await file.exists()) await file.delete();
       await temporaryFile.rename(file.path);
-      final artworkPath = await artworkFuture;
+      final artworkPath =
+          await artworkFuture ?? await cachedAlbumArtworkPath(track.id);
       final saved = track.copyWith(
         source: 'offline',
         uri: file.path,
@@ -214,14 +292,92 @@ class OfflineLibrary {
     required String baseUrl,
     required http.Client client,
   }) async {
-    if (!track.isOffline || track.cover.trim().isEmpty) return track;
+    if (!track.isOffline) return track;
+    final cachedAlbumArtwork = await cachedAlbumArtworkPath(track.id);
+    if (cachedAlbumArtwork != null) {
+      if (track.cover == cachedAlbumArtwork) return track;
+      final updated = track.copyWith(cover: cachedAlbumArtwork);
+      await _upsertIndexEntry(updated);
+      return updated;
+    }
+    // A cached YouTube frame is not a release cover. Keep the offline
+    // placeholder or embedded art until the catalog resolver finds album art.
+    if (track.usesVideoThumbnailArtwork) return track;
+    final cover = track.cover.trim();
+    final uri = Uri.tryParse(cover);
+    String? artworkUrl;
+    if (uri?.scheme == 'https') {
+      artworkUrl = cover;
+    } else if (uri?.scheme == 'http' && _isTrustedArtworkHost(uri!.host)) {
+      artworkUrl = uri.replace(scheme: 'https').toString();
+    } else if (cover.startsWith('data:image/')) {
+      return track;
+    } else {
+      final localCover = _fileFromStoredUri(cover);
+      if (localCover != null && await localCover.exists()) return track;
+    }
+    if (artworkUrl == null) return track;
     return _cacheArtworkForTrack(
       track: track,
       baseUrl: baseUrl,
       client: client,
       directory: _downloadDirectory,
       persistInLibrary: true,
+      artworkUrl: artworkUrl,
+      albumArtwork: true,
     );
+  }
+
+  bool _isTrustedArtworkHost(String host) {
+    final normalized = host.toLowerCase();
+    return normalized == 'i.ytimg.com' ||
+        normalized == 'img.youtube.com' ||
+        normalized.endsWith('.googleusercontent.com');
+  }
+
+  Future<Track> persistEmbeddedArtwork({
+    required Track track,
+    required String artworkPath,
+  }) {
+    if (!track.isOffline || track.id.isEmpty) return Future.value(track);
+    final pending = _pendingEmbeddedArtwork[track.id];
+    if (pending != null) return pending;
+    final operation = _persistEmbeddedArtwork(track, artworkPath);
+    _pendingEmbeddedArtwork[track.id] = operation;
+    return operation.whenComplete(() {
+      if (identical(_pendingEmbeddedArtwork[track.id], operation)) {
+        _pendingEmbeddedArtwork.remove(track.id);
+      }
+    });
+  }
+
+  Future<Track> _persistEmbeddedArtwork(Track track, String artworkPath) async {
+    final source = File(artworkPath);
+    if (!await source.exists()) return track;
+
+    final currentCover = _fileFromStoredUri(track.cover);
+    if (currentCover != null && await currentCover.exists()) return track;
+
+    final directory = await _downloadDirectory();
+    final artwork = File(
+      '${directory.path}${Platform.pathSeparator}${_safeName(track.id)}.cover.embedded.jpg',
+    );
+    if (!await artwork.exists() || await artwork.length() == 0) {
+      final temporary = File(
+        '${artwork.path}.${DateTime.now().microsecondsSinceEpoch}.part',
+      );
+      try {
+        await source.copy(temporary.path);
+        if (await artwork.exists()) await artwork.delete();
+        await temporary.rename(artwork.path);
+      } finally {
+        if (await temporary.exists()) await temporary.delete();
+      }
+    }
+
+    final updated = track.copyWith(cover: artwork.path);
+    await _upsertIndexEntry(updated);
+    return updated;
   }
 
   /// Gives Android's media notification a local artwork URI. System surfaces
@@ -249,6 +405,8 @@ class OfflineLibrary {
     required http.Client client,
     required Future<Directory> Function() directory,
     required bool persistInLibrary,
+    String? artworkUrl,
+    bool albumArtwork = false,
   }) async {
     final existingCover = _fileFromStoredUri(track.cover);
     if (existingCover != null && await existingCover.exists()) return track;
@@ -257,8 +415,8 @@ class OfflineLibrary {
     final operation = () async {
       final targetDirectory = await directory();
       final path = await _cacheArtwork(
-        track.cover,
-        _safeName(track.id),
+        artworkUrl ?? track.cover,
+        '${_safeName(track.id)}${albumArtwork ? '.album' : ''}',
         targetDirectory,
         baseUrl,
         client,
@@ -284,12 +442,50 @@ class OfflineLibrary {
   Future<Directory> _systemArtworkDirectory() async {
     // Notification artwork must survive the app leaving memory. Temporary
     // storage may be cleared by Android before the media session is restored.
-    final root = await getApplicationSupportDirectory();
+    final root = await _supportDirectory();
     final directory = Directory(
       '${root.path}${Platform.pathSeparator}luma-artwork',
     );
     if (!await directory.exists()) await directory.create(recursive: true);
     return directory;
+  }
+
+  Future<Directory> _albumArtworkDirectory() async {
+    final root = await _supportDirectory();
+    final directory = Directory(
+      '${root.path}${Platform.pathSeparator}luma-album-artwork',
+    );
+    if (!await directory.exists()) await directory.create(recursive: true);
+    return directory;
+  }
+
+  Map<String, String> _readAlbumArtworkOverrides(String? encoded) {
+    try {
+      final parsed = jsonDecode(encoded ?? '{}');
+      if (parsed is! Map) return <String, String>{};
+      return parsed.map(
+        (key, value) => MapEntry('$key', value is String ? value : ''),
+      )..removeWhere((_, path) => path.isEmpty);
+    } catch (_) {
+      return <String, String>{};
+    }
+  }
+
+  Future<void> _rememberAlbumArtwork(String trackId, String path) {
+    final operation = _albumArtworkWriteTail.then((_) async {
+      final prefs = await SharedPreferences.getInstance();
+      final overrides = _readAlbumArtworkOverrides(
+        prefs.getString(_albumArtworkCacheKey),
+      );
+      overrides.remove(trackId);
+      overrides[trackId] = path;
+      while (overrides.length > 2000) {
+        overrides.remove(overrides.keys.first);
+      }
+      await prefs.setString(_albumArtworkCacheKey, jsonEncode(overrides));
+    });
+    _albumArtworkWriteTail = operation.catchError((_) {});
+    return operation;
   }
 
   Future<void> _pruneSystemArtworkCache(
@@ -382,22 +578,38 @@ class OfflineLibrary {
     return operation;
   }
 
-  Future<void> remove(Track track) async {
-    final file = _fileFromStoredUri(track.uri);
-    if (file != null) {
+  Future<void> remove(Track track) => removeMany([track]);
+
+  Future<void> removeMany(List<Track> tracks) async {
+    if (tracks.isEmpty) return;
+    final downloadDirectory = await _downloadDirectory();
+    final downloadPrefix = '${downloadDirectory.path}${Platform.pathSeparator}';
+    final filesToDelete = <String, File>{};
+    for (final track in tracks) {
+      final audio = _fileFromStoredUri(track.uri);
+      if (audio != null) filesToDelete[audio.path] = audio;
+      final artwork = _fileFromStoredUri(track.cover);
+      if (track.isOffline &&
+          artwork != null &&
+          artwork.path.startsWith(downloadPrefix)) {
+        filesToDelete[artwork.path] = artwork;
+      }
+      final lyrics = await _lyricsFile(track.id);
+      filesToDelete[lyrics.path] = lyrics;
+    }
+    for (final file in filesToDelete.values) {
       if (await file.exists()) await file.delete();
     }
-    final artwork = _fileFromStoredUri(track.cover);
-    if (track.isOffline && artwork != null) {
-      final directory = await _downloadDirectory();
-      final prefix = '${directory.path}${Platform.pathSeparator}';
-      if (artwork.path.startsWith(prefix) && await artwork.exists()) {
-        await artwork.delete();
-      }
-    }
-    final lyricsFile = await _lyricsFile(track.id);
-    if (await lyricsFile.exists()) await lyricsFile.delete();
-    await _save((await load()).where((item) => item.id != track.id).toList());
+
+    final removedIds = tracks.map((track) => track.id).toSet();
+    final operation = _indexWriteTail.then((_) async {
+      final entries = await load();
+      await _save(
+        entries.where((track) => !removedIds.contains(track.id)).toList(),
+      );
+    });
+    _indexWriteTail = operation.catchError((_) {});
+    await operation;
   }
 
   Future<List<LyricLine>> readLyrics(Track track) async {
@@ -480,6 +692,9 @@ class OfflineLibrary {
 
   File? _fileFromStoredUri(String value) {
     if (value.isEmpty) return null;
+    // Uri.tryParse treats a Windows drive letter as a URI scheme. Keep local
+    // file paths usable by desktop builds and filesystem-backed tests.
+    if (RegExp(r'^[A-Za-z]:[\\/]').hasMatch(value)) return File(value);
     final uri = Uri.tryParse(value);
     if (uri?.scheme == 'content') return null;
     if (uri?.scheme == 'file') {

@@ -1,8 +1,7 @@
-import Image from "next/image";
 import type { FocusEventHandler } from "react";
 
+import { CoverArt } from "@/components/luma/track-artwork";
 import type { SearchEntity } from "@/features/music/domain/models";
-import { artworkUrl } from "@/features/music/lib/track-utils";
 
 export type AlbumCardItem = Pick<SearchEntity, "id" | "title" | "artist" | "cover">;
 
@@ -40,8 +39,8 @@ export function AlbumCard({
         onFocus={onFocus}
         onBlur={onBlur}
       >
-        <span className="album-release-art">
-          <Image src={artworkUrl(album.cover)} alt="" width={260} height={260} unoptimized />
+        <span className="album-release-art relative mb-3 block aspect-square w-full overflow-hidden rounded-lg bg-[var(--luma-canvas)]">
+          <CoverArt cover={album.cover} alt={`${album.title} cover`} width={260} height={260} className="h-full w-full object-cover" fallbackType="disc" fallbackLabel={album.title} />
         </span>
         <strong>{album.title}</strong>
         <span className="album-release-artist">{album.artist}</span>

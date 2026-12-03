@@ -8,28 +8,66 @@ type PublicPlaylistResponse = {
   error?: string;
 };
 
+const PUBLIC_PLAYLIST_CACHE_KEY = "luma:community-playlists:v1";
+let publicPlaylistsMemoryCache: PublicPlaylistSummary[] | null = null;
+
+export function getCachedPublicPlaylists(): PublicPlaylistSummary[] | null {
+  if (publicPlaylistsMemoryCache) return publicPlaylistsMemoryCache;
+  if (typeof window === "undefined") return null;
+  try {
+    const cached = JSON.parse(window.localStorage.getItem(PUBLIC_PLAYLIST_CACHE_KEY) || "null") as unknown;
+    if (!Array.isArray(cached)) return null;
+    publicPlaylistsMemoryCache = cached.filter((item): item is PublicPlaylistSummary => Boolean(item && typeof item.id === "string" && typeof item.name === "string"));
+    return publicPlaylistsMemoryCache;
+  } catch {
+    return null;
+  }
+}
+
+function cachePublicPlaylists(playlists: PublicPlaylistSummary[]) {
+  publicPlaylistsMemoryCache = playlists;
+  try { window.localStorage.setItem(PUBLIC_PLAYLIST_CACHE_KEY, JSON.stringify(playlists)); } catch { /* The memory cache still serves this session. */ }
+}
+
 async function requestPublicPlaylists(url: string, init?: RequestInit) {
-  const response = await fetch(url, {
-    cache: "no-store",
-    credentials: "same-origin",
-    ...init,
-    headers: {
-      "x-luma-device-id": getListenerDeviceId(),
-      ...(init?.headers || {}),
-    },
-  });
-  const payload = await response.json() as PublicPlaylistResponse;
-  if (!response.ok) throw new Error(payload.error || "Could not load community playlists.");
-  return payload;
+  const controller = new AbortController();
+  const parentSignal = init?.signal;
+  const timeoutId = init?.method && init.method !== "GET" ? null : setTimeout(() => controller.abort(new DOMException("Request timed out", "TimeoutError")), 8_000);
+  const abortFromParent = () => controller.abort(parentSignal?.reason);
+  if (parentSignal?.aborted) abortFromParent();
+  else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
+  try {
+    const response = await fetch(url, {
+      cache: "no-store",
+      credentials: "same-origin",
+      ...init,
+      signal: controller.signal,
+      headers: {
+        "x-luma-device-id": getListenerDeviceId(),
+        ...(init?.headers || {}),
+      },
+    });
+    const payload = await response.json() as PublicPlaylistResponse;
+    if (!response.ok) throw new Error(payload.error || "Could not load community playlists.");
+    return payload;
+  } catch (error) {
+    if (controller.signal.aborted && !parentSignal?.aborted) throw new Error("Community playlists took too long to load. Try again.");
+    throw error;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    parentSignal?.removeEventListener("abort", abortFromParent);
+  }
 }
 
 export async function fetchPublicPlaylists(signal?: AbortSignal): Promise<PublicPlaylistSummary[]> {
   const payload = await requestPublicPlaylists(localAudioApi() + "/public-playlists", { signal });
-  return Array.isArray(payload.playlists) ? payload.playlists : [];
+  const playlists = Array.isArray(payload.playlists) ? payload.playlists : [];
+  if (typeof window !== "undefined") cachePublicPlaylists(playlists);
+  return playlists;
 }
 
-export async function fetchPublicPlaylist(playlistId: string): Promise<PublicPlaylist> {
-  const payload = await requestPublicPlaylists(localAudioApi() + "/public-playlists?id=" + encodeURIComponent(playlistId));
+export async function fetchPublicPlaylist(playlistId: string, signal?: AbortSignal): Promise<PublicPlaylist> {
+  const payload = await requestPublicPlaylists(localAudioApi() + "/public-playlists?id=" + encodeURIComponent(playlistId), { signal });
   if (!payload.playlist) throw new Error("This public playlist is no longer available.");
   return payload.playlist;
 }

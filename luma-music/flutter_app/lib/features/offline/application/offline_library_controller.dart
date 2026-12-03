@@ -463,7 +463,7 @@ class OfflineLibraryController extends AsyncNotifier<List<Track>> {
     } else {
       downloadClient = client;
     }
-    final Track saved;
+    Track saved;
     try {
       saved = await library.download(
         track: track,
@@ -483,11 +483,47 @@ class OfflineLibraryController extends AsyncNotifier<List<Track>> {
       }
       rethrow;
     }
+    final savedCover = Uri.tryParse(saved.cover.trim());
+    if (saved.isOffline &&
+        (saved.cover.trim().isEmpty ||
+            savedCover?.scheme == 'http' ||
+            savedCover?.scheme == 'https')) {
+      try {
+        final artworkPath = await ref
+            .read(localAudioRepositoryProvider)
+            .artworkFor(saved);
+        if (artworkPath != null) {
+          saved = await library.persistEmbeddedArtwork(
+            track: saved,
+            artworkPath: artworkPath,
+          );
+        }
+      } catch (_) {
+        // Missing embedded artwork must never fail an audio download.
+      }
+    }
     final current = _tracks;
     state = AsyncData([saved, ...current.where((item) => item.id != saved.id)]);
     unawaited(
       _cacheLyrics(track, library, ref.read(httpClientProvider), baseUrl),
     );
+    return saved;
+  }
+
+  Future<Track> persistEmbeddedArtwork({
+    required Track track,
+    required String artworkPath,
+  }) async {
+    final saved = await ref
+        .read(offlineLibraryProvider)
+        .persistEmbeddedArtwork(track: track, artworkPath: artworkPath);
+    if (saved.cover != track.cover) {
+      final current = _tracks;
+      state = AsyncData([
+        saved,
+        ...current.where((item) => item.id != saved.id),
+      ]);
+    }
     return saved;
   }
 
@@ -513,9 +549,17 @@ class OfflineLibraryController extends AsyncNotifier<List<Track>> {
   }
 
   Future<void> remove(Track track) async {
-    await ref.read(offlineLibraryProvider).remove(track);
+    await removeMany([track]);
+  }
+
+  Future<void> removeMany(List<Track> tracks) async {
+    if (tracks.isEmpty) return;
+    await ref.read(offlineLibraryProvider).removeMany(tracks);
     final current = _tracks;
-    state = AsyncData(current.where((item) => item.id != track.id).toList());
+    final removedIds = tracks.map((track) => track.id).toSet();
+    state = AsyncData(
+      current.where((track) => !removedIds.contains(track.id)).toList(),
+    );
   }
 
   Future<Track> ensureArtwork(

@@ -12,6 +12,8 @@ const APP_VIEWS = [
   "Listener profile",
   "Library",
   "Playlists",
+  "Profile",
+  "Studio",
 ] as const;
 
 export type AppView = (typeof APP_VIEWS)[number];

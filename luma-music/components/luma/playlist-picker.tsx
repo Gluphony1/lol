@@ -1,11 +1,10 @@
 "use client";
 
-import Image from "next/image";
 import { useMemo, useState, type ReactNode } from "react";
 import { BookmarkPlus, Check, ListMusic, Plus, Search, X } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import type { Playlist, Track } from "@/features/music/domain/models";
-import { artworkUrl } from "@/features/music/lib/track-utils";
+import { TrackArtwork } from "@/components/luma/track-artwork";
 
 type PlaylistPickerProps = {
   track: Track;
@@ -44,11 +43,11 @@ export function PlaylistPicker({ track, playlists, darkMode, onAdd, onSaveForLat
       <PopoverTrigger asChild>{children}</PopoverTrigger>
       <PopoverContent align="end" side="bottom" collisionPadding={12} className={`now-playing-save-menu playlist-picker-menu${darkMode ? " is-dark" : ""}`}>
         <div className="playlist-save-heading">
-          {track.cover ? <Image src={artworkUrl(track.cover)} alt="" width={42} height={42} unoptimized /> : <span className="playlist-save-art"><ListMusic size={17} /></span>}
+          {track.cover ? <TrackArtwork className="h-[42px] w-[42px] shrink-0 rounded-md object-cover" cover={track.cover} videoId={track.videoId} alt="" width={42} height={42} /> : <span className="playlist-save-art"><ListMusic size={17} /></span>}
           <span><strong>{triggerLabel || "Save song"}</strong><small>{track.title} · {track.artist}</small></span>
         </div>
         <button type="button" className="playlist-save-option" onClick={() => setFeedback(onSaveForLater(track) ? "Saved to Listen later." : "This song is already in Listen later.")}>
-          <span className="playlist-save-art">{listenLater?.coverUrl || listenLater?.tracks[0]?.cover ? <Image src={artworkUrl(listenLater.coverUrl || listenLater.tracks[0].cover)} alt="" width={36} height={36} unoptimized /> : <BookmarkPlus size={17} />}</span>
+          <span className="playlist-save-art">{listenLater?.coverUrl || listenLater?.tracks[0]?.cover ? <TrackArtwork className="h-full w-full rounded-md object-cover" cover={listenLater.coverUrl || listenLater.tracks[0]?.cover} videoId={listenLater.tracks[0]?.videoId} alt="" width={36} height={36} /> : <BookmarkPlus size={17} />}</span>
           <span className="playlist-save-copy"><strong>Listen later</strong><small>{listenLater ? `${listenLater.tracks.length} saved ${listenLater.tracks.length === 1 ? "song" : "songs"}` : "Save this song for another time"}</small></span>
           <span className="playlist-save-result">{listenLater?.tracks.some((item) => item.videoId === track.videoId) ? <><Check size={14} /><span>Saved</span></> : <Plus size={15} />}</span>
         </button>
@@ -59,7 +58,7 @@ export function PlaylistPicker({ track, playlists, darkMode, onAdd, onSaveForLat
             const included = playlist.tracks.some((item) => item.videoId === track.videoId);
             const cover = playlist.coverUrl || playlist.tracks[0]?.cover;
             return <button type="button" className="playlist-save-option" key={playlist.id} disabled={included} onClick={() => setFeedback(onAdd(playlist.id, track) ? `Added to ${playlist.name}.` : `This song is already in ${playlist.name}.`)}>
-              <span className="playlist-save-art">{cover ? <Image src={artworkUrl(cover)} alt="" width={36} height={36} unoptimized /> : <ListMusic size={16} />}</span>
+              <span className="playlist-save-art">{cover ? <TrackArtwork className="h-full w-full rounded-md object-cover" cover={cover} videoId={playlist.tracks[0]?.videoId} alt="" width={36} height={36} /> : <ListMusic size={16} />}</span>
               <span className="playlist-save-copy"><strong>{playlist.name}</strong><small>{playlist.tracks.length} {playlist.tracks.length === 1 ? "song" : "songs"}</small></span>
               <span className="playlist-save-result">{included ? <><Check size={14} /><span>Added</span></> : <Plus size={15} />}</span>
             </button>;

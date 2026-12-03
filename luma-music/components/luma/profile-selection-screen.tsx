@@ -6,22 +6,30 @@ import { Check, ChevronRight, Pencil, Plus, Trash2, X } from "lucide-react";
 import type { ListenerProfile } from "@/features/music/lib/listener-identity";
 import { isProfileAvatarToken, profileAvatarId } from "@/components/luma/profile-avatar";
 import { ProfileMascotIllustration } from "@/components/luma/profile-mascot-illustration";
+import { profileColors } from "@/features/music/data/seed-tracks";
+
+type NewListenerProfile = { name: string; avatarDataUrl: string; profileAccent: string };
+type ListenerAppearance = Pick<NewListenerProfile, "avatarDataUrl" | "profileAccent">;
 
 type ProfileSelectionScreenProps = {
   profiles: ListenerProfile[];
   notice?: string;
   onSelect: (profileId: string) => void;
-  onCreate: (name: string) => Promise<void> | void;
+  onCreate: (profile: NewListenerProfile) => Promise<void> | void;
   onRename: (profileId: string, name: string) => Promise<void> | void;
+  onUpdateAppearance?: (profileId: string, appearance: ListenerAppearance) => Promise<void> | void;
   onDelete: (profileId: string) => Promise<void> | void;
   googleAvailable?: boolean;
   onGoogleContinue?: () => Promise<void> | void;
 };
 
-export function ProfileSelectionScreen({ profiles, notice, onSelect, onCreate, onRename, onDelete, googleAvailable, onGoogleContinue }: ProfileSelectionScreenProps) {
+export function ProfileSelectionScreen({ profiles, notice, onSelect, onCreate, onRename, onUpdateAppearance, onDelete, googleAvailable, onGoogleContinue }: ProfileSelectionScreenProps) {
   const [adding, setAdding] = useState(false);
   const [managing, setManaging] = useState(false);
   const [name, setName] = useState("");
+  const [newAvatarStyle, setNewAvatarStyle] = useState<"initials" | "mascot">("initials");
+  const [newMascot, setNewMascot] = useState("frog");
+  const [newAccent, setNewAccent] = useState(profileColors[0]);
   const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [deletingProfileId, setDeletingProfileId] = useState<string | null>(null);
@@ -34,9 +42,10 @@ export function ProfileSelectionScreen({ profiles, notice, onSelect, onCreate, o
     if (!cleanName || profiles.length >= 7 || busy) return;
     setBusy(true);
     try {
-      await onCreate(cleanName);
+      await onCreate({ name: cleanName, avatarDataUrl: newAvatarStyle === "mascot" ? `luma-avatar:${newMascot}` : "", profileAccent: newAccent });
       setName("");
       setAdding(false);
+      setNewAvatarStyle("initials");
       setActionError("");
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Luma could not add this profile.");
@@ -89,12 +98,8 @@ export function ProfileSelectionScreen({ profiles, notice, onSelect, onCreate, o
           <div className="luma-profile-choices" role="list" aria-label="Available profiles">
             {profiles.map((profile) => (
               <article className="luma-profile-choice" key={profile.id} role="listitem">
-                <button className="luma-profile-select" type="button" disabled={managing} onClick={() => onSelect(profile.id)} aria-label={`Continue as ${profile.name}`}>
-                  <span className="luma-profile-avatar" style={{ "--profile-accent": profile.profileAccent || "#606B78" } as React.CSSProperties}>
-                    {profileAvatarId(profile.avatarDataUrl) ? <ProfileMascotIllustration mascotId={profileAvatarId(profile.avatarDataUrl)!} className="luma-profile-mascot" /> : profile.avatarDataUrl && !isProfileAvatarToken(profile.avatarDataUrl)
-                      ? <Image src={profile.avatarDataUrl} alt="" width={112} height={112} unoptimized />
-                      : <span aria-hidden="true">{profile.name.trim().slice(0, 2).toUpperCase() || "LU"}</span>}
-                  </span>
+                <button className="luma-profile-select" type="button" style={{ "--profile-accent": profile.profileAccent || "#606B78" } as React.CSSProperties} disabled={managing} onClick={() => onSelect(profile.id)} aria-label={`Continue as ${profile.name}`}>
+                  <ProfileChoiceAvatar profile={profile} />
                   <span className="luma-profile-name">{profile.name}</span>
                   <span className="luma-profile-continue">Listen as <ChevronRight size={14} /></span>
                 </button>
@@ -104,10 +109,16 @@ export function ProfileSelectionScreen({ profiles, notice, onSelect, onCreate, o
                       <button className="luma-profile-rename" type="button" onClick={() => { setEditingProfileId(profile.id); setEditingName(profile.name); setDeletingProfileId(null); }}>
                         <Pencil size={13} /> Rename
                       </button>
+                      {onUpdateAppearance && (!profile.avatarDataUrl || isProfileAvatarToken(profile.avatarDataUrl)) && <button className="luma-profile-rename" type="button" onClick={() => void onUpdateAppearance(profile.id, { avatarDataUrl: isProfileAvatarToken(profile.avatarDataUrl) ? "" : "luma-avatar:frog", profileAccent: profile.profileAccent || profileColors[0] })}>
+                        {isProfileAvatarToken(profile.avatarDataUrl) ? "Use initials" : "Use frog"}
+                      </button>}
                       <button className="luma-profile-delete" type="button" disabled={profiles.length <= 1 || busy} onClick={() => { setDeletingProfileId(profile.id); setEditingProfileId(null); setActionError(""); }}>
                         <Trash2 size={13} /> Delete
                       </button>
                     </div>
+                    {onUpdateAppearance && <div className="luma-profile-managed-colors" aria-label={`Color for ${profile.name}`}>
+                      {profileColors.slice(0, 6).map((color) => <button key={color} type="button" style={{ backgroundColor: color } as React.CSSProperties} aria-label={`Set ${profile.name} color to ${color}`} aria-pressed={(profile.profileAccent || profileColors[0]) === color} onClick={() => void onUpdateAppearance(profile.id, { avatarDataUrl: profile.avatarDataUrl, profileAccent: color })} />)}
+                    </div>}
                     {deletingProfileId === profile.id && (
                       <div className="luma-profile-delete-confirm" role="group" aria-label={`Confirm deleting ${profile.name}`}>
                         <p>Delete {profile.name} and their shared likes, playlists, and history?</p>
@@ -133,8 +144,18 @@ export function ProfileSelectionScreen({ profiles, notice, onSelect, onCreate, o
           {profiles.length >= 7 && <p className="luma-profile-notice">Seven profiles are registered on this device. Choose a profile, connect Google in its settings, then add more from the profile manager.</p>}
 
           {adding && (
-            <form className="luma-profile-form" onSubmit={(event) => void submitProfile(event)}>
+            <form className="luma-profile-form" style={{ "--profile-accent": newAccent } as React.CSSProperties} onSubmit={(event) => void submitProfile(event)}>
               <div><label htmlFor="new-listener-name">New listener</label><input id="new-listener-name" autoFocus maxLength={60} value={name} onChange={(event) => setName(event.target.value)} placeholder="Name" /></div>
+              <div className="luma-profile-avatar-style" role="group" aria-label="New profile picture style">
+                <button type="button" className={newAvatarStyle === "initials" ? "active" : ""} aria-pressed={newAvatarStyle === "initials"} onClick={() => setNewAvatarStyle("initials")}>Initials</button>
+                <button type="button" className={newAvatarStyle === "mascot" ? "active" : ""} aria-pressed={newAvatarStyle === "mascot"} onClick={() => setNewAvatarStyle("mascot")}>Mascot</button>
+              </div>
+              {newAvatarStyle === "mascot" && <div className="luma-profile-mascot-choices" role="group" aria-label="Choose a mascot">
+                {["frog", "fox", "bear", "panda", "cat", "rabbit", "penguin"].map((mascot) => <button key={mascot} type="button" className={newMascot === mascot ? "active" : ""} aria-label={`Choose ${mascot}`} aria-pressed={newMascot === mascot} onClick={() => setNewMascot(mascot)}><ProfileMascotIllustration mascotId={mascot} /></button>)}
+              </div>}
+              <div className="luma-profile-new-colors" role="group" aria-label="Choose profile color">
+                {profileColors.map((color) => <button key={color} type="button" style={{ backgroundColor: color } as React.CSSProperties} aria-label={`Choose profile color ${color}`} aria-pressed={newAccent === color} onClick={() => setNewAccent(color)} />)}
+              </div>
               <button type="submit" disabled={!name.trim() || busy}>{busy ? "Saving…" : "Add profile"}</button>
               <button className="luma-profile-cancel" type="button" onClick={() => { setAdding(false); setName(""); }} aria-label="Cancel"><X size={16} /></button>
             </form>
@@ -167,5 +188,17 @@ export function ProfileSelectionScreen({ profiles, notice, onSelect, onCreate, o
         <footer className="luma-profile-footer"><span>Every profile has its own library.</span><span>Choose a listener to continue</span></footer>
       </div>
     </main>
+  );
+}
+
+function ProfileChoiceAvatar({ profile }: { profile: ListenerProfile }) {
+  const [imageFailed, setImageFailed] = useState(false);
+  const mascot = profileAvatarId(profile.avatarDataUrl);
+  const hasPhoto = Boolean(profile.avatarDataUrl && !isProfileAvatarToken(profile.avatarDataUrl));
+  return (
+    <span className="luma-profile-avatar" style={{ "--profile-accent": profile.profileAccent || "#606B78" } as React.CSSProperties}>
+      {mascot ? <ProfileMascotIllustration mascotId={mascot} className="luma-profile-mascot" /> : <span aria-hidden="true">{profile.name.trim().slice(0, 2).toUpperCase() || "LU"}</span>}
+      {hasPhoto && !imageFailed && <Image src={profile.avatarDataUrl} alt="" width={112} height={112} unoptimized onError={() => setImageFailed(true)} />}
+    </span>
   );
 }

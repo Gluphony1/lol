@@ -59,3 +59,15 @@ class SearchBundle {
           .where((entity) => entity.title.isNotEmpty)
           .toList(growable: false);
 }
+
+/// Keeps the better-ranked typeahead matches at the front of full results,
+/// then appends any additional catalog tracks without repeating video IDs.
+List<Track> mergePreferredSearchTracks({
+  required Iterable<Track> preferred,
+  required Iterable<Track> catalog,
+}) {
+  final seenIds = <String>{};
+  return [...preferred, ...catalog]
+      .where((track) => track.id.trim().isNotEmpty && seenIds.add(track.id))
+      .toList(growable: false);
+}

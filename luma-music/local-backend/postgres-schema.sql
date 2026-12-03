@@ -219,13 +219,14 @@ CREATE TABLE IF NOT EXISTS luma_playlist_tracks (
 
 -- Playlist IDs may be copied between listener profiles. Scope playlist track
 -- ownership to the profile so identical IDs on different devices cannot block
--- a profile sync. This migration preserves existing rows and is safe on restart.
+-- a profile sync. Only backfill rows that have no owner: matching by playlist_id
+-- alone would reassign already-owned rows when IDs are shared across profiles.
 ALTER TABLE luma_playlist_tracks ADD COLUMN IF NOT EXISTS profile_id text;
 UPDATE luma_playlist_tracks AS item
 SET profile_id = playlist.profile_id
 FROM luma_playlists AS playlist
 WHERE item.playlist_id = playlist.playlist_id
-  AND item.profile_id IS DISTINCT FROM playlist.profile_id;
+  AND item.profile_id IS NULL;
 ALTER TABLE luma_playlist_tracks ALTER COLUMN profile_id SET NOT NULL;
 ALTER TABLE luma_playlist_tracks DROP CONSTRAINT IF EXISTS luma_playlist_tracks_playlist_id_fkey;
 ALTER TABLE luma_playlist_tracks DROP CONSTRAINT IF EXISTS luma_playlist_tracks_playlist_profile_fkey;
@@ -286,3 +287,16 @@ CREATE INDEX IF NOT EXISTS luma_likes_profile_position_idx ON luma_likes(profile
 CREATE INDEX IF NOT EXISTS luma_playlists_profile_idx ON luma_playlists(profile_id);
 CREATE INDEX IF NOT EXISTS luma_history_profile_last_played_idx ON luma_listening_history(profile_id, last_played_ms DESC);
 CREATE INDEX IF NOT EXISTS luma_queue_profile_position_idx ON luma_queue(profile_id, position);
+
+CREATE TABLE IF NOT EXISTS luma_founder_entitlements (
+    email text PRIMARY KEY,
+    tier text NOT NULL DEFAULT 'founder',
+    granted_by text NOT NULL DEFAULT 'admin',
+    note text NOT NULL DEFAULT '',
+    active boolean NOT NULL DEFAULT true,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS luma_founder_entitlements_active_idx
+    ON luma_founder_entitlements(active, updated_at DESC);

@@ -49,6 +49,8 @@ PROFILE_KEYS = {
     "playbackHistory", "historyCursor", "playlists", "removedPlaylistIds", "profileName",
     "profileEmail", "profileAvatar", "googleEmail", "googleName",
     "profileAccent", "notificationsRead", "upNext", "darkMode", "publicProfileEnabled",
+    "queueIsLikedCollection", "queueIsFixedSelection", "queueManuallyCleared",
+    "visualTheme",
 }
 PROFILE_MAX_BYTES = 1024 * 1024
 MAX_LISTENING_PLAY_COUNT = 10_000
@@ -83,6 +85,9 @@ def origin_allowed(origin: str | None) -> bool:
 RESOLVE_TTL_SECONDS = 20 * 60
 SEARCH_LIMIT = 18
 SEARCH_CACHE_SECONDS = 15 * 60
+ALBUM_ARTWORK_CACHE_SECONDS = 24 * 60 * 60
+ALBUM_ARTWORK_MISS_CACHE_SECONDS = 10 * 60
+ALBUM_ARTWORK_RESOLUTION_MAX_BATCH = 12
 RECOMMENDATION_POOL_LIMIT = 120
 RECOMMENDATION_MIX_LIMIT = 30
 RECOMMENDATION_CACHE_SECONDS = 15 * 60
@@ -118,6 +123,11 @@ NON_MUSIC_TERMS = {
     "podcast",
     "episode",
     "documentary",
+    "biography",
+    "discography",
+    "ranking",
+    "ranked",
+    "best songs",
     "behind the scenes",
     "making of",
     "fan lyric",
@@ -155,7 +165,7 @@ _artist_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _spotify_catalog_cache: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 _spotify_match_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _artist_search_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-_artist_identity_cache: dict[str, tuple[float, dict[str, str]]] = {}
+_artist_identity_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _album_audio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 _album_audio_inflight: dict[str, Future[list[dict[str, Any]]]] = {}
 _artist_audio_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
@@ -167,6 +177,7 @@ _album_track_audio_fallbacks: dict[str, tuple[float, dict[str, Any]]] = {}
 _canonical_audio_aliases: dict[str, tuple[float, str]] = {}
 _search_inflight: dict[str, Future[dict[str, Any]]] = {}
 _suggestion_inflight: dict[str, Future[dict[str, Any]]] = {}
+_album_artwork_resolution_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 _mood_categories_cache: tuple[float, list[dict[str, str]]] | None = None
 _mood_playlists_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _rate_hits: dict[str, list[float]] = {}
@@ -703,6 +714,18 @@ def read_profile(profile_id: str = PROFILE_ID) -> dict[str, Any]:
 def merge_profile_likes(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     """Merge shared library edits so concurrent devices do not overwrite one another."""
     merged = {**existing, **incoming}
+    visual_themes = [
+        theme for theme in (existing.get("visualTheme"), incoming.get("visualTheme"))
+        if isinstance(theme, dict)
+    ]
+    if visual_themes:
+        merged["visualTheme"] = max(
+            visual_themes,
+            key=lambda theme: int(theme.get("updatedAt") or 0)
+            if isinstance(theme.get("updatedAt"), (int, float)) else 0,
+        )
+    else:
+        merged.pop("visualTheme", None)
     changes: dict[str, dict[str, Any]] = {}
     for source in (existing.get("likedChanges"), incoming.get("likedChanges")):
         if not isinstance(source, dict):
@@ -2930,6 +2953,54 @@ def as_database_integer(value: Any, default: int = 0) -> int:
 def normalize_saved_profile_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Bound and deduplicate data before it reaches JSONB or relational tables."""
     clean = dict(payload)
+    for key in (
+        "queueIsLikedCollection",
+        "queueIsFixedSelection",
+        "queueManuallyCleared",
+    ):
+        if key in clean and not isinstance(clean[key], bool):
+            clean.pop(key, None)
+    visual_theme = clean.get("visualTheme")
+    if isinstance(visual_theme, dict):
+        enum_values = {
+            "surfaceTheme": {"obsidian", "oled", "slate", "vinyl", "crimson", "aurora"},
+            "cardFinish": {"matte", "glass", "bordered", "tinted"},
+            "coverFrame": {"rounded", "sharp", "squircle", "vinyl"},
+            "cornerStyle": {"soft", "pill", "crisp"},
+            "glowLevel": {"off", "subtle", "vibrant", "neon"},
+            "seekbarMode": {"wave", "glow", "clean"},
+            "rowDensity": {"standard", "compact"},
+            "eqPreset": {"balanced", "bass", "vocal", "club"},
+        }
+        normalized_theme: dict[str, Any] = {}
+        for key, allowed in enum_values.items():
+            value = visual_theme.get(key)
+            if isinstance(value, str) and value in allowed:
+                normalized_theme[key] = value
+        rate = visual_theme.get("playbackRate")
+        if isinstance(rate, (int, float)) and float(rate) in {0.85, 1.0, 1.15}:
+            normalized_theme["playbackRate"] = float(rate)
+        accent = visual_theme.get("customAccent")
+        if isinstance(accent, int) and 0 <= accent <= 0xFFFFFFFF:
+            normalized_theme["customAccent"] = accent
+        dynamic_accent = visual_theme.get("dynamicAlbumAccent")
+        if isinstance(dynamic_accent, bool):
+            normalized_theme["dynamicAlbumAccent"] = dynamic_accent
+        updated_at = visual_theme.get("updatedAt")
+        if isinstance(updated_at, (int, float)):
+            try:
+                normalized_theme["updatedAt"] = max(
+                    0,
+                    min(9_999_999_999_999, int(updated_at)),
+                )
+            except (OverflowError, ValueError):
+                pass
+        if normalized_theme:
+            clean["visualTheme"] = normalized_theme
+        else:
+            clean.pop("visualTheme", None)
+    else:
+        clean.pop("visualTheme", None)
     liked_ids = clean.get("liked")
     if isinstance(liked_ids, list):
         clean["liked"] = list(dict.fromkeys(
@@ -3391,7 +3462,7 @@ def entity_result(entry: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def annotate_duplicate_artist_entities(entities: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Add catalog context when search returns distinct artists with the same name."""
+    """Add catalog context and hide obvious placeholder channels among same-name artists."""
     groups: dict[str, list[dict[str, Any]]] = {}
     for entity in entities:
         if entity.get("type") == "artist":
@@ -3402,6 +3473,7 @@ def annotate_duplicate_artist_entities(entities: list[dict[str, Any]]) -> list[d
     for duplicates in groups.values():
         if len(duplicates) < 2:
             continue
+        identity_summaries: dict[str, dict[str, Any]] = {}
         for entity in duplicates:
             artist_id = str(entity.get("id") or "").strip()
             if not artist_id:
@@ -3413,29 +3485,66 @@ def annotate_duplicate_artist_entities(entities: list[dict[str, Any]]) -> list[d
                 try:
                     artist = _ytmusic.get_artist(artist_id)
                     provider_name = clean_display_text(str(artist.get("name") or ""))
-                    subscribers = clean_display_text(str(artist.get("subscribers") or ""))
+                    raw_subscribers = clean_display_text(str(artist.get("subscribers") or ""))
                     albums = (artist.get("albums") or {}).get("results") or []
+                    subscriber_match = re.search(r"([\d,.]+)\s*([KMB])?", raw_subscribers, re.IGNORECASE)
+                    subscriber_count = 0
+                    if subscriber_match:
+                        try:
+                            multiplier = {"K": 1_000, "M": 1_000_000, "B": 1_000_000_000}.get(
+                                (subscriber_match.group(2) or "").upper(), 1
+                            )
+                            subscriber_count = int(float(subscriber_match.group(1).replace(",", "")) * multiplier)
+                        except ValueError:
+                            subscriber_count = 0
+                    description = clean_display_text(str(artist.get("description") or ""))
+                    has_description = bool(description) and normalized_text(description) != "unknown"
                     if not provider_name or normalized_text(provider_name) in {"artist", "unknown"}:
-                        summary = {"subtitle": "Catalog unavailable"}
+                        summary = {"subtitle": "Catalog unavailable", "subscriber_count": subscriber_count, "album_count": len(albums), "has_description": has_description}
                     else:
                         summary = {
                             "subtitle": " · ".join(
                                 part for part in (
                                     f"{len(albums)} albums" if albums else "No album shelf",
-                                    f"{subscribers} subscribers" if subscribers else "",
+                                    f"{raw_subscribers} subscribers" if raw_subscribers else "",
                                 ) if part
-                            )
+                            ),
+                            "subscriber_count": subscriber_count,
+                            "album_count": len(albums),
+                            "has_description": has_description,
                         }
                 except Exception as error:
                     print(f"[luma-audio] duplicate artist context unavailable: {error}")
-                    summary = {"subtitle": "Catalog details unavailable"}
+                    summary = {"subtitle": "Catalog details unavailable", "subscriber_count": 0, "album_count": 0, "has_description": False}
                 with _cache_lock:
                     _artist_identity_cache[artist_id] = (time.time(), summary)
                     if len(_artist_identity_cache) > MAX_CACHE_ITEMS:
                         oldest = min(_artist_identity_cache, key=lambda item: _artist_identity_cache[item][0])
                         _artist_identity_cache.pop(oldest, None)
+            identity_summaries[artist_id] = summary
             if summary.get("subtitle"):
                 entity["subtitle"] = summary["subtitle"]
+
+        # YouTube Music occasionally returns an empty/placeholder channel with
+        # the same name as a major artist. Keep genuine homonyms, but suppress
+        # a channel with no description, at most one release, and <100
+        # subscribers when a well-established same-name catalog is present.
+        established = [
+            summary for entity in duplicates
+            if (summary := identity_summaries.get(str(entity.get("id") or "")))
+            and summary.get("subscriber_count", 0) >= 100_000
+            and summary.get("album_count", 0) >= 4
+        ]
+        if established:
+            weak_ids = {
+                str(entity.get("id") or "") for entity in duplicates
+                if (summary := identity_summaries.get(str(entity.get("id") or "")))
+                and summary.get("subscriber_count", 0) <= 100
+                and summary.get("album_count", 0) <= 1
+                and not summary.get("has_description", False)
+            }
+            if weak_ids:
+                entities[:] = [entity for entity in entities if str(entity.get("id") or "") not in weak_ids]
     return entities
 
 
@@ -3946,6 +4055,155 @@ def matching_fallback_audio_track(
     return audio_track
 
 
+def _artwork_artist_matches(requested: str, credits: str) -> bool:
+    requested_names = [
+        name.strip()
+        for name in re.split(r",|\s+&\s+|\s+feat(?:uring)?\.?\s+|\s+with\s+", requested, flags=re.IGNORECASE)
+        if name.strip()
+    ]
+    if compact_text(requested) == compact_text(credits):
+        return True
+    return any(artist_credit_matches(name, credits) for name in requested_names)
+
+
+def resolve_album_artwork(track: dict[str, Any]) -> dict[str, Any] | None:
+    """Find square YouTube Music release art for a video-backed song, without changing its playable ID."""
+    video_id = str(track.get("videoId") or track.get("id") or "").strip()
+    raw_title = str(track.get("title") or "").strip()
+    raw_artist = str(track.get("artist") or "").strip()
+    if not VIDEO_ID.fullmatch(video_id) or not raw_title or not raw_artist:
+        return None
+
+    title, title_artist = clean_title(raw_title)
+    artist = clean_artist(raw_artist, title_artist)
+    title_key = compact_text(title)
+    artist_key = compact_text(artist)
+    if not title_key or not artist_key:
+        return None
+    duration = duration_seconds(track.get("durationSeconds") or track.get("duration"))
+    requested_album_id = str(track.get("albumId") or "").strip()[:300]
+    album_identity = requested_album_id or video_id
+    cache_key = f"{album_identity}|{title_key}|{artist_key}|{duration}"
+    with _cache_lock:
+        cached = _album_artwork_resolution_cache.get(cache_key)
+        if cached:
+            ttl = ALBUM_ARTWORK_CACHE_SECONDS if cached[1] else ALBUM_ARTWORK_MISS_CACHE_SECONDS
+            if time.time() - cached[0] < ttl:
+                return dict(cached[1]) if cached[1] else None
+            _album_artwork_resolution_cache.pop(cache_key, None)
+
+    try:
+        entries = _ytmusic.search(f"{title} {artist}", filter="songs", limit=24)
+    except Exception as error:
+        # A temporary network failure should be retried on the next visible render.
+        print(f"[luma-artwork] album cover lookup unavailable for {title!r}: {error}")
+        return None
+
+    matches: list[tuple[int, int, int, dict[str, Any]]] = []
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        candidate = music_catalog_track(entry)
+        if not candidate or compact_text(candidate.get("title") or "") != title_key:
+            continue
+        candidate_artist = str(candidate.get("artist") or "")
+        if not _artwork_artist_matches(artist, candidate_artist):
+            continue
+        candidate_duration = duration_seconds(candidate.get("durationSeconds"))
+        distance = abs(candidate_duration - duration) if duration and candidate_duration else 10_000
+        # The title and artist are exact after normalization. Music videos can
+        # differ substantially from the catalog recording in duration (for
+        # example, an edit or an intro/outro), so duration ranks duplicate
+        # catalog matches but must not reject the only exact release artwork.
+        cover = str(candidate.get("cover") or "").strip()
+        cover_parts = urllib.parse.urlparse(cover)
+        if cover_parts.scheme != "https" or cover_parts.hostname not in {
+            "yt3.googleusercontent.com",
+            "lh3.googleusercontent.com",
+        }:
+            continue
+        candidate_album_id = str(candidate.get("albumId") or "").strip()
+        album_mismatch = bool(
+            requested_album_id and candidate_album_id != requested_album_id
+        )
+        matches.append((int(album_mismatch), distance, position, candidate))
+
+    matches.sort(
+        key=lambda item: (
+            item[0],
+            item[1],
+            0 if item[3].get("albumId") else 1,
+            item[2],
+        )
+    )
+    resolved: dict[str, Any] | None = None
+    if matches:
+        candidate = matches[0][3]
+        cover = str(candidate.get("cover") or "").strip()
+        album_id = str(candidate.get("albumId") or "").strip()
+        # A song result can expose a thumbnail associated with its video.
+        # When YouTube Music provides an album ID, fetch the release itself
+        # and prefer its square cover over the song/video thumbnail.
+        if album_id:
+            try:
+                album_entry = _ytmusic.get_album(album_id)
+                if isinstance(album_entry, dict):
+                    album_cover = best_thumbnail(album_entry).strip()
+                    album_parts = urllib.parse.urlparse(album_cover)
+                    if album_parts.scheme == "https" and album_parts.hostname in {
+                        "yt3.googleusercontent.com",
+                        "lh3.googleusercontent.com",
+                    }:
+                        cover = album_cover
+            except Exception as error:
+                print(f"[luma-artwork] release cover unavailable for {album_id!r}: {error}")
+        resolved = {
+            "videoId": video_id,
+            "cover": cover,
+            "album": candidate.get("album") or "",
+            "albumId": album_id,
+        }
+
+    with _cache_lock:
+        _album_artwork_resolution_cache[cache_key] = (time.time(), resolved)
+        if len(_album_artwork_resolution_cache) > 2048:
+            oldest = min(
+                _album_artwork_resolution_cache,
+                key=lambda key: _album_artwork_resolution_cache[key][0],
+            )
+            _album_artwork_resolution_cache.pop(oldest, None)
+    return dict(resolved) if resolved else None
+
+
+def resolve_album_artwork_batch(raw_tracks: Any) -> dict[str, Any]:
+    """Resolve at most a screenful of track covers in one request."""
+    if not isinstance(raw_tracks, list):
+        raise ValueError("Tracks must be a list.")
+    requested: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw_track in raw_tracks[:ALBUM_ARTWORK_RESOLUTION_MAX_BATCH]:
+        if not isinstance(raw_track, dict):
+            continue
+        video_id = str(raw_track.get("videoId") or raw_track.get("id") or "").strip()
+        if not VIDEO_ID.fullmatch(video_id) or video_id in seen_ids:
+            continue
+        seen_ids.add(video_id)
+        requested.append({
+            "videoId": video_id,
+            "title": str(raw_track.get("title") or "")[:240],
+            "artist": str(raw_track.get("artist") or "")[:240],
+            "albumId": str(raw_track.get("albumId") or "")[:300],
+            "durationSeconds": raw_track.get("durationSeconds", 0),
+        })
+
+    artworks = [
+        artwork
+        for track in requested
+        if (artwork := resolve_album_artwork(track)) is not None
+    ]
+    return {"artworks": artworks}
+
+
 def youtube_fallback_requests_version(query: str) -> bool:
     version_terms = {
         "acoustic", "cover", "demo", "edit", "extended", "instrumental",
@@ -4095,6 +4353,7 @@ def search_music(
                     or (matching_artist_entities[0] if matching_artist_entities else {}).get("artist")
                     or ""
                 )
+                artist_only_query = bool(requested_artist) and is_artist_name_query(query, requested_artist)
                 has_song_by_requested_artist = bool(requested_artist) and any(
                     artist_credit_matches(
                         requested_artist,
@@ -4118,10 +4377,11 @@ def search_music(
                     and not has_song_and_artist_match
                     and (
                         not has_artist_entity_match
-                        or has_exact_artist_title_collision
+                        or (has_exact_artist_title_collision and not artist_only_query)
                         or (
                             len(query_words) >= 3
                             and not has_song_by_requested_artist
+                            and not artist_only_query
                         )
                     )
                 ):
@@ -4483,20 +4743,46 @@ def _search_bundle_uncached(query: str, track_limit: int = 24, entity_limit: int
                 entry = ydl.extract_info(f"https://www.youtube.com/watch?v={direct_video_id}", download=False)
             raw_title = str(entry.get("title") or "Untitled")
             title, artist = track_identity(raw_title, str(entry.get("channel") or entry.get("uploader") or entry.get("artist") or "YouTube Music"))
-            duration = int(entry.get("duration") or 0)
-            track = {
-                "videoId": direct_video_id,
-                "title": title,
-                "artist": artist,
-                "album": "YouTube Music",
-                "albumId": "",
-                "cover": best_thumbnail(entry),
-                "durationSeconds": duration,
-                "reason": "Opened from your link",
+            catalog_entries = _ytmusic.search(
+                f"{title} {artist}".strip(),
+                filter="songs",
+                limit=12,
+            )
+            for catalog_entry in catalog_entries:
+                candidate = music_catalog_track(
+                    catalog_entry,
+                    reason="Opened from your link",
+                    allow_music_video=True,
+                )
+                if (
+                    candidate
+                    and candidate["videoId"] == direct_video_id
+                    and compact_text(candidate["title"]) == compact_text(title)
+                    and artist_credit_matches(artist, candidate["artist"])
+                ):
+                    return {
+                        "tracks": [candidate],
+                        "artists": [],
+                        "albums": [],
+                        "hasMore": {"tracks": False, "artists": False, "albums": False},
+                    }
+            # A raw YouTube video is not a playable catalog song merely because
+            # its metadata endpoint returned a title and a thumbnail. Do not
+            # surface arbitrary videos as music search results.
+            return {
+                "tracks": [],
+                "artists": [],
+                "albums": [],
+                "hasMore": {"tracks": False, "artists": False, "albums": False},
             }
-            return {"tracks": [track], "artists": [], "albums": [], "hasMore": {"tracks": False, "artists": False, "albums": False}}
         except Exception as error:
             print(f"[luma-audio] direct video lookup failed: {error}")
+            return {
+                "tracks": [],
+                "artists": [],
+                "albums": [],
+                "hasMore": {"tracks": False, "artists": False, "albums": False},
+            }
 
     catalog_results: dict[str, list[dict[str, Any]]] = {}
     for variant in search_query_variants(query):
@@ -4711,7 +4997,7 @@ def _search_bundle_uncached(query: str, track_limit: int = 24, entity_limit: int
         # Deeper pages deliberately expand the artist's song shelf. This keeps
         # the initial response quick while allowing up to 72 credited tracks
         # instead of repeatedly returning the first handful of mixed matches.
-        if track_limit > 24 or (not artist_tracks and artist_reference.get("id")):
+        if track_limit > 24:
             expanded_tracks = artist_catalog_tracks(
                 artist_name,
                 [*artist_tracks, *tracks],
@@ -4724,16 +5010,23 @@ def _search_bundle_uncached(query: str, track_limit: int = 24, entity_limit: int
         # If this is an artist-only query, never leave loosely matched tracks
         # from another act in the result set just because the provider returned
         # no exact catalog credits for this artist.
-        if exact_title_track and not artist_credit_matches(artist_name, str(exact_title_track.get("artist") or "")):
+        if (
+            exact_title_track
+            and not artist_credit_matches(artist_name, str(exact_title_track.get("artist") or ""))
+        ):
             # This query is both an exact song title and another artist's
             # name. Keep the exact song first; retain the artist catalog after it.
-            tracks = [
-                exact_title_track,
-                *[
-                    track for track in artist_tracks
-                    if track.get("videoId") != exact_title_track.get("videoId")
-                ],
-            ]
+            tracks = (
+                artist_tracks
+                if artist_intent and artist_tracks
+                else [
+                    exact_title_track,
+                    *[
+                        track for track in artist_tracks
+                        if track.get("videoId") != exact_title_track.get("videoId")
+                    ],
+                ]
+            )
         else:
             tracks = artist_tracks
         artist_has_more_tracks = bool(artist_tracks) and track_limit <= 24 and len(artist_tracks) < track_limit
@@ -4791,7 +5084,7 @@ def _search_bundle_uncached(query: str, track_limit: int = 24, entity_limit: int
         normalized_text(item["title"]) != query_key,
         query_key not in normalized_text(item["title"]),
     ))
-    tracks = canonicalize_exact_album_search_tracks(tracks, albums, query)
+    tracks = canonicalize_exact_search_tracks(tracks, albums, query)
     register_search_audio_fallbacks(tracks, albums, query)
     public_tracks = [
         {key: value for key, value in track.items() if not key.startswith("_")}
@@ -4878,7 +5171,12 @@ def search_suggestions(query: str) -> dict[str, Any]:
                 raw_entries.extend(_ytmusic.search(query, filter="songs", limit=24))
             except Exception as error:
                 print(f"[luma-audio] artist-specific typeahead lookup unavailable for {query!r}: {error}")
-        if query.strip() and mixed_has_exact_artist and not mixed_has_exact_track:
+        if (
+            query.strip()
+            and mixed_has_exact_artist
+            and not mixed_has_exact_track
+            and not has_song_by_requested_artist
+        ):
             # Recover exact-title songs when a same-named artist hijacks the
             # mixed typeahead shelf (e.g. Lunar Abyss by Lchavasse).
             try:
@@ -5408,10 +5706,26 @@ def mood_playlist_tracks(params: str, page: int = 0) -> dict[str, Any]:
         if len(tracks) >= 48:
             break
 
-    selected_category = next(
-        (item for item in mood_categories()["categories"] if item["id"] == params),
-        None,
-    )
+    selected_category = None
+    # The client loads this list before opening a mood page. Read its cache
+    # without making another provider request on every successful playlist.
+    with _cache_lock:
+        categories_cache = _mood_categories_cache
+    if categories_cache and time.time() - categories_cache[0] < 60 * 60:
+        selected_category = next(
+            (item for item in categories_cache[1] if item["id"] == params),
+            None,
+        )
+    elif not tracks:
+        # A parser failure can leave the selected mood uncached. Fetch category
+        # metadata only when the playlist itself needs the song-search fallback.
+        try:
+            selected_category = next(
+                (item for item in mood_categories()["categories"] if item["id"] == params),
+                None,
+            )
+        except Exception as error:
+            print(f"[luma-audio] mood category fallback unavailable: {error}")
     playlist_page_count = (len(playlist_refs) + page_size - 1) // page_size
     fallback_queries = []
     if selected_category:
@@ -5542,17 +5856,17 @@ def album_release(browse_id: str) -> dict[str, Any]:
     }
 
 
-def canonicalize_exact_album_search_tracks(
+def canonicalize_exact_search_tracks(
     tracks: list[dict[str, Any]],
     albums: list[dict[str, Any]],
     query: str,
 ) -> list[dict[str, Any]]:
-    """Prefer the album's catalog recording when an exact search hit has no duration or release ID.
+    """Use the catalog release recording for exact song hits with weak metadata.
 
     YouTube's broad search sometimes returns a watch-page ID with incomplete
-    metadata for a track that is present as a proper YouTube Music album song.
-    Resolving it here means the player, lyrics, and duration all use the same
-    catalog recording from the first tap instead of racing a later stream fallback.
+    metadata for a track that is present on a proper YouTube Music release.
+    Resolving by exact title and artist gives the player the release ID, artwork,
+    and duration from the recording that actually contains the song.
     """
     query_key = compact_text(query)
     if not query_key or not tracks or not albums:
@@ -5571,24 +5885,29 @@ def canonicalize_exact_album_search_tracks(
             not query_remainder
             or artist_credit_matches(" ".join(query_remainder), artist)
         )
+        album_label = compact_text(str(track.get("album") or ""))
+        generic_album = album_label in {"", "single", "youtube music", "unknown", "unknown album"}
         needs_catalog_recording = (
             exact_track_query
             and VIDEO_ID.fullmatch(original_id) is not None
-            and duration_seconds(track.get("durationSeconds")) <= 0
+            and (
+                duration_seconds(track.get("durationSeconds")) <= 0
+                or not str(track.get("albumId") or "").strip()
+                or generic_album
+            )
         )
         if not needs_catalog_recording:
             canonical_tracks.append(track)
             continue
 
         replacement = None
-        for album in albums:
+        matching_releases = [
+            album for album in albums
+            if album.get("id")
+            and artist_credit_matches(artist, str(album.get("artist") or ""))
+        ]
+        for album in matching_releases[:4]:
             album_id = str(album.get("id") or "")
-            if (
-                not album_id
-                or compact_text(str(album.get("title") or "")) != title
-                or not artist_credit_matches(artist, str(album.get("artist") or ""))
-            ):
-                continue
             try:
                 if album_id not in resolved_albums:
                     resolved_albums[album_id] = album_release(album_id)
@@ -5618,7 +5937,16 @@ def canonicalize_exact_album_search_tracks(
         canonical_tracks.append({**replacement, "reason": track.get("reason") or replacement.get("reason")})
         print(f"[luma-audio] canonicalized exact search track {original_id} -> {canonical_id}")
 
-    return canonical_tracks
+    unique_tracks: list[dict[str, Any]] = []
+    seen_video_ids: set[str] = set()
+    for track in canonical_tracks:
+        video_id = str(track.get("videoId") or "")
+        if video_id and video_id in seen_video_ids:
+            continue
+        if video_id:
+            seen_video_ids.add(video_id)
+        unique_tracks.append(track)
+    return unique_tracks
 
 
 def register_playback_audio_fallback_context(video_id: str, query: dict[str, list[str]]) -> None:
@@ -5793,9 +6121,26 @@ def artist_discography(artist_id: str = "", artist_name: str = "") -> dict[str, 
         matches = _ytmusic.search(artist_name, filter="artists", limit=8)
         requested = normalized_text(artist_name)
         match = next(
-            (item for item in matches if normalized_text(str(item.get("artist") or item.get("title") or "")) == requested),
-            matches[0] if matches else None,
+            (
+                item
+                for item in matches
+                if isinstance(item, dict)
+                and normalized_text(str(item.get("artist") or item.get("title") or "")) == requested
+            ),
+            None,
         )
+        if match is None:
+            ranked_matches = sorted(
+                (
+                    (artist_query_match(artist_name, str(item.get("artist") or item.get("title") or "")), item)
+                    for item in matches
+                    if isinstance(item, dict)
+                ),
+                key=lambda pair: pair[0],
+                reverse=True,
+            )
+            if ranked_matches and ranked_matches[0][0] >= 0.82:
+                match = ranked_matches[0][1]
         if not match:
             raise ValueError("Artist not found.")
         canonical_id = str(match.get("browseId") or match.get("channelId") or "")
@@ -6502,10 +6847,50 @@ def audio_source_is_playable(video_id: str, fallback_attempted: frozenset[str] =
         return False
 
 
-def fetch_lrclib_lyrics(title: str, artist: str, duration: int) -> dict[str, Any] | None:
+def lyrics_title_key(value: str) -> str:
+    cleaned, _ = clean_title(value)
+    return compact_text(cleaned)
+
+
+def lyrics_album_matches(requested: str, candidate: str) -> bool:
+    requested_key = compact_text(requested)
+    candidate_key = compact_text(candidate)
+    return bool(
+        requested_key
+        and candidate_key
+        and (
+            requested_key == candidate_key
+            or candidate_key.startswith(f"{requested_key}single")
+            or candidate_key.startswith(f"{requested_key}ep")
+        )
+    )
+
+
+def usable_lyrics_album(value: str) -> str:
+    album = value.strip()
+    if compact_text(album) in {"", "single", "unknown", "unknownalbum", "youtubemusic"}:
+        return ""
+    return album
+
+
+def fetch_lrclib_lyrics(
+    title: str,
+    artist: str,
+    duration: int,
+    album: str = "",
+) -> dict[str, Any] | None:
     if not title or not artist:
         return None
-    params = urllib.parse.urlencode({"track_name": title[:120], "artist_name": artist[:120]})
+    requested_title_key = lyrics_title_key(title)
+    requested_artist_key = compact_text(artist)
+    if not requested_title_key or not requested_artist_key:
+        return None
+    album = usable_lyrics_album(album)
+    params = urllib.parse.urlencode({
+        "track_name": title[:120],
+        "artist_name": artist[:120],
+        **({"album_name": album[:120]} if album else {}),
+    })
     request = urllib.request.Request(
         f"https://lrclib.net/api/search?{params}",
         headers={"User-Agent": "Luma/0.1 (local music player)"},
@@ -6518,16 +6903,44 @@ def fetch_lrclib_lyrics(title: str, artist: str, duration: int) -> dict[str, Any
     if not isinstance(records, list) or not records:
         return None
 
-    def record_score(record: dict[str, Any]) -> tuple[int, float]:
-        exact = int(str(record.get("trackName") or "").casefold() == title.casefold())
-        exact += int(str(record.get("artistName") or "").casefold() == artist.casefold())
+    def record_score(record: dict[str, Any]) -> tuple[int, int, int, int, float]:
+        candidate_title = str(record.get("trackName") or "").strip()
+        candidate_artist = str(record.get("artistName") or "").strip()
+        candidate_album = str(record.get("albumName") or "").strip()
+        if lyrics_title_key(candidate_title) != requested_title_key:
+            return (-1, -1, -1, -1, -9999)
+        if not (
+            compact_text(candidate_artist) == requested_artist_key
+            or artist_credit_matches(artist, candidate_artist)
+        ):
+            return (-1, -1, -1, -1, -9999)
+        if album and not lyrics_album_matches(album, candidate_album):
+            return (-1, -1, -1, -1, -9999)
         record_duration = float(record.get("duration") or 0)
         distance = abs(record_duration - duration) if duration and record_duration else 9999
-        return exact, -distance
+        duration_tolerance = max(20, round(duration * 0.12)) if duration else 0
+        if record_duration and duration and distance > duration_tolerance:
+            return (-1, -1, -1, -1, -9999)
+        exact_album = int(
+            bool(album and compact_text(album) == compact_text(candidate_album))
+        )
+        compatible_album = int(
+            bool(album and lyrics_album_matches(album, candidate_album))
+        )
+        same_artist = int(compact_text(candidate_artist) == requested_artist_key)
+        synced = int(bool(record.get("syncedLyrics")))
+        return exact_album, compatible_album, same_artist, synced, -distance
 
-    best = max((record for record in records if isinstance(record, dict)), key=record_score, default=None)
-    if not best:
+    ranked = [
+        (record_score(record), record)
+        for record in records
+        if isinstance(record, dict)
+    ]
+    ranked = [item for item in ranked if item[0][0] >= 0]
+    if not ranked:
         return None
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    best = ranked[0][1]
 
     lines: list[dict[str, Any]] = []
     synced = str(best.get("syncedLyrics") or "")
@@ -6563,22 +6976,57 @@ def original_lyric_text(text: str) -> str:
     return text.strip()
 
 
-def fetch_lyrics(video_id: str, title: str = "", artist: str = "", duration: int = 0) -> dict[str, Any]:
+def fetch_lyrics(
+    video_id: str,
+    title: str = "",
+    artist: str = "",
+    duration: int = 0,
+    album: str = "",
+) -> dict[str, Any]:
+    album = usable_lyrics_album(album)
+    cache_key = "|".join((
+        video_id,
+        lyrics_title_key(title),
+        compact_text(artist),
+        compact_text(album),
+        str(duration),
+    ))
     now = time.time()
     with _cache_lock:
-        cached = _lyrics_cache.get(video_id)
+        cached = _lyrics_cache.get(cache_key)
         if cached and now - cached[0] < RESOLVE_TTL_SECONDS:
             return cached[1]
 
-    lrclib_result = fetch_lrclib_lyrics(title, artist, duration)
+    lrclib_result = fetch_lrclib_lyrics(title, artist, duration, album)
     if lrclib_result:
         with _cache_lock:
-            _lyrics_cache[video_id] = (time.time(), lrclib_result)
+            _lyrics_cache[cache_key] = (time.time(), lrclib_result)
         return lrclib_result
 
     watch_url = f"https://www.youtube.com/watch?v={video_id}"
     with yt_dlp.YoutubeDL(ydl_options()) as ydl:
         info = ydl.extract_info(watch_url, download=False)
+
+    # Caption tracks belong to the resolved video. If its actual title or
+    # channel disagrees with the selected catalog song, never present those
+    # captions as lyrics for the requested track.
+    video_title, video_artist = track_identity(
+        str(info.get("title") or ""),
+        str(info.get("channel") or info.get("uploader") or info.get("artist") or ""),
+    )
+    if (
+        not title
+        or not artist
+        or lyrics_title_key(video_title) != lyrics_title_key(title)
+        or not (
+            compact_text(video_artist) == compact_text(artist)
+            or artist_credit_matches(artist, video_artist)
+        )
+    ):
+        result = {"lines": [], "language": "", "source": "identity-mismatch"}
+        with _cache_lock:
+            _lyrics_cache[cache_key] = (time.time(), result)
+        return result
 
     captions = info.get("subtitles") or {}
     source = "official"
@@ -6618,7 +7066,7 @@ def fetch_lyrics(video_id: str, title: str = "", artist: str = "", duration: int
         result = {"lines": lines[:400], "language": language, "source": source}
 
     with _cache_lock:
-        _lyrics_cache[video_id] = (time.time(), result)
+        _lyrics_cache[cache_key] = (time.time(), result)
     return result
 
 
@@ -6872,6 +7320,72 @@ def report_with_private_submitter_avatar(report: dict[str, Any]) -> dict[str, An
     return {**report, "submitterAvatarUrl": avatar, "submitterProfileAccent": accent}
 
 
+OWNER_EMAILS = {
+    item.strip().lower()
+    for item in os.environ.get(
+        "LUMA_OWNER_EMAILS",
+        "cristhianortiz102@gmail.com,freddycraft1@gmail.com,freddycraft58@gmail.com",
+    ).split(",")
+    if item.strip()
+}
+
+
+def google_session_email_from_cookie(cookie_header: str | None) -> str:
+    sub = google_session_sub(cookie_header)
+    if not sub:
+        return ""
+    with pg_connection() as conn:
+        row = conn.execute(
+            "SELECT email FROM luma_google_accounts WHERE google_sub = %s",
+            (sub,),
+        ).fetchone()
+    return str(row[0] or "").strip().lower() if row else ""
+
+
+def read_founder_entitlement(email: str) -> dict[str, Any]:
+    clean = str(email or "").strip().lower()
+    if not clean:
+        return {"founder": False, "tier": "free", "email": "", "source": "none"}
+    if clean in OWNER_EMAILS:
+        return {"founder": True, "tier": "founder", "email": clean, "source": "owner"}
+    with pg_connection() as conn:
+        row = conn.execute(
+            "SELECT tier, granted_by, active FROM luma_founder_entitlements WHERE email = %s",
+            (clean,),
+        ).fetchone()
+    if row and bool(row[2]):
+        return {
+            "founder": True,
+            "tier": str(row[0] or "founder"),
+            "email": clean,
+            "source": str(row[1] or "admin"),
+        }
+    return {"founder": False, "tier": "free", "email": clean, "source": "none"}
+
+
+def write_founder_entitlement(
+    email: str, active: bool, granted_by: str = "admin", note: str = ""
+) -> dict[str, Any]:
+    clean = str(email or "").strip().lower()
+    if not clean or "@" not in clean:
+        raise ValueError("A valid email is required.")
+    with pg_connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO luma_founder_entitlements (email, tier, granted_by, note, active, updated_at)
+            VALUES (%s, 'founder', %s, %s, %s, now())
+            ON CONFLICT (email) DO UPDATE SET
+              active = EXCLUDED.active,
+              granted_by = EXCLUDED.granted_by,
+              note = EXCLUDED.note,
+              updated_at = now()
+            """,
+            (clean, granted_by[:40], note[:160], bool(active)),
+        )
+        conn.commit()
+    return read_founder_entitlement(clean)
+
+
 class LumaHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -6947,6 +7461,7 @@ class LumaHandler(BaseHTTPRequestHandler):
         max_request_bytes = (
             REPORT_MAX_REQUEST_BYTES
             if parsed.path in {"/reports", "/reports/admin", "/reports/updates/read"}
+            else 128 * 1024 if parsed.path == "/artwork/resolve"
             else 16 * 1024 if parsed.path == "/playlists/import" or is_room_create or room_state_match or room_participants_match or is_room_request_write
             else PROFILE_MAX_BYTES
         )
@@ -6964,7 +7479,7 @@ class LumaHandler(BaseHTTPRequestHandler):
         if not origin_allowed(origin):
             self.send_json(403, {"error": "Origin not allowed."})
             return
-        if parsed.path not in {"/auth/google", "/profile", "/profiles", "/public-playlists", "/playlists/import", "/recommend", "/reports", "/reports/admin", "/reports/updates/read", "/system/maintenance"} and not is_room_create and not room_state_match and not room_participants_match and not is_room_request_write:
+        if parsed.path not in {"/auth/google", "/profile", "/profiles", "/public-playlists", "/playlists/import", "/artwork/resolve", "/recommend", "/reports", "/reports/admin", "/reports/updates/read", "/system/maintenance"} and not is_room_create and not room_state_match and not room_participants_match and not is_room_request_write:
             self.send_json(404, {"error": "Not found."})
             return
         query = urllib.parse.parse_qs(parsed.query)
@@ -7058,6 +7573,9 @@ class LumaHandler(BaseHTTPRequestHandler):
                 )
                 self.send_json(200, result)
                 return
+            if parsed.path == "/artwork/resolve":
+                self.send_json(200, resolve_album_artwork_batch(payload.get("tracks")))
+                return
             if parsed.path == "/recommend":
                 raw_artists = payload.get("seedArtists")
                 seed_artists = [
@@ -7095,6 +7613,18 @@ class LumaHandler(BaseHTTPRequestHandler):
                     return
                 state = write_maintenance_state(payload.get("enabled") is True, payload.get("message"))
                 self.send_json(200, {"ok": True, "maintenance": state})
+                return
+            if parsed.path == "/admin/entitlements":
+                session_email = google_session_email_from_cookie(self.headers.get("Cookie"))
+                if session_email not in OWNER_EMAILS:
+                    self.send_json(403, {"error": "Only the Luma owner can manage Founder access."})
+                    return
+                payload = json.loads(body.decode("utf-8"))
+                target_email = str(payload.get("email") or "").strip().lower()
+                active = bool(payload.get("active", True))
+                note = str(payload.get("note") or "")
+                result = write_founder_entitlement(target_email, active=active, granted_by=session_email, note=note)
+                self.send_json(200, result)
                 return
             if parsed.path == "/reports":
                 submission = normalize_submission(payload)
@@ -7374,6 +7904,10 @@ class LumaHandler(BaseHTTPRequestHandler):
             if parsed.path == "/system/status":
                 self.send_json(200, {"maintenance": read_maintenance_state()})
                 return
+            if parsed.path == "/entitlement":
+                session_email = google_session_email_from_cookie(self.headers.get("Cookie"))
+                self.send_json(200, read_founder_entitlement(session_email))
+                return
             if parsed.path == "/google-session":
                 google_sub = google_session_sub(self.headers.get("Cookie"))
                 identity = google_identity_for_sub(google_sub) if google_sub else None
@@ -7393,6 +7927,18 @@ class LumaHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     limit = 20
                 self.send_json(200, _report_store.list_updates(submitter_id, limit, DATABASE_URL, ensure_database_profile_store))
+                return
+            if parsed.path == "/admin/entitlements":
+                session_email = google_session_email_from_cookie(self.headers.get("Cookie"))
+                if session_email not in OWNER_EMAILS:
+                    self.send_json(403, {"error": "Only the Luma owner can manage Founder access."})
+                    return
+                payload = json.loads(body.decode("utf-8"))
+                target_email = str(payload.get("email") or "").strip().lower()
+                active = bool(payload.get("active", True))
+                note = str(payload.get("note") or "")
+                result = write_founder_entitlement(target_email, active=active, granted_by=session_email, note=note)
+                self.send_json(200, result)
                 return
             if parsed.path == "/reports":
                 admin, role = report_access_for_cookie(self.headers.get("Cookie"))
@@ -7682,14 +8228,15 @@ class LumaHandler(BaseHTTPRequestHandler):
                     return
                 title = (query.get("title") or [""])[0].strip()
                 artist = (query.get("artist") or [""])[0].strip()
-                if len(title) > 160 or len(artist) > 160:
+                album = (query.get("album") or [""])[0].strip()
+                if len(title) > 160 or len(artist) > 160 or len(album) > 160:
                     self.send_json(400, {"error": "Lyrics metadata is too long."})
                     return
                 try:
                     duration = int((query.get("duration") or ["0"])[0])
                 except ValueError:
                     duration = 0
-                self.send_json(200, fetch_lyrics(video_id, title, artist, duration))
+                self.send_json(200, fetch_lyrics(video_id, title, artist, duration, album))
                 return
             if parsed.path == "/stream":
                 video_id = (query.get("id") or [""])[0]

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../core/models/track.dart';
 import '../../../core/theme/luma_theme.dart';
+import '../../../core/theme/luma_visual_theme.dart';
 import '../../library/presentation/track_cover.dart';
 
 /// Recent history presentation, kept independent from the home coordinator.
@@ -161,11 +162,18 @@ class _CompactRecentRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isCurrent = current?.id == track.id;
+    final visualTheme = LumaVisualTheme.of(context);
+    final rowShape = visualTheme.cardShape(accent, selected: isCurrent);
     return Column(
       children: [
         Material(
-          color: isCurrent ? LumaColors.surfaceRaised : Colors.transparent,
+          color: isCurrent
+              ? LumaTokens.of(context).surfaceRaised
+              : Colors.transparent,
+          shape: rowShape,
+          clipBehavior: Clip.antiAlias,
           child: InkWell(
+            customBorder: rowShape,
             onTap: onTap,
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 56),
@@ -259,11 +267,15 @@ class _TimelineRecentRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isCurrent = current?.id == track.id;
+    final visualTheme = LumaVisualTheme.of(context);
+    final rowShape = visualTheme.cardShape(accent, selected: isCurrent);
     return Material(
       color: Colors.transparent,
+      shape: rowShape,
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
+        customBorder: rowShape,
         onTap: onTap,
-        borderRadius: BorderRadius.circular(6),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 5),
           child: SizedBox(

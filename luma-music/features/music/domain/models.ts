@@ -7,7 +7,13 @@ export type Track = {
   cover: string;
   color: string;
   duration: string;
+  durationSeconds?: number;
   videoId: string;
+  bpm?: number;
+  bpmEstimated?: boolean;
+  rootMidi?: number;
+  genre?: string;
+  year?: number;
   reason?: string;
   localUrl?: string;
 };
@@ -60,6 +66,10 @@ export type ApiTrack = {
   albumId?: string;
   cover: string;
   durationSeconds: number;
+  bpm?: number | null;
+  rootMidi?: number | null;
+  genre?: string | null;
+  year?: number | null;
   reason?: string | null;
 };
 

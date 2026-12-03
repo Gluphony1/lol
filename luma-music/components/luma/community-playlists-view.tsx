@@ -1,11 +1,11 @@
 "use client";
 
-import Image from "next/image";
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, ChevronRight, Globe, ListMusic, Play, Plus, Search, Share2 } from "lucide-react";
-import { fetchPublicPlaylist, fetchPublicPlaylists } from "@/features/music/data/public-playlists";
+import { fetchPublicPlaylist, fetchPublicPlaylists, getCachedPublicPlaylists } from "@/features/music/data/public-playlists";
 import type { PublicPlaylist, PublicPlaylistSummary, Track } from "@/features/music/domain/models";
 import { ListenerAvatar } from "@/components/luma/listener-avatar";
+import { TrackArtwork } from "@/components/luma/track-artwork";
 
 type CommunityPlaylistsViewProps = {
   refreshKey: number;
@@ -18,14 +18,21 @@ type CommunityPlaylistsViewProps = {
 };
 
 export function CommunityPlaylistsView({ refreshKey, playlistId, onPlay, onAddToLibrary, onPlaylistChange, onShare, onOpenProfile }: CommunityPlaylistsViewProps) {
-  const [playlists, setPlaylists] = useState<PublicPlaylistSummary[]>([]);
+  const [playlists, setPlaylists] = useState<PublicPlaylistSummary[]>(() => getCachedPublicPlaylists() || []);
   const [selected, setSelected] = useState<PublicPlaylist | null>(null);
   const [query, setQuery] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => getCachedPublicPlaylists() === null);
   const [detailLoading, setDetailLoading] = useState(Boolean(playlistId));
   const [error, setError] = useState("");
 
   useEffect(() => {
+    const cached = getCachedPublicPlaylists();
+    if (cached) {
+      setPlaylists(cached);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     const controller = new AbortController();
     void fetchPublicPlaylists(controller.signal).then((items) => {
       if (!controller.signal.aborted) {
@@ -33,7 +40,7 @@ export function CommunityPlaylistsView({ refreshKey, playlistId, onPlay, onAddTo
         setError("");
       }
     }).catch((cause: unknown) => {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Could not load community playlists.");
+      if (!controller.signal.aborted && !cached) setError(cause instanceof Error ? cause.message : "Could not load community playlists.");
     }).finally(() => {
       if (!controller.signal.aborted) setLoading(false);
     });
@@ -43,14 +50,17 @@ export function CommunityPlaylistsView({ refreshKey, playlistId, onPlay, onAddTo
   useEffect(() => {
     if (!playlistId) return;
     let active = true;
-    void fetchPublicPlaylist(playlistId).then((playlist) => {
+    const controller = new AbortController();
+    setSelected(null);
+    setDetailLoading(true);
+    void fetchPublicPlaylist(playlistId, controller.signal).then((playlist) => {
       if (active) setSelected(playlist);
     }).catch((cause: unknown) => {
-      if (active) setError(cause instanceof Error ? cause.message : "This playlist could not be opened.");
+      if (active && !controller.signal.aborted) setError(cause instanceof Error ? cause.message : "This playlist could not be opened.");
     }).finally(() => {
       if (active) setDetailLoading(false);
     });
-    return () => { active = false; };
+    return () => { active = false; controller.abort(); };
   }, [playlistId]);
 
   const visiblePlaylists = useMemo(() => {
@@ -97,7 +107,7 @@ export function CommunityPlaylistsView({ refreshKey, playlistId, onPlay, onAddTo
           {selected.tracks.map((track, index) => (
             <article className="community-playlist-track" key={track.videoId + "-" + index} role="listitem">
               <span className="community-playlist-track-number">{String(index + 1).padStart(2, "0")}</span>
-              {track.cover ? <Image src={track.cover} alt="" width={44} height={44} unoptimized /> : selected.coverUrl ? <Image src={selected.coverUrl} alt="" width={44} height={44} unoptimized /> : <span className="community-playlist-track-placeholder"><ListMusic size={17} /></span>}
+              {track.cover || selected.coverUrl ? <TrackArtwork className="h-11 w-11 shrink-0 rounded-md object-cover" cover={track.cover || selected.coverUrl} videoId={track.videoId} alt="" width={44} height={44} /> : <span className="community-playlist-track-placeholder"><ListMusic size={17} /></span>}
               <button type="button" className="community-playlist-track-copy" onClick={() => playTrack(selected, track)}>
                 <strong>{track.title}</strong><small>{track.artist}{track.album ? " · " + track.album : ""}</small>
               </button>
@@ -113,7 +123,7 @@ export function CommunityPlaylistsView({ refreshKey, playlistId, onPlay, onAddTo
               {visiblePlaylists.map((playlist) => (
                 <article className="community-playlist-row" key={playlist.id} role="listitem">
                   <button type="button" className="community-playlist-open" onClick={() => void openPlaylist(playlist)}>
-                    <span className="community-playlist-cover">{playlist.coverUrl ? <Image src={playlist.coverUrl} alt="" width={60} height={60} unoptimized /> : <ListMusic size={20} />}</span>
+                    <span className="community-playlist-cover">{playlist.coverUrl ? <TrackArtwork className="h-full w-full rounded-md object-cover" cover={playlist.coverUrl} alt="" width={60} height={60} /> : <ListMusic size={20} />}</span>
                     <span className="community-playlist-copy"><strong>{playlist.name}</strong><small>{playlist.description || (playlist.trackCount + " songs")}</small></span>
                     <Globe size={15} aria-label="Public playlist" />
                   </button>

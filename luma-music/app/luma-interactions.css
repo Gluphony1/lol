@@ -1,0 +1,1362 @@
+/* Playback-linked UI refinements. Loaded after the legacy app stylesheet. */
+.app-shell .brand-mark:not(.is-playing) .luma-eq-bar { animation: none; transform: scaleY(.34); }
+.app-shell .brand-mark { box-shadow: none; }
+
+.app-shell .content {
+  background-color: var(--luma-canvas);
+  background-repeat: no-repeat;
+  transition: background-color 220ms ease-out;
+}
+
+.app-shell .luma-mini-spectrum i { background: var(--band-color, currentColor); }
+.app-shell .luma-mini-spectrum[data-playing="true"] i { animation: luma-mini-band var(--band-duration, .85s) ease-in-out var(--band-delay, 0s) infinite alternate; }
+.app-shell .luma-mini-spectrum[data-playing="true"].mode-horizon:not(.is-mirrored) i { animation-name: luma-mini-horizon; }
+.app-shell .luma-mini-spectrum.is-mirrored { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); align-items: stretch; justify-content: stretch; gap: 2px; }
+.app-shell .luma-mini-spectrum-half { display: flex; width: 100%; min-width: 0; min-height: 0; align-items: flex-end; gap: inherit; }
+.app-shell .luma-mini-spectrum-half.bottom { align-items: flex-start; }
+.app-shell .luma-mini-spectrum-half i { height: var(--band-height); transform-origin: bottom; }
+.app-shell .luma-mini-spectrum-half.bottom i { transform-origin: top; }
+.app-shell .luma-mini-spectrum[data-reactive="true"] i { animation: none !important; opacity: 1; transition: transform 50ms linear; }
+.app-shell .luma-mini-spectrum[data-reactive="true"] .luma-mini-spectrum-half i { height: 100%; transform: scaleY(var(--band-level)); transform-origin: bottom center; }
+.app-shell .luma-mini-spectrum[data-reactive="true"] .luma-mini-spectrum-half.bottom i { transform-origin: top center; }
+.app-shell .luma-mini-spectrum[data-reactive="true"].mode-spectrum:not(.is-mirrored) i { transition: transform 50ms linear; }
+@keyframes luma-mini-band { from { transform: scaleY(.32); opacity: .64; } to { transform: scaleY(1); opacity: 1; } }
+@keyframes luma-mini-horizon { from { transform: scaleX(.28); opacity: .64; } to { transform: scaleX(1); opacity: 1; } }
+
+.app-shell .now-playing-track-data { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: -10px; color: var(--luma-muted); font-family: var(--luma-font-mono); font-size: .65rem; font-variant-numeric: tabular-nums; }
+.app-shell .now-playing-track-data > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-shell .now-playing-track-data .luma-haptic-button { min-height: 30px; flex: 0 0 auto; padding: 0 10px; border: 1px solid var(--luma-border); border-radius: 8px; color: var(--luma-lime); background: var(--luma-surface-hover); font-family: var(--luma-font-ui); font-size: .66rem; font-weight: 700; }
+.app-shell .now-playing-sequence-current-row { margin: 2px 0 8px; padding-bottom: 8px; border-bottom: 1px solid var(--luma-border); }
+.app-shell .now-playing-sequence-current-track { grid-template-columns: 24px 44px minmax(0, 1fr) 18px; min-height: 62px; background: var(--luma-surface-hover); }
+.app-shell .now-playing-sequence-row { min-width: 0; }
+.app-shell .now-playing-sequence-row .now-playing-sequence-track { min-width: 0; grid-template-columns: 24px 44px minmax(0, 1fr) 16px; }
+.app-shell .now-playing-sequence-row .now-playing-track-copy { overflow: hidden; }
+.app-shell .now-playing-sequence-drag,
+.app-shell .now-playing-sequence-menu { display: grid; width: 30px; height: 34px; flex: 0 0 30px; place-items: center; padding: 0; border: 0; border-radius: 7px; color: var(--luma-muted); background: transparent; }
+.app-shell .now-playing-sequence-drag { cursor: grab; touch-action: none; }
+.app-shell .now-playing-sequence-drag:active { cursor: grabbing; }
+.app-shell .now-playing-sequence-drag:disabled { opacity: .35; cursor: default; }
+.app-shell .now-playing-sequence-drag:hover:not(:disabled),
+.app-shell .now-playing-sequence-menu:hover,
+.app-shell .now-playing-sequence-menu[aria-expanded="true"] { color: var(--luma-ink); background: var(--luma-surface-hover); }
+.app-shell .now-playing-sequence-row.is-dragging { opacity: .55; }
+.now-playing-sequence-menu-content { min-width: 190px; border: 1px solid var(--luma-border); border-radius: 8px; background: var(--luma-surface); color: var(--luma-ink); box-shadow: 0 8px 24px rgb(0 0 0 / 24%); }
+.now-playing-sequence-menu-content [data-slot="dropdown-menu-item"] { min-height: 34px; border-radius: 5px; color: var(--luma-ink); font-size: .75rem; }
+.now-playing-sequence-menu-content [data-slot="dropdown-menu-item"]:focus { color: var(--luma-ink); background: var(--luma-surface-hover); }
+.now-playing-sequence-menu-content [data-slot="dropdown-menu-item"]:disabled { color: var(--luma-muted); opacity: .45; }
+.now-playing-sequence-menu-content [data-slot="dropdown-menu-separator"] { background: var(--luma-border); }
+.sequence-playing-indicator { display: inline-flex; width: 15px; height: 14px; align-items: flex-end; justify-content: center; gap: 2px; color: var(--luma-ink); }
+.sequence-playing-indicator i { width: 2px; height: 100%; border-radius: 2px; background: currentColor; transform: scaleY(.35); transform-origin: bottom center; animation: sequence-playing-level 620ms ease-in-out infinite alternate; }
+.sequence-playing-indicator i:nth-child(2) { animation-delay: -380ms; }
+.sequence-playing-indicator i:nth-child(3) { animation-delay: -180ms; }
+.sequence-playing-indicator i:nth-child(4) { animation-delay: -470ms; }
+@keyframes sequence-playing-level { from { transform: scaleY(.24); } to { transform: scaleY(1); } }
+.app-shell .now-playing-lyric-content,
+.luma-frequency-dialog .luma-visualizer-lyric-line { position: relative; display: inline-block; max-width: 100%; padding-top: 7px; }
+.app-shell .luma-lyric-traveler,
+.luma-frequency-dialog .luma-lyric-traveler { position: absolute; z-index: 1; top: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--luma-lime); box-shadow: 0 0 0 2px var(--luma-canvas); transform: translateX(-50%); transition: left 220ms linear; pointer-events: none; }
+.luma-frequency-dialog .luma-visualizer-lyric { margin: 0; text-align: center; }
+.luma-frequency-dialog .luma-visualizer-lyric-line { padding-top: 10px; }
+.luma-frequency-dialog .luma-lyric-traveler { top: 0; }
+.luma-frequency-dialog .luma-visualizer-lyric-line { color: #fff; text-shadow: 0 0 18px color-mix(in srgb, var(--luma-lime) 22%, transparent); }
+.luma-frequency-dialog .luma-lyric-traveler { width: 9px; height: 9px; background: #fff; box-shadow: 0 0 0 2px var(--luma-canvas), 0 0 12px var(--luma-lime); transition: left 160ms linear; }
+.luma-frequency-dialog[data-playing="true"] .luma-lyric-traveler { animation: luma-lyric-beacon 1.2s ease-in-out infinite alternate; }
+@keyframes luma-lyric-beacon { from { transform: translateX(-50%) scale(.82); } to { transform: translateX(-50%) scale(1.16); } }
+.luma-frequency-dialog[data-reactive="true"] .luma-frequency-band-column > span,
+.luma-frequency-dialog[data-reactive="true"] .luma-horizon-column > span { animation: none !important; transition: transform 65ms linear; }
+.luma-frequency-dialog[data-reactive="true"] .luma-horizon-column > span { transform-origin: bottom center; }
+.luma-frequency-dialog[data-reactive="true"] .luma-horizon-row.bottom .luma-horizon-column > span { transform-origin: top center; }
+.luma-frequency-dialog[data-reactive="true"] .luma-orbital-bars i { transition: transform 70ms linear; }
+@media (pointer: coarse) {
+  .app-shell .now-playing-sequence-drag { display: grid; min-width: 40px; min-height: 44px; touch-action: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sequence-playing-indicator i { animation: none; transform: scaleY(.65); }
+  .app-shell .luma-lyric-traveler,
+  .luma-frequency-dialog .luma-lyric-traveler { transition: none; }
+}
+.app-shell .listener-profile-frequency { min-width: 0; padding: 18px; border: 1px solid var(--luma-border); border-radius: 8px; background: var(--luma-surface); }
+.app-shell .listener-profile-frequency-total { color: var(--luma-muted); font-family: var(--luma-font-mono); font-size: .63rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.app-shell .listener-profile-frequency-list { display: grid; gap: 15px; margin-top: 18px; }
+.app-shell .listener-profile-frequency-row { display: grid; grid-template-columns: minmax(0, 1fr) 42px; align-items: center; gap: 7px 12px; }
+.app-shell .listener-profile-frequency-label { display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 10px; }
+.app-shell .listener-profile-frequency-label strong { overflow: hidden; color: var(--luma-ink); font-size: .74rem; text-overflow: ellipsis; white-space: nowrap; }
+.app-shell .listener-profile-frequency-label small { flex: 0 0 auto; color: var(--luma-muted); font-size: .62rem; }
+.app-shell .listener-profile-frequency-track { height: 6px; overflow: hidden; border-radius: 999px; background: var(--luma-surface-hover); }
+.app-shell .listener-profile-frequency-track > div { height: 100%; border-radius: inherit; background: var(--frequency-color, var(--luma-lime)); }
+.app-shell .listener-profile-frequency-percent { grid-column: 2; grid-row: 1 / span 2; color: var(--luma-muted); font-family: var(--luma-font-mono); font-size: .63rem; font-variant-numeric: tabular-nums; text-align: right; }
+.app-shell .listener-profile-frequency-empty { margin: 18px 0 0; color: var(--luma-muted); font-size: .74rem; line-height: 1.55; }
+.app-shell .luma-haptic-button { -webkit-tap-highlight-color: transparent; }
+.app-shell .luma-haptic-button:focus-visible { outline: 2px solid var(--luma-lime); outline-offset: 3px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell .listener-profile-hero-actions > button,
+  .app-shell .listener-profile-mascot-grid button,
+  .app-shell .listener-profile-stat-grid button,
+  .app-shell .listener-profile-listeners > button,
+  .app-shell .listener-profile-family-actions button { transition: none; }
+  .app-shell .listener-profile-hero-actions > button:active,
+  .app-shell .listener-profile-mascot-grid button:active,
+  .app-shell .listener-profile-stat-grid button:active,
+  .app-shell .listener-profile-listeners > button:active,
+  .app-shell .listener-profile-family-actions button:active { transform: none; }
+}
+
+@media (max-width: 767px) {
+  .app-shell .listener-profile-frequency { padding: 14px; }
+  .app-shell .listener-profile-frequency-label { align-items: flex-start; flex-direction: column; gap: 3px; }
+  .app-shell .now-playing-track-data { align-items: flex-start; flex-direction: column; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-shell .brand-mark .luma-eq-bar,
+  .app-shell .luma-mini-spectrum i,
+  .app-shell .now-playing-orbit i,
+  .luma-frequency-dialog .luma-orbital-bars i,
+  .luma-frequency-dialog .luma-orbital-bars i > span,
+  .luma-frequency-dialog::before,
+  .luma-frequency-dialog .luma-frequency-band-column > span,
+  .luma-frequency-dialog .luma-horizon-column > span,
+  .luma-frequency-dialog .luma-lyric-traveler { animation: none !important; }
+}
+
+/* Guard layout dimensions at the flex boundaries: the transport must remain in view. */
+.app-shell { display: flex; width: 100vw; height: 100dvh; min-height: 0; flex-direction: column; overflow: hidden; }
+.app-shell > .app-workspace { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.app-shell .content { min-width: 0; min-height: 0; overflow: hidden; }
+.app-shell .scroll-area { min-width: 0; min-height: 0; flex: 1 1 auto; overflow-y: auto; }
+.app-shell .player { position: relative; z-index: 20; box-sizing: border-box; flex: 0 0 80px; height: 80px; min-height: 80px; }
+@media (max-width: 767px) { .app-shell .player { flex-basis: 72px; height: 72px; min-height: 72px; } }
+
+/* Radio art is fixed-size so legacy image rules cannot push station text aside. */
+.app-shell .radio-card {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 16px;
+  overflow: hidden;
+  padding: 14px;
+  border: 1px solid var(--luma-border);
+  border-radius: 12px;
+  color: var(--luma-ink);
+  background: var(--luma-surface);
+  text-align: left;
+}
+.app-shell .radio-art {
+  position: relative;
+  display: block;
+  width: 96px;
+  height: 96px;
+  flex: 0 0 96px;
+  overflow: hidden;
+  border-radius: 9px;
+}
+.app-shell .radio-art-image { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: hidden; border-radius: inherit; }
+.app-shell .radio-card .radio-art-image > img,
+.app-shell .radio-card .radio-art-image > .luma-youtube-cover-frame,
+.app-shell .radio-card .radio-art-image .luma-album-art-fallback { display: block; width: 100%; height: 100%; border-radius: inherit; object-fit: cover; }
+.app-shell .radio-card .radio-art > svg { position: absolute; right: 7px; bottom: 7px; z-index: 2; width: 30px; height: 30px; padding: 7px; border: 1px solid var(--luma-border); border-radius: 50%; color: var(--luma-ink); background: color-mix(in srgb, var(--luma-canvas) 86%, transparent); }
+.app-shell .radio-card-copy { display: grid; min-width: 0; flex: 1 1 auto; gap: 5px; }
+.app-shell .radio-card-copy small { color: var(--luma-muted); font-size: .62rem; font-weight: 700; letter-spacing: .11em; }
+.app-shell .radio-card-copy strong,
+.app-shell .radio-card-copy em { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-shell .radio-card-copy strong { color: var(--luma-ink); font-size: .88rem; font-weight: 700; }
+.app-shell .radio-card-copy em { color: var(--luma-muted); font-size: .72rem; font-style: normal; }
+@media (max-width: 420px) { .app-shell .radio-art { width: 76px; height: 76px; flex-basis: 76px; } }
+
+/* Live Mix cards have their own layout instead of relying on utility CSS in the legacy view. */
+.app-shell .live-mix-results {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  margin-top: 2px;
+}
+.app-shell .live-mix-track {
+  display: flex;
+  min-width: 0;
+  min-height: 72px;
+  align-items: center;
+  gap: 12px;
+  overflow: hidden;
+  padding: 10px;
+  border: 1px solid var(--luma-border);
+  border-radius: 12px;
+  color: var(--luma-ink);
+  background: var(--luma-canvas);
+  text-align: left;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+.app-shell .live-mix-track:hover { border-color: color-mix(in srgb, var(--luma-lime) 50%, var(--luma-border)); background: var(--luma-surface-hover); }
+.app-shell .live-mix-track-art { display: block; width: 48px; height: 48px; flex: 0 0 48px; overflow: hidden; border-radius: 8px; }
+.app-shell .live-mix-track-art > *,
+.app-shell .live-mix-track-art img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.app-shell .live-mix-track-copy { display: grid; min-width: 0; flex: 1 1 auto; gap: 4px; }
+.app-shell .live-mix-track-copy strong,
+.app-shell .live-mix-track-copy small { overflow-wrap: anywhere; }
+.app-shell .live-mix-track-copy strong { color: var(--luma-ink); font-size: .76rem; font-weight: 700; }
+.app-shell .live-mix-track-copy small { color: var(--luma-muted); font-size: .67rem; }
+.app-shell .live-mix-track-tempo { display: grid; flex: 0 0 auto; justify-items: end; gap: 4px; font-family: var(--luma-font-mono); font-variant-numeric: tabular-nums; text-align: right; }
+.app-shell .live-mix-track-tempo strong { padding: 4px 6px; border: 1px solid var(--luma-border); border-radius: 6px; color: var(--luma-lime); background: var(--luma-surface); font-size: .63rem; white-space: nowrap; }
+.app-shell .live-mix-track-tempo small { color: var(--luma-muted); font-size: .58rem; white-space: nowrap; }
+@media (max-width: 480px) {
+  .app-shell .live-mix-track { gap: 8px; padding: 8px; }
+  .app-shell .live-mix-track-art { width: 42px; height: 42px; flex-basis: 42px; }
+  .app-shell .live-mix-track-tempo strong { padding-inline: 4px; font-size: .57rem; }
+  .app-shell .live-mix-track-tempo small { font-size: .54rem; }
+}
+
+/* One profile avatar per card; the initials are supplied by ListenerAvatar fallback. */
+.app-shell .sidebar-profile-art { display: grid; place-items: center; overflow: hidden; }
+.app-shell .sidebar-profile-art > .listener-avatar { width: 36px !important; height: 36px !important; flex: 0 0 36px; border-radius: 10px; }
+.app-shell .sidebar-profile-art > i { display: none; }
+.profile-dialog-redesigned .profile-identity-art { display: grid; place-items: center; overflow: hidden; }
+.profile-dialog-redesigned .profile-identity-art > .listener-avatar {
+  position: relative;
+  inset: auto;
+  display: grid;
+  width: 100% !important;
+  height: 100% !important;
+  border: 0;
+  border-radius: inherit;
+}
+.app-shell .listener-profile-avatar > .listener-avatar { width: 38px !important; height: 38px !important; border: 0; }
+.luma-settings-dialog .settings-data-copy { min-width: 0; word-break: normal; overflow-wrap: break-word; hyphens: none; }
+.luma-settings-dialog .break-all { word-break: normal; overflow-wrap: anywhere; }
+.luma-settings-dialog[data-slot="dialog-content"] {
+  width: min(calc(100% - 32px), 440px);
+  max-height: min(720px, calc(100dvh - 32px));
+  grid-template-columns: minmax(0, 1fr);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.luma-settings-dialog[data-state="open"] { animation: luma-settings-in 150ms ease-out both; }
+.luma-settings-dialog[data-state="closed"] { animation: luma-settings-in 100ms ease-in both reverse; }
+.luma-settings-dialog .maintenance-message-input { width: 100%; min-width: 0; }
+@keyframes luma-settings-in { from { opacity: 0; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .luma-settings-dialog[data-state] { animation-duration: 1ms; }
+}
+
+/* Keep the controls consistent where the previous player stylesheet still wins. */
+.app-shell .player .timeline [data-slot="slider-range"] { background: var(--luma-lime); }
+.app-shell .player .now-playing > button.player-icon-button.active,
+.app-shell .player .now-playing > button.player-icon-button.liked {
+  border-color: var(--luma-border);
+  color: var(--luma-ink) !important;
+  background: var(--luma-surface-hover);
+  box-shadow: none;
+}
+.app-shell .player .queue-pill b,
+.app-shell .player .player-icon-button.queue-open-short i {
+  color: var(--luma-ink);
+  background: var(--luma-surface-hover);
+}
+.app-shell .now-playing-details { display: grid; gap: 14px; }
+.app-shell .now-playing-details > * { margin-block: 0; }
+.app-shell .now-playing-details .now-playing-track-data { margin-top: 0; }
+.app-shell .now-playing-details .now-playing-play { box-shadow: none; }
+.app-shell .now-playing-lyric-lines button.active { transform: none; }
+.app-shell .card-meta { min-width: 0; }
+.app-shell .card-meta :is(h3, p) { white-space: normal; overflow-wrap: anywhere; line-height: 1.35; }
+.app-shell .card-meta p { color: var(--luma-muted); }
+.app-shell .card-meta .recommendation-reason { white-space: normal; overflow-wrap: anywhere; }
+
+.luma-frequency-dialog[data-theme="light"][data-slot="dialog-content"] {
+  color: var(--luma-ink);
+  background: var(--luma-canvas) !important;
+}
+.luma-frequency-dialog[data-theme] :is(.luma-frequency-header span, .luma-frequency-track-copy p, .luma-frequency-track-copy blockquote, .luma-frequency-timeline .playback-times, .luma-frequency-volume) { color: var(--luma-muted); }
+.luma-frequency-dialog[data-theme] :is(.luma-frequency-header > button, .luma-frequency-controls > button:not(.main-play), .luma-visualizer-gains button, .luma-visualizer-modes button:not(.active)) { color: var(--luma-ink); }
+.luma-frequency-dialog[data-theme="light"] :is(.luma-frequency-header > button, .luma-frequency-controls .luma-frequency-match, .luma-visualizer-modes, .luma-visualizer-gains) {
+  border-color: var(--luma-border);
+  background: var(--luma-surface);
+}
+.luma-frequency-dialog[data-theme="light"] :is(.luma-frequency-controls > button:not(.main-play):hover, .luma-visualizer-gains button.active) { background: var(--luma-surface-hover); }
+.luma-frequency-dialog .luma-frequency-controls .lyrics-follow:disabled { opacity: .48; }
+.luma-frequency-dialog .luma-frequency-volume svg { flex: 0 0 auto; }
+
+.queue-sheet[data-theme] .queue-row:is(:hover, :focus-within),
+.queue-sheet[data-theme] .autoplay-row:is(:hover, :focus-within) {
+  background: var(--luma-surface-hover);
+}
+.queue-sheet[data-theme] :is(.queue-current strong, .queue-track strong, .autoplay-track strong) { color: var(--luma-ink); }
+.queue-sheet[data-theme] :is(.queue-current small, .queue-track small, .autoplay-track small) { color: var(--luma-muted); }
+.queue-sheet[data-theme] :is(.queue-track, .autoplay-track) { text-align: start; }
+.queue-sheet[data-theme] .autoplay-track > span { align-items: flex-start; }
+.queue-sheet[data-theme] :is(.queue-track, .autoplay-track) :is(strong, small) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.queue-sheet[data-theme] .queue-current > :is(img, .luma-youtube-cover-frame),
+.queue-sheet[data-theme] :is(.queue-track, .autoplay-track) > :is(img, .luma-youtube-cover-frame) { overflow: hidden; border-radius: 6px; }
+.app-shell .browse-command-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.app-shell .home-focus,
+.app-shell .home-focus-copy,
+.app-shell .home-focus-progress,
+.app-shell .taste-summary { min-width: 0; }
+
+/* Keep Now Playing bars tall enough to read as a waveform at both sizes. */
+.app-shell .now-playing-spectrum.mode-spectrum { height: 56px; min-height: 56px; align-items: stretch; }
+.app-shell .now-playing-spectrum.mode-horizon { height: 64px; min-height: 64px; align-items: stretch; }
+.app-shell .now-playing-spectrum.mode-spectrum > .luma-mini-spectrum { display: flex; width: 100%; height: 100%; align-items: flex-end; }
+.app-shell .now-playing-spectrum.mode-spectrum > .luma-mini-spectrum i { height: var(--band-height) !important; min-height: 18%; transform: scaleY(.92); transform-origin: bottom center; }
+.app-shell .now-playing-spectrum.mode-horizon > .luma-mini-spectrum.is-mirrored { display: grid; width: 100%; height: 100%; grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); justify-content: stretch; gap: 2px; align-items: stretch; }
+.app-shell .now-playing-spectrum .luma-mini-spectrum-half { display: flex; min-width: 0; min-height: 0; align-items: flex-end; gap: 3px; }
+.app-shell .now-playing-spectrum .luma-mini-spectrum-half.bottom { align-items: flex-start; }
+.app-shell .now-playing-spectrum .luma-mini-spectrum-half > .luma-mini-spectrum-bar { display: flex; width: auto; min-width: 0; height: 100%; flex: 1 1 0; }
+.app-shell .now-playing-spectrum .luma-mini-spectrum-half i { width: auto; height: var(--band-height) !important; min-height: 18%; flex: 1 1 0; border-radius: 3px; transform: scaleY(.94); transform-origin: bottom center; }
+.app-shell .now-playing-spectrum .luma-mini-spectrum-half.bottom i { transform-origin: top center; }
+.app-shell .now-playing-spectrum .luma-mini-spectrum.is-mirrored[data-playing="true"] i { animation-name: luma-mini-band; }
+
+/* The splash bars have explicit distinct sizes instead of relying on child positions. */
+.luma-splash-mark .luma-splash-bar { width: 6px; flex: 0 0 6px; background: var(--luma-startup-accent, var(--luma-lime)); }
+.luma-splash-mark .luma-splash-bar:nth-of-type(1) { height: 20px; }
+.luma-splash-mark .luma-splash-bar:nth-of-type(2) { height: 32px; }
+.luma-splash-mark .luma-splash-bar:nth-of-type(3) { height: 24px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .luma-frequency-dialog .luma-horizon-column > span,
+  .app-shell .now-playing-spectrum .luma-mini-spectrum-half i { animation: none !important; }
+}
+
+/* Responsive playback polish: keep the radial rings anchored to their covers. */
+.app-shell .home-focus .hero-art-stage.is-radial {
+  width: 112px;
+  height: 112px;
+  flex: 0 0 112px;
+}
+.app-shell .home-focus .hero-art-stage.is-radial .luma-orbital-bars { inset: 0; }
+.app-shell .home-focus .hero-art-stage.is-radial .luma-orbital-bars i {
+  width: 3px;
+  height: var(--spoke-height, 7px);
+  overflow: visible;
+  border-radius: 999px;
+  background: transparent;
+  transform: translate(-50%, -100%) rotate(var(--bar-angle)) translateY(-40px) scaleY(var(--band-level, .18));
+  transform-origin: center bottom;
+  transition: transform 140ms ease-out;
+}
+.app-shell .home-focus .hero-art-stage.is-radial .luma-orbital-bars i > span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+}
+.app-shell .home-focus .hero-art-stage.is-radial .luma-orbital-bars i > .luma-eq-bar { will-change: transform; }
+@media (min-width: 640px) {
+  .app-shell .home-focus .hero-art-stage.is-radial { width: 128px; height: 128px; flex-basis: 128px; }
+}
+
+.app-shell .now-playing-cover-stage.is-radial {
+  width: min(100%, 200px);
+  height: auto;
+  aspect-ratio: 1;
+  overflow: visible;
+}
+.app-shell .now-playing-cover-stage.is-radial .now-playing-cover {
+  width: 144px;
+  height: 144px;
+  aspect-ratio: 1;
+  border: 1px solid color-mix(in srgb, var(--luma-lime) 62%, transparent);
+  border-radius: 50%;
+  box-shadow: 0 0 16px var(--luma-lime-glow);
+}
+.app-shell .now-playing-orbit i {
+  width: 4px;
+  height: var(--spoke-height, 10px);
+  border-radius: 999px;
+  background: var(--band-color, var(--luma-lime));
+  transform: translate(-50%, -100%) rotate(var(--bar-angle)) translateY(-76px) scaleY(var(--band-level, .18));
+  transform-origin: center bottom;
+  transition: transform 140ms ease-out;
+}
+.app-shell .now-playing-orbit i > span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--band-color, var(--luma-lime));
+}
+.app-shell .now-playing-progress-spectrum {
+  display: flex;
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  overflow: hidden;
+}
+.app-shell .now-playing-progress-spectrum i {
+  width: auto;
+  max-width: 8px;
+  height: var(--bar-level);
+  flex: 1 1 0;
+  border-radius: 3px;
+  background: var(--band-color, var(--luma-lime));
+  transform-origin: bottom center;
+}
+.app-shell .now-playing-progress-spectrum i.luma-eq-bar { will-change: transform; }
+
+/* Horizon uses both halves of a full-width waveform canvas. */
+.app-shell .now-playing-spectrum.mode-horizon {
+  box-sizing: border-box;
+  width: 100%;
+  height: 80px;
+  min-height: 80px;
+  align-items: stretch;
+  padding: 8px 12px;
+  overflow: hidden;
+  border: 1px solid var(--luma-border);
+  border-radius: 8px;
+  background: var(--luma-canvas);
+}
+.app-shell .now-playing-spectrum.mode-horizon > .luma-mini-spectrum.is-mirrored { flex: 1 1 auto; }
+.app-shell .now-playing-spectrum.mode-horizon .luma-mini-spectrum-half { gap: 4px; }
+@media (min-width: 640px) {
+  .app-shell .now-playing-spectrum.mode-horizon { height: 96px; min-height: 96px; }
+}
+
+/* The scroll container stays local to the sequence; similar tracks are added in batches. */
+.app-shell .now-playing-track-list { height: var(--now-playing-scroll-height); min-height: 0; max-height: var(--now-playing-scroll-height); flex: 0 0 var(--now-playing-scroll-height); overflow-y: auto; overscroll-behavior: contain; }
+.app-shell .now-playing-sequence-actions {
+  align-items: center;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--luma-border);
+}
+.app-shell .now-playing-sequence-actions button {
+  min-height: 32px;
+  height: 32px;
+  border-radius: 6px;
+}
+.app-shell .now-playing-sequence-row.is-similar { align-items: center; }
+.app-shell .now-playing-sequence-row.is-similar .now-playing-sequence-track { min-height: 60px; }
+.app-shell .now-playing-similar-more {
+  display: block;
+  width: 100%;
+  min-height: 34px;
+  margin-top: 5px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--luma-muted);
+  background: transparent;
+  font-size: .68rem;
+  text-align: center;
+}
+.app-shell .now-playing-similar-more:hover:not(:disabled) { color: var(--luma-ink); background: var(--luma-surface-hover); }
+.app-shell .now-playing-similar-more:disabled { cursor: wait; opacity: .72; }
+
+/* Keep all album recommendations reachable without a sideways-only carousel. */
+.app-shell .now-playing-album-grid {
+  grid-auto-flow: row;
+  grid-auto-columns: auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  overflow: visible;
+  padding: 14px;
+}
+.app-shell .now-playing-album-grid button { min-width: 0; scroll-snap-align: unset; }
+.app-shell .now-playing-album-grid button > span { width: 100%; aspect-ratio: 1; }
+.app-shell .now-playing-album-grid button > span > :is(img, .luma-youtube-cover-frame) { display: block; width: 100%; height: 100%; object-fit: cover; }
+.app-shell .now-playing-albums-more {
+  display: block;
+  min-height: 32px;
+  margin: 0 auto 14px;
+  padding: 0 12px;
+  border: 1px solid var(--luma-border);
+  border-radius: 6px;
+  color: var(--luma-muted);
+  background: transparent;
+  font-size: .7rem;
+}
+.app-shell .now-playing-albums-more:hover { color: var(--luma-ink); background: var(--luma-surface-hover); }
+@media (min-width: 640px) {
+  .app-shell .now-playing-album-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+}
+@media (min-width: 768px) {
+  .app-shell .now-playing-album-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (min-width: 1024px) {
+  .app-shell .now-playing-album-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
+}
+
+/* Lyrics controls and timed lines remain visibly interactive in both themes. */
+.app-shell .now-playing-lyrics .lyrics-follow {
+  display: inline-flex;
+  min-width: 32px;
+  height: 32px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 1px solid var(--luma-border);
+  border-radius: 6px;
+  color: var(--luma-muted);
+  background: var(--luma-canvas);
+}
+.app-shell .now-playing-lyrics .lyrics-follow:hover:not(:disabled) { color: var(--luma-ink); background: var(--luma-surface-hover); }
+.app-shell .now-playing-lyrics .lyrics-follow:disabled { cursor: not-allowed; opacity: .5; }
+.app-shell .now-playing-lyric-lines button {
+  padding: 4px 8px;
+  border-radius: 6px;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+.app-shell .now-playing-lyric-lines button:hover { color: var(--luma-ink); background: var(--luma-surface-hover); }
+
+/* Fit both controls and timestamps inside the persistent player. */
+.app-shell .player { padding-block: 6px; }
+.app-shell .player .transport { gap: 1px; }
+.app-shell .player .transport-buttons { min-height: 40px; gap: clamp(8px, 1.2vw, 16px); }
+.app-shell .player .transport-buttons .main-play { width: 40px; height: 40px; }
+.app-shell .player .timeline { min-height: 16px; gap: 4px; line-height: 1.2; }
+.app-shell .player .timeline span { font-size: .62rem; line-height: 1.2; }
+@media (max-width: 820px) {
+  .app-shell .player { flex-basis: 80px; height: 80px; min-height: 80px; max-height: 80px; }
+  .app-shell .player .timeline { bottom: 4px; height: 18px; min-height: 18px; }
+  .app-shell .player .timeline > span { font-size: 8px; }
+  .app-shell .player .timeline .playback-progress-slider[data-slot="slider"] { height: 18px; min-height: 18px; }
+}
+
+.luma-frequency-dialog { --luma-radial-offset: -94px; backdrop-filter: none !important; }
+.luma-frequency-dialog .luma-orbital-bars i {
+  width: 5px;
+  transform: translate(-50%, -50%) rotate(var(--bar-angle)) translateY(var(--luma-radial-offset, -94px)) scaleY(var(--band-level, .18));
+  transition: transform 140ms ease-out;
+}
+@media (max-height: 760px) {
+  .luma-frequency-dialog { --luma-radial-offset: max(-94px, -15dvh); }
+}
+
+/* Let lyrics fill the queue card's bounded row, including the sequence footer. */
+.app-shell .now-playing-lyrics { display: flex; min-height: 0; flex-direction: column; }
+.app-shell .now-playing-lyrics-scroll { height: var(--now-playing-scroll-height); min-height: 0; max-height: var(--now-playing-scroll-height); flex: 0 0 var(--now-playing-scroll-height); }
+@media (min-width: 960px) {
+  .app-shell .now-playing-view:not(.lyrics-focus-mode) .now-playing-lyrics-scroll {
+    height: auto;
+    min-height: 0;
+    max-height: none;
+    flex: 1 1 0px;
+  }
+}
+
+.app-shell .now-playing-lyric-lines { width: 100%; align-items: stretch; }
+.app-shell .now-playing-lyric-lines :is(button, p) { width: 100%; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.app-shell .now-playing-lyric-content { position: relative; display: inline-block; max-width: 100%; padding-block: 7px; }
+.app-shell .now-playing-lyric-content[data-current="true"],
+.luma-frequency-dialog .luma-visualizer-lyric-line[data-current="true"] {
+  color: transparent;
+  background-image: linear-gradient(90deg, var(--luma-lime) 0 var(--lyric-progress, 0%), var(--luma-ink) var(--lyric-progress, 0%) 100%);
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  text-shadow: none;
+}
+.app-shell .now-playing-lyric-content:not([data-current="true"]) .luma-lyric-traveler { display: none; }
+.app-shell .now-playing-lyric-content[data-current="true"] .luma-lyric-traveler { display: block; }
+.app-shell .now-playing-lyric-content .luma-lyric-traveler,
+.luma-frequency-dialog .luma-visualizer-lyric-line .luma-lyric-traveler { transition: none; }
+.app-shell .now-playing-lyric-lines button.active { color: var(--luma-ink); background: var(--luma-surface-hover); }
+.app-shell .now-playing-lyrics .luma-lyric-traveler { background: #fff; box-shadow: 0 0 0 2px var(--luma-surface); }
+.app-shell .now-playing-lyrics[data-playing="true"] .luma-lyric-traveler,
+.luma-frequency-dialog[data-playing="true"] .luma-lyric-traveler { animation: luma-lyric-beacon 1.2s ease-in-out infinite alternate; }
+.app-shell .now-playing-view.lyrics-focus-mode .now-playing-lower {
+  width: 100%;
+  max-width: 980px;
+  grid-template-columns: minmax(0, 1fr);
+  margin-inline: auto;
+}
+.app-shell .now-playing-view.lyrics-focus-mode .now-playing-sequence { display: none; }
+.app-shell .now-playing-view.lyrics-focus-mode .now-playing-lyrics-scroll {
+  height: min(62dvh, 680px);
+  min-height: 260px;
+  max-height: 680px;
+  flex: 0 1 auto;
+}
+.app-shell .now-playing-view.lyrics-focus-mode .now-playing-lyric-lines :is(button, p) {
+  font-size: clamp(1.2rem, 1.8vw, 1.55rem);
+  line-height: 1.65;
+}
+.luma-frequency-dialog .luma-visualizer-lyric { width: min(100%, 72ch); margin-inline: auto; overflow: visible; line-height: 1.5; overflow-wrap: anywhere; }
+.luma-frequency-dialog .luma-visualizer-lyric-line { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+/* A pressed lyrics control stays visibly selected in both the page and fullscreen visualizer. */
+.app-shell .now-playing-lyrics .lyrics-follow,
+.luma-frequency-dialog .luma-frequency-controls .lyrics-follow {
+  border-color: var(--luma-border);
+  color: var(--luma-muted);
+  background: transparent;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+.app-shell .now-playing-lyrics .lyrics-follow[aria-pressed="true"],
+.luma-frequency-dialog .luma-frequency-controls .lyrics-follow[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--luma-ink) 38%, var(--luma-border));
+  color: var(--luma-ink);
+  background: var(--luma-surface-hover);
+}
+.app-shell .now-playing-lyrics .lyrics-follow:active:not(:disabled),
+.luma-frequency-dialog .luma-frequency-controls .lyrics-follow:active:not(:disabled) { transform: scale(.96); }
+.app-shell .now-playing-lyrics .lyrics-follow:focus-visible,
+.luma-frequency-dialog .luma-frequency-controls .lyrics-follow:focus-visible { outline: 2px solid var(--luma-ink); outline-offset: 2px; }
+.app-shell .player .now-playing > button.player-icon-button.lyrics-open.active {
+  border-color: var(--luma-border);
+  color: var(--luma-ink) !important;
+  background: var(--luma-surface-hover);
+}
+
+/* Keep the volume icon and slider reachable when desktop scaling narrows the layout. */
+@media (min-width: 768px) and (max-width: 1023px) {
+  .app-shell .player { grid-template-columns: minmax(0, 1.3fr) minmax(0, .9fr) 88px; gap: 8px; padding-inline: 10px; }
+  .app-shell .player .now-playing { gap: 6px; overflow: hidden; }
+  .app-shell .player .now-playing .luma-mini-spectrum { display: none; }
+  .app-shell .player .now-playing > button.player-icon-button { width: 28px; min-width: 28px; height: 34px; flex: 0 0 28px; }
+  .app-shell .player .player-extras { display: flex; width: 88px; max-width: 88px; gap: 7px; }
+  .app-shell .player .player-extras > .service-dot,
+  .app-shell .player .player-extras > button { display: none; }
+  .app-shell .player .player-extras > svg { display: block; flex: 0 0 18px; color: var(--luma-ink); }
+  .app-shell .player .player-extras [data-slot="slider"] { display: flex; min-width: 54px; max-width: 64px; flex: 1 1 54px; }
+  .app-shell .player .player-extras [data-slot="slider-thumb"] { opacity: 1; }
+}
+
+/* Search artwork can be an image or a YouTube thumbnail frame; size both forms alike. */
+.app-shell .entity-card > img.search-entity-art {
+  display: block;
+  width: 48px !important;
+  height: 48px !important;
+  flex: 0 0 48px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+.app-shell .entity-card > .search-entity-art:not(img) {
+  display: block;
+  width: 48px !important;
+  height: 48px !important;
+  min-width: 48px;
+  flex: 0 0 48px;
+  overflow: hidden;
+  border-radius: 6px;
+}
+.app-shell .entity-card > .search-entity-art > img { display: block; width: 100% !important; height: 100% !important; object-fit: cover; }
+.app-shell .entity-card > .entity-copy { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+@media (max-width: 640px) {
+  .app-shell .now-playing-lower { --now-playing-scroll-height: min(260px, 38dvh); }
+  .app-shell .now-playing-lyrics-scroll { height: var(--now-playing-scroll-height); min-height: 0; max-height: var(--now-playing-scroll-height); flex-basis: var(--now-playing-scroll-height); }
+  .app-shell .entity-card > img.search-entity-art { width: 44px !important; height: 44px !important; flex-basis: 44px; }
+  .app-shell .entity-card > .search-entity-art:not(img) { width: 44px !important; height: 44px !important; min-width: 44px; flex-basis: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-shell .now-playing-lyrics[data-playing="true"] .luma-lyric-traveler,
+  .luma-frequency-dialog[data-playing="true"] .luma-lyric-traveler { animation: none; }
+  .app-shell .now-playing-lyrics .lyrics-follow,
+  .luma-frequency-dialog .luma-frequency-controls .lyrics-follow { transition: none; }
+}
+
+/* The generic form field rule has higher specificity than the original flex
+   selectors, so force the avatar options and accent palette back into rows. */
+.luma-profile-form > .luma-profile-avatar-style {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 6px;
+}
+.luma-profile-form > .luma-profile-avatar-style > button {
+  min-width: 76px;
+  flex: 1 1 0;
+}
+.luma-profile-form > .luma-profile-mascot-choices,
+.luma-profile-form > .luma-profile-new-colors {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.luma-profile-form > .luma-profile-mascot-choices { gap: 6px; }
+.luma-profile-form > .luma-profile-new-colors {
+  justify-content: flex-start;
+  gap: 9px;
+}
+.luma-profile-form > .luma-profile-new-colors > button {
+  width: 24px;
+  min-width: 24px;
+  flex: 0 0 24px;
+}
+@media (max-height: 760px) {
+  .luma-profile-screen { justify-content: flex-start; padding-block: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-bottom)); }
+  .luma-profile-main { padding-block: 24px; }
+  .luma-profile-main:has(.luma-profile-form) { padding-block: 16px; }
+}
+
+/* Keep light-mode library controls and dashboard carousels inside their surfaces. */
+.app-shell .radio-collection {
+  min-width: 0;
+  padding: clamp(18px, 2vw, 28px);
+  border: 1px solid var(--luma-border);
+  border-radius: 12px;
+  background: var(--luma-surface);
+}
+.app-shell .radio-collection .section-heading { margin: 0 0 14px; }
+.app-shell .radio-collection .radio-style-row { margin: 0 0 20px; padding: 2px 0 8px; }
+.app-shell .radio-collection .radio-grid { gap: 16px; }
+
+.app-shell:not(.dark-mode) .songs-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  align-items: start;
+  gap: 18px;
+}
+.app-shell:not(.dark-mode) .songs-grid > .album-card {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--luma-border);
+  border-radius: 12px;
+  background: var(--luma-surface);
+}
+.app-shell:not(.dark-mode) .songs-grid .cover-button {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 8px;
+}
+.app-shell:not(.dark-mode) .songs-grid .card-meta {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 11px 2px 1px;
+}
+.app-shell:not(.dark-mode) .songs-grid .card-meta > div:first-child { min-width: 0; }
+.app-shell:not(.dark-mode) .songs-grid .card-meta h3,
+.app-shell:not(.dark-mode) .songs-grid .card-meta p,
+.app-shell:not(.dark-mode) .songs-grid .card-meta .recommendation-reason {
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+.app-shell:not(.dark-mode) .songs-grid .card-actions {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.app-shell:not(.dark-mode) .songs-grid .card-actions button {
+  width: 32px;
+  min-width: 32px;
+  height: 32px;
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 6px;
+}
+.app-shell:not(.dark-mode) .songs-grid .card-actions button:hover,
+.app-shell:not(.dark-mode) .songs-grid .card-actions button:focus-visible {
+  color: var(--luma-ink);
+  background: var(--luma-surface-hover);
+}
+
+/* Mood filters remain a browsable strip; the track detail stays below it. */
+.app-shell .genre-tabs-frame { min-width: 0; gap: 8px; }
+.app-shell .genre-tabs {
+  display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  gap: 10px;
+  padding: 2px 3px 10px;
+  scroll-snap-type: x proximity;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--luma-muted) 35%, transparent) transparent;
+}
+.app-shell .genre-tabs button {
+  min-width: 0;
+  min-height: 60px;
+  flex: 0 0 clamp(150px, 16vw, 196px);
+  scroll-snap-align: start;
+}
+
+/* Give Artist frequency a clear column and keep its carousel packed to the left. */
+@media (min-width: 1024px) {
+  .app-shell .view-stage.browse-view > .browse-discovery-grid {
+    grid-template-columns: minmax(0, 1.12fr) minmax(330px, .88fr);
+    align-items: start;
+  }
+}
+.app-shell .popular-artists {
+  min-width: 0;
+  padding: clamp(16px, 1.6vw, 22px);
+  border: 1px solid var(--luma-border);
+  border-radius: 12px;
+  background: var(--luma-surface);
+}
+.app-shell .popular-artists .carousel-heading {
+  display: grid;
+  justify-items: start;
+  gap: 5px;
+  margin: 0 0 14px;
+}
+.app-shell .popular-artists .carousel-heading > span { color: var(--luma-muted); }
+.app-shell .artist-carousel-frame { min-width: 0; }
+.app-shell .artist-carousel-frame .artist-carousel {
+  width: 100%;
+  min-width: 0;
+  justify-content: flex-start;
+  gap: clamp(12px, 1.2vw, 18px);
+  margin-inline: 0;
+  padding: 8px 58px 16px;
+  scroll-padding-inline: 58px;
+}
+.app-shell .artist-carousel-frame .artist-bubble { flex: 0 0 100px; }
+.app-shell .artist-carousel-frame .artist-bubble img { width: 88px; height: 88px; }
+.app-shell .popular-artists .carousel-footer { gap: 16px; margin-top: 4px; }
+
+@media (max-width: 620px) {
+  .app-shell .radio-collection { padding: 16px; }
+  .app-shell .popular-artists { padding: 16px 12px; }
+  .app-shell .artist-carousel-frame .artist-carousel { padding-inline: 50px; scroll-padding-inline: 50px; }
+  .app-shell .artist-carousel-frame .artist-bubble { flex-basis: 92px; }
+  .app-shell .artist-carousel-frame .artist-bubble img { width: 80px; height: 80px; }
+  .app-shell:not(.dark-mode) .songs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .app-shell:not(.dark-mode) .songs-grid > .album-card { padding: 7px; }
+  .app-shell:not(.dark-mode) .songs-grid .card-actions { justify-content: flex-start; }
+}
+
+/* Reordering remains available for autoplay suggestions, which become queued on drop. */
+.app-shell .now-playing-sequence-row[data-queue-track-id] {
+  position: relative;
+  border-radius: 10px;
+  transition: opacity 140ms ease, background-color 150ms ease, box-shadow 120ms ease;
+}
+.app-shell .now-playing-sequence-row[data-queue-track-id]::before {
+  position: absolute;
+  z-index: 2;
+  right: 8px;
+  left: 8px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--luma-lime);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--luma-lime) 50%, transparent);
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 100ms ease;
+}
+.app-shell .now-playing-sequence-row.is-drop-before::before { top: 0; opacity: 1; }
+.app-shell .now-playing-sequence-row.is-drop-after::before { bottom: 0; opacity: 1; }
+.app-shell .now-playing-sequence-row.is-dragging {
+  z-index: 1;
+  opacity: .58;
+  background: var(--luma-surface-hover);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--luma-lime) 48%, transparent);
+}
+.app-shell .now-playing-sequence-row.is-reordered {
+  background: color-mix(in srgb, var(--luma-lime) 13%, var(--luma-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--luma-lime) 44%, transparent);
+}
+.app-shell .now-playing-sequence-drag {
+  transition: color 120ms ease, background-color 120ms ease, transform 120ms cubic-bezier(.2,.8,.2,1);
+}
+.app-shell .now-playing-sequence-drag:active { transform: scale(.9); }
+
+/* Follow and visualizer choices use the same clear press and selected feedback as Shuffle. */
+.app-shell .now-playing-lyrics .lyrics-follow,
+.luma-frequency-dialog .luma-frequency-controls .lyrics-follow {
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 120ms cubic-bezier(.2,.8,.2,1);
+}
+.app-shell .now-playing-lyrics .lyrics-follow[aria-pressed="true"],
+.luma-frequency-dialog .luma-frequency-controls .lyrics-follow[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--luma-lime) 58%, var(--luma-border));
+  color: var(--luma-lime);
+  background: color-mix(in srgb, var(--luma-lime) 12%, var(--luma-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--luma-lime) 14%, transparent);
+}
+.app-shell .luma-visualizer-modes button,
+.luma-frequency-dialog .luma-visualizer-modes button {
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease, transform 120ms cubic-bezier(.2,.8,.2,1);
+}
+.app-shell .luma-visualizer-modes button.active,
+.luma-frequency-dialog .luma-visualizer-modes button.active {
+  box-shadow: inset 0 0 0 1px var(--luma-border);
+}
+.app-shell .luma-visualizer-modes button:active,
+.luma-frequency-dialog .luma-visualizer-modes button:active,
+.app-shell .player .player-visualizer-cycle:active { transform: scale(.94); }
+.app-shell .player .player-visualizer-cycle {
+  transition: color 140ms ease, background-color 140ms ease, box-shadow 140ms ease, transform 120ms cubic-bezier(.2,.8,.2,1);
+}
+.app-shell .player .player-visualizer-cycle:hover {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--luma-lime) 36%, transparent);
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-shell .now-playing-sequence-row[data-queue-track-id],
+  .app-shell .now-playing-sequence-row[data-queue-track-id]::before,
+  .app-shell .now-playing-sequence-drag,
+  .app-shell .now-playing-lyrics .lyrics-follow,
+  .luma-frequency-dialog .luma-frequency-controls .lyrics-follow,
+  .app-shell .luma-visualizer-modes button,
+  .luma-frequency-dialog .luma-visualizer-modes button,
+  .app-shell .player .player-visualizer-cycle { transition-duration: 0ms; }
+}
+
+/* Mobile & iPhone (390px–767px) native-grade responsive polish. */
+@media (max-width: 767px) {
+  /* 1. Safe-area aware Topbar + no iOS Safari input auto-zoom */
+  .app-shell .topbar {
+    height: calc(56px + env(safe-area-inset-top, 0px));
+    min-height: calc(56px + env(safe-area-inset-top, 0px));
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    padding: env(safe-area-inset-top, 0px) 12px 0;
+  }
+  .app-shell .search-box {
+    height: 38px;
+    padding: 0 10px;
+    border-radius: 6px;
+  }
+  .app-shell input,
+  .app-shell textarea,
+  .app-shell .search-box input {
+    font-size: 16px !important;
+  }
+  .app-shell .top-actions {
+    gap: 6px !important;
+  }
+  .app-shell .topbar-utility {
+    width: 34px;
+    min-width: 34px;
+    height: 34px;
+    padding: 0 !important;
+    justify-content: center;
+    border-radius: 6px;
+  }
+  .app-shell .topbar-utility > span,
+  .app-shell .topbar-utility > i,
+  .app-shell .top-actions .upgrade-button {
+    display: none !important;
+  }
+
+  /* 2. Full-width mobile scroll area without dead bottom space */
+  .app-shell .scroll-area {
+    padding: 16px 16px 28px !important;
+  }
+  .app-shell .view-stage,
+  .app-shell .view-stage.browse-view {
+    gap: 20px;
+  }
+  .app-shell .intro-row h1,
+  .app-shell .browse-view-title {
+    font-size: 1.5rem;
+    line-height: 1.15;
+  }
+
+  /* 3. Browse Command Strip: 2+1 compact grid, zero horizontal clipping */
+  .app-shell .browse-command-strip {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+    overflow: visible !important;
+    margin-block: 0 4px !important;
+  }
+  .app-shell .browse-command-strip > button {
+    flex: initial !important;
+    width: 100% !important;
+    min-height: 48px !important;
+    grid-template-columns: 26px minmax(0, 1fr) 14px !important;
+    gap: 8px !important;
+    padding: 8px 10px !important;
+    border: 1px solid var(--luma-border) !important;
+    border-radius: 8px !important;
+  }
+  .app-shell .browse-command-strip > button:last-child {
+    grid-column: 1 / -1;
+  }
+  .app-shell .browse-command-strip > button small {
+    display: none;
+  }
+  .app-shell .browse-command-strip > button strong {
+    font-size: 0.74rem;
+    line-height: 1.2;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  /* 4. Continue Listening Hero Card: full-width controls & progress on mobile */
+  .app-shell .home-focus {
+    display: grid !important;
+    grid-template-columns: 72px minmax(0, 1fr) !important;
+    align-items: center;
+    gap: 10px 12px !important;
+    min-height: 0 !important;
+    padding: 14px !important;
+    border-radius: 8px !important;
+  }
+  .app-shell .home-focus .hero-art-stage {
+    grid-column: 1;
+    grid-row: 1 / span 3;
+    width: 72px !important;
+    max-width: 72px !important;
+    height: 72px !important;
+    align-self: center;
+  }
+  .app-shell .home-focus .home-focus-copy {
+    display: contents;
+  }
+  .app-shell .home-focus .feature-label {
+    grid-column: 2;
+    margin: 0;
+    font-size: 0.6rem;
+  }
+  .app-shell .home-focus h2 {
+    grid-column: 2;
+    margin: 0;
+    font-size: 1.18rem !important;
+    line-height: 1.18;
+  }
+  .app-shell .home-focus .hero-artist {
+    grid-column: 2;
+    justify-self: start;
+    margin: 0;
+    font-size: 0.8rem;
+  }
+  .app-shell .home-focus .luma-visualizer-modes {
+    grid-column: 1 / -1;
+    width: 100%;
+    margin-top: 2px !important;
+  }
+  .app-shell .home-focus .luma-visualizer-modes button {
+    flex: 1 1 0;
+    padding-inline: 6px;
+    font-size: 0.66rem;
+  }
+  .app-shell .home-focus .hero-actions {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .app-shell .home-focus .hero-actions .hero-play {
+    flex: 1 1 auto;
+    justify-content: center;
+    min-height: 40px;
+  }
+  .app-shell .home-focus .home-focus-copy > div:last-child {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+  .app-shell .home-focus .taste-summary {
+    display: grid !important;
+    grid-column: 1 / -1 !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 6px !important;
+    padding: 10px 0 0 !important;
+    border-left: 0 !important;
+    border-top: 1px solid var(--luma-border) !important;
+  }
+  .app-shell .home-focus .taste-summary button {
+    padding: 6px !important;
+    text-align: left;
+  }
+  .app-shell .home-focus .taste-summary strong {
+    font-size: 0.75rem;
+    line-height: 1.2;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .app-shell .home-focus .taste-summary span {
+    font-size: 0.62rem;
+  }
+
+  /* 5. Clean Mobile Mini-Player (no timestamp/thumb collision) */
+  .app-shell .player {
+    flex: 0 0 62px !important;
+    height: 62px !important;
+    min-height: 62px !important;
+    max-height: 62px !important;
+    grid-template-columns: minmax(0, 1fr) auto !important;
+    align-items: center !important;
+    gap: 8px !important;
+    padding: 4px 12px 0 !important;
+  }
+  .app-shell .player .now-playing {
+    display: flex;
+    align-items: center;
+    gap: 10px !important;
+    min-width: 0;
+  }
+  .app-shell .player .now-playing img,
+  .app-shell .player .now-playing .player-track-open {
+    width: 42px !important;
+    height: 42px !important;
+    flex: 0 0 42px !important;
+    border-radius: 6px;
+  }
+  .app-shell .player .player-track-copy {
+    min-width: 0;
+    gap: 2px;
+  }
+  .app-shell .player .player-track-copy strong {
+    font-size: 0.82rem;
+  }
+  .app-shell .player .player-track-copy span {
+    font-size: 0.7rem;
+  }
+  .app-shell .player .now-playing > button.liked,
+  .app-shell .player .now-playing > button.player-icon-button:first-of-type {
+    display: grid !important;
+    width: 34px;
+    height: 34px;
+    flex: 0 0 34px;
+    place-items: center;
+  }
+  .app-shell .player .transport {
+    width: auto !important;
+    justify-self: end;
+  }
+  .app-shell .player .transport-buttons {
+    min-height: 38px !important;
+    gap: 4px !important;
+  }
+  .app-shell .player .transport-buttons .main-play {
+    width: 38px !important;
+    height: 38px !important;
+  }
+  .app-shell .player .timeline {
+    position: absolute !important;
+    top: 0 !important;
+    bottom: auto !important;
+    left: 0 !important;
+    right: 0 !important;
+    height: 2px !important;
+    min-height: 2px !important;
+    display: block !important;
+    padding: 0 !important;
+    pointer-events: none;
+  }
+  .app-shell .player .timeline > span,
+  .app-shell .player .timeline [data-slot="slider-thumb"] {
+    display: none !important;
+  }
+  .app-shell .player .timeline .playback-progress-slider[data-slot="slider"],
+  .app-shell .player .timeline .playback-progress-slider [data-slot="slider-track"] {
+    height: 2px !important;
+    min-height: 2px !important;
+    border-radius: 0 !important;
+  }
+
+  /* 6. Mobile Bottom Navigation Bar with iPhone Safe Area */
+  .app-shell .mobile-nav {
+    display: grid !important;
+    flex: 0 0 auto !important;
+    height: calc(56px + env(safe-area-inset-bottom, 0px)) !important;
+    min-height: calc(56px + env(safe-area-inset-bottom, 0px)) !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    padding: 4px 6px env(safe-area-inset-bottom, 0px) !important;
+  }
+  .app-shell .mobile-nav button {
+    gap: 3px !important;
+    font-size: 0.64rem !important;
+    font-weight: 600;
+  }
+
+  /* 7. Grids & Track Rows on 390px screens */
+  .app-shell .album-grid:not(.favorites-grid) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  /* 7a. Favorite songs: a single-column list, never a 2-up grid */
+  .app-shell .favorites-grid {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 0 !important;
+  }
+  .app-shell .favorites-grid > .favorite-song-row {
+    grid-template-columns: 44px minmax(0, 1fr) !important;
+    gap: 10px !important;
+    min-height: 60px;
+    padding: 8px 2px !important;
+  }
+  .app-shell .favorites-grid .cover-button {
+    width: 44px !important;
+    height: 44px !important;
+  }
+  .app-shell .favorites-grid .card-meta {
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 6px !important;
+  }
+  .app-shell .favorites-grid .card-meta > div:first-child {
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .app-shell .favorites-grid .card-meta h3 {
+    font-size: 0.84rem;
+    line-height: 1.25;
+  }
+  .app-shell .favorites-grid .recommendation-reason,
+  .app-shell .favorites-grid .favorite-song-duration {
+    display: none !important;
+  }
+  .app-shell .favorites-grid .card-actions {
+    flex: 0 0 auto;
+    display: flex;
+    gap: 0 !important;
+  }
+  .app-shell .favorites-grid .card-actions button {
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+  }
+
+  /* 7b. Songs grid: title gets the full card width, actions sit below it */
+  .app-shell .songs-grid {
+    gap: 18px 10px !important;
+  }
+  .app-shell .songs-grid .card-meta {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 4px !important;
+  }
+  .app-shell .songs-grid .card-meta > div:first-child {
+    min-width: 0;
+  }
+  .app-shell .songs-grid .card-meta h3 {
+    font-size: 0.86rem;
+    line-height: 1.25;
+  }
+  .app-shell .songs-grid .recommendation-reason {
+    display: block;
+    margin-top: 3px;
+    font-size: 0.68rem;
+    font-weight: 500;
+    color: var(--luma-muted);
+  }
+  .app-shell .songs-grid .card-actions {
+    display: flex;
+    justify-content: flex-start !important;
+    gap: 0 !important;
+    margin-left: -8px;
+  }
+  .app-shell .songs-grid .card-actions button {
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+  }
+
+  /* 7c. Hard guard: nothing may widen the page sideways on a phone */
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: clip;
+  }
+  .app-shell,
+  .app-shell .app-workspace,
+  .app-shell .content,
+  .app-shell .scroll-area {
+    max-width: 100vw;
+    overflow-x: clip;
+  }
+  .app-shell .recommendation-reason {
+    color: var(--luma-muted);
+  }
+  .app-shell .rotation-list .track-row {
+    grid-template-columns: 20px 44px minmax(0, 1fr) 36px !important;
+    gap: 8px !important;
+    padding: 6px 4px !important;
+  }
+  .app-shell .rotation-list .track-row > :is(img, .luma-youtube-cover-frame) {
+    width: 44px !important;
+    height: 44px !important;
+  }
+  .app-shell .rotation-list .track-row .track-history,
+  .app-shell .rotation-list .track-row > svg:last-child {
+    display: none !important;
+  }
+  .app-shell .search-suggestions {
+    position: fixed;
+    top: calc(58px + env(safe-area-inset-top, 0px)) !important;
+    left: 10px !important;
+    right: 10px !important;
+    width: auto !important;
+    max-height: calc(100dvh - 180px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important;
+  }
+  .queue-sheet[data-slot="sheet-content"] {
+    width: 100vw !important;
+    max-width: 100vw !important;
+    padding-bottom: max(12px, env(safe-area-inset-bottom, 0px)) !important;
+  }
+  .queue-sheet .queue-row,
+  .queue-sheet .autoplay-row {
+    padding-inline: 6px 4px;
+  }
+
+  /* 8. Now Playing full view at 375px–390px: zero clipping, single-row controls */
+  .app-shell .now-playing-hero {
+    padding: 14px !important;
+    border-radius: 8px !important;
+  }
+  .app-shell .now-playing-view-toolbar {
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 8px !important;
+  }
+  .app-shell .now-playing-view-toolbar > div {
+    width: auto !important;
+    flex-wrap: nowrap !important;
+    justify-content: flex-end !important;
+    gap: 6px !important;
+  }
+  .app-shell .now-playing-view-toolbar .luma-visualizer-modes button {
+    min-height: 32px !important;
+    padding: 5px 8px !important;
+  }
+  .app-shell .now-playing-view-toolbar .luma-visualizer-modes button > span,
+  .app-shell .now-playing-view-toolbar button > span:not(:first-child),
+  .app-shell .now-playing-add-playlist > span {
+    display: none !important;
+  }
+  .app-shell .now-playing-transport {
+    flex-wrap: nowrap !important;
+    justify-content: space-between !important;
+    gap: 5px !important;
+  }
+  .app-shell .now-playing-control,
+  .app-shell .now-playing-add-playlist {
+    width: 38px !important;
+    min-width: 38px !important;
+    height: 38px !important;
+    min-height: 38px !important;
+    padding: 0 !important;
+    flex: 0 0 38px !important;
+  }
+  .app-shell .now-playing-play {
+    width: 50px !important;
+    min-width: 50px !important;
+    height: 50px !important;
+    min-height: 50px !important;
+    flex: 0 0 50px !important;
+  }
+}
+
+/* Search results are compact rows on phones, never the two-up album grid. */
+@media (max-width: 767px) {
+  .app-shell .album-grid.search-grid:not(.favorites-grid) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .app-shell .search-grid > .album-card {
+    width: 100%;
+    min-height: 72px;
+  }
+}

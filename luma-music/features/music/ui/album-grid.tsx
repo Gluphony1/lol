@@ -1,10 +1,11 @@
-import Image from "next/image";
+import { CoverArt } from "@/components/luma/track-artwork";
 
 export type AlbumGridItem = {
   id: string;
   title: string;
   artist: string;
   coverUrl: string;
+  videoId?: string;
   year?: string;
 };
 
@@ -29,14 +30,14 @@ export function AlbumGrid({
 }: AlbumGridProps) {
   return (
     <section className="dashboard-albums w-full space-y-6" aria-labelledby="recommended-albums-heading">
-      <header className="dashboard-albums-heading flex items-baseline justify-between border-b border-zinc-800 pb-3">
-        <h2 id="recommended-albums-heading" className="text-xl font-bold tracking-tight text-white select-none">
+      <header className="dashboard-albums-heading flex items-baseline justify-between border-b border-[var(--luma-border)] pb-3">
+        <h2 id="recommended-albums-heading" className="font-display text-xl font-bold tracking-tight text-[var(--luma-ink)] select-none">
           Recommended albums
         </h2>
         {onViewAll && (
           <button
             type="button"
-            className="dashboard-albums-view-all text-xs font-medium text-zinc-400 transition-colors hover:text-white focus-visible:outline focus-visible:outline-1 focus-visible:outline-zinc-400"
+            className="dashboard-albums-view-all text-xs font-medium text-[var(--luma-muted)] transition-colors hover:text-[var(--luma-ink)] focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--luma-muted)]"
             onClick={onViewAll}
           >
             View all
@@ -59,10 +60,10 @@ export function AlbumGrid({
               >
                 <button
                   type="button"
-                  className={`dashboard-album-trigger group flex w-full min-w-0 flex-col gap-3 rounded-md border p-3 text-left transition-colors duration-150 focus-visible:outline focus-visible:outline-1 focus-visible:outline-zinc-400 ${
+                  className={`dashboard-album-trigger group flex w-full min-w-0 flex-col rounded-md border p-3 text-left transition-colors duration-150 focus-visible:outline focus-visible:outline-1 focus-visible:outline-zinc-400 ${
                     isActive
-                      ? "border-zinc-500 bg-zinc-900/80"
-                      : "border-zinc-800 bg-zinc-900/20 hover:border-zinc-700 hover:bg-zinc-900/60"
+                      ? "border-[var(--luma-lime)] bg-[var(--luma-surface-hover)]"
+                      : "border-[var(--luma-border)] bg-[var(--luma-surface)] hover:border-[var(--luma-muted)] hover:bg-[var(--luma-surface-hover)]"
                   }`}
                   aria-label={`${isActive ? "Now playing" : "Open album"}: ${album.title} by ${album.artist}`}
                   aria-current={isActive ? "true" : undefined}
@@ -70,14 +71,16 @@ export function AlbumGrid({
                   onFocus={() => onAlbumFocus?.(album.id)}
                   onBlur={() => onAlbumBlur?.(album.id)}
                 >
-                  <span className="dashboard-album-art relative block aspect-square w-full overflow-hidden rounded-sm bg-zinc-800">
-                    <Image
-                      src={album.coverUrl}
+                  <span className="dashboard-album-art relative mb-3 block aspect-square w-full overflow-hidden rounded-lg bg-[var(--luma-canvas)]">
+                    <CoverArt
+                      cover={album.coverUrl}
+                      videoId={album.videoId}
                       alt={`${album.title} cover`}
                       width={320}
                       height={320}
                       className="h-full w-full object-cover"
-                      unoptimized
+                      fallbackType="disc"
+                      fallbackLabel={album.title}
                     />
                     {isActive && (
                       <span className="dashboard-album-playing absolute inset-0 flex items-center justify-center bg-black/60 text-white">
@@ -92,13 +95,13 @@ export function AlbumGrid({
                   </span>
 
                   <span className="dashboard-album-copy flex min-w-0 flex-col gap-1">
-                    <span className="dashboard-album-title text-sm font-semibold tracking-tight text-white group-hover:text-zinc-200">
+                    <span className="dashboard-album-title text-sm font-semibold tracking-tight text-[var(--luma-ink)]">
                       {album.title}
                     </span>
-                    <span className="dashboard-album-artist text-xs font-medium text-zinc-400">
+                    <span className="dashboard-album-artist text-xs font-medium text-[var(--luma-muted)]">
                       {album.artist}
                     </span>
-                    {album.year && <span className="dashboard-album-year pt-1 font-mono text-[10px] text-zinc-500">{album.year}</span>}
+                    {album.year && <span className="dashboard-album-year pt-1 font-mono text-[10px] text-[var(--luma-muted)]">{album.year}</span>}
                   </span>
                 </button>
               </article>
@@ -106,7 +109,7 @@ export function AlbumGrid({
           })}
         </div>
       ) : (
-        <p className="dashboard-albums-empty border-t border-zinc-800 pt-5 text-sm text-zinc-400">
+        <p className="dashboard-albums-empty border-t border-[var(--luma-border)] pt-5 text-sm text-[var(--luma-muted)]">
           No albums to show yet. Keep listening and your recommendations will build over time.
         </p>
       )}

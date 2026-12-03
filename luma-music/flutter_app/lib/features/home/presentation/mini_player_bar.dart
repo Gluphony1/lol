@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../../../core/models/track.dart';
 import '../../../core/theme/luma_theme.dart';
+import '../../../core/theme/luma_visual_theme.dart';
 import '../../library/presentation/track_cover.dart';
 
 /// Compact playback controls shared by the phone navigation bar and wide
@@ -22,6 +23,8 @@ class MiniPlayerBar extends StatefulWidget {
     required this.onOpen,
     required this.onToggleLike,
     required this.onTogglePlayback,
+    this.onNext,
+    this.onPrevious,
   });
 
   final Track track;
@@ -33,6 +36,8 @@ class MiniPlayerBar extends StatefulWidget {
   final VoidCallback onOpen;
   final VoidCallback onToggleLike;
   final VoidCallback onTogglePlayback;
+  final VoidCallback? onNext;
+  final VoidCallback? onPrevious;
 
   @override
   State<MiniPlayerBar> createState() => _MiniPlayerBarState();
@@ -123,16 +128,24 @@ class _MiniPlayerBarState extends State<MiniPlayerBar> {
       onVerticalDragUpdate: _onDragUpdate,
       onVerticalDragEnd: _onDragEnd,
       onVerticalDragCancel: _settleDrag,
+      onHorizontalDragEnd: (details) {
+        final velocity = details.primaryVelocity ?? 0;
+        if (velocity < -240 && widget.onNext != null) {
+          unawaited(HapticFeedback.selectionClick());
+          widget.onNext!();
+        } else if (velocity > 240 && widget.onPrevious != null) {
+          unawaited(HapticFeedback.selectionClick());
+          widget.onPrevious!();
+        }
+      },
       child: _positionedCard(
         context,
         Container(
           height: LumaLayout.miniPlayerHeight,
           margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
           clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: LumaColors.surfaceRaised,
-            borderRadius: BorderRadius.circular(LumaRadii.card),
-          ),
+          decoration: LumaVisualTheme.of(context)
+              .cardDecoration(LumaTokens.of(context).playbackAccent),
           child: RepaintBoundary(
             child: Column(
               children: [
@@ -150,7 +163,7 @@ class _MiniPlayerBarState extends State<MiniPlayerBar> {
                         value: progress,
                         minHeight: 2,
                         color: accent,
-                        backgroundColor: LumaColors.surface,
+                        backgroundColor: LumaTokens.of(context).surface,
                       ),
                     );
                   },
@@ -161,7 +174,11 @@ class _MiniPlayerBarState extends State<MiniPlayerBar> {
                       const SizedBox(width: 8),
                       SizedBox.square(
                         dimension: 46,
-                        child: TrackCover(track: widget.track, size: 46),
+                        child: TrackCover(
+                          track: widget.track,
+                          size: 46,
+                          heroTag: 'cover-${widget.track.id}',
+                        ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(

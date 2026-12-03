@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../../../core/models/track.dart';
 import '../../../core/theme/luma_theme.dart';
+import '../../../core/theme/luma_visual_theme.dart';
 import '../../library/presentation/track_cover.dart';
 
 /// A compact, horizontally browsable set of genre entry points.
@@ -11,10 +12,14 @@ class MoodGenreCarousel extends StatelessWidget {
     super.key,
     required this.artworkByGenre,
     required this.onSelected,
+    this.onPlayMix,
+    this.activeGenre,
   });
 
   final Map<String, List<Track>> artworkByGenre;
   final ValueChanged<String> onSelected;
+  final ValueChanged<String>? onPlayMix;
+  final String? activeGenre;
 
   static const genres = <({String name, String detail, IconData icon})>[
     (
@@ -120,55 +125,93 @@ class MoodGenreCarousel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => SizedBox(
-    height: 112,
+    height: 118,
     child: ListView.separated(
       scrollDirection: Axis.horizontal,
       itemCount: genres.length,
       separatorBuilder: (_, _) => const SizedBox(width: 10),
       itemBuilder: (context, index) {
         final genre = genres[index];
+        final isActive = activeGenre == genre.name;
+        final visualTheme = LumaVisualTheme.of(context);
+        final accent = LumaTokens.of(context).playbackAccent;
         return SizedBox(
-          width: 188,
-          child: Material(
-            color: LumaColors.surface,
-            borderRadius: BorderRadius.circular(LumaRadii.card),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: () => onSelected(genre.name),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 10,
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            genre.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            genre.detail,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ],
+          width: 212,
+          child: AnimatedScale(
+            scale: isActive && !MediaQuery.disableAnimationsOf(context)
+                ? 1.015
+                : 1.0,
+            duration: LumaMotion.duration(context, LumaMotion.ui),
+            curve: LumaMotion.enterCurve,
+            child: Material(
+              color: visualTheme.cardSurfaceColor(accent),
+              shape: visualTheme.cardShape(accent, selected: isActive),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                splashFactory: InkSparkle.splashFactory,
+                onTap: () => onSelected(genre.name),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              genre.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleMedium,
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              genre.detail,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                            if (onPlayMix != null) ...[
+                              const SizedBox(height: 6),
+                              GestureDetector(
+                                onTap: () => onPlayMix!(genre.name),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.play_arrow_rounded,
+                                      size: 14,
+                                      color: LumaTokens.of(context)
+                                          .playbackAccent,
+                                    ),
+                                    const SizedBox(width: 2),
+                                    Text(
+                                      'Play mix',
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700,
+                                        color: LumaTokens.of(context)
+                                            .playbackAccent,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(width: 12),
-                    _GenreArtwork(
-                      tracks: artworkByGenre[genre.name] ?? const <Track>[],
-                      fallbackIcon: genre.icon,
-                    ),
-                  ],
+                      const SizedBox(width: 10),
+                      _GenreArtwork(
+                        tracks: artworkByGenre[genre.name] ?? const <Track>[],
+                        fallbackIcon: genre.icon,
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -196,11 +239,12 @@ class _GenreArtwork extends StatelessWidget {
 
     final front = tracks.first;
     final back = tracks.length > 1 ? tracks[1] : null;
+    final visualTheme = LumaVisualTheme.of(context);
     Widget artwork(Track track, double size) => Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(LumaRadii.artwork),
+        borderRadius: BorderRadius.circular(visualTheme.coverRadiusFor(size)),
         boxShadow: [
           BoxShadow(
             color: LumaColors.background.withValues(

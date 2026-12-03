@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/di/providers.dart';
 import '../../../core/models/track.dart';
 import '../../../core/theme/luma_theme.dart';
+import '../../../core/theme/luma_visual_theme.dart';
 
 /// Keeps the current art visible while the next image is resolved and decoded.
 /// This avoids the blank/fallback flash that was visible between tracks.
@@ -18,26 +19,41 @@ class TrackCover extends ConsumerStatefulWidget {
     required this.track,
     required this.size,
     this.radius = 8,
+    this.heroTag,
+    this.offlineUnavailable = false,
   });
 
   final Track track;
   final double size;
   final double radius;
+  final String? heroTag;
+  final bool offlineUnavailable;
 
   @override
   ConsumerState<TrackCover> createState() => _TrackCoverState();
 }
 
 class _TrackCoverState extends ConsumerState<TrackCover> {
-  ImageProvider<Object>? _provider;
+  List<ImageProvider<Object>> _providers = const [];
+  int _providerIndex = 0;
   String? _requestedKey;
   int _requestGeneration = 0;
+  int? _scheduledFailureIndex;
+  Timer? _loadTimeout;
+  String? _albumArtworkRequestKey;
+  DateTime? _lastAlbumArtworkAttemptAt;
 
-  int get _cachePixels =>
-      (widget.size * MediaQuery.devicePixelRatioOf(context)).round();
+  int get _cachePixels {
+    final scaled = (widget.size * MediaQuery.devicePixelRatioOf(context))
+        .round();
+    if (widget.size <= 72) {
+      return math.min(144, math.max(96, scaled));
+    }
+    return scaled;
+  }
 
   String get _sourceKey =>
-      '${widget.track.id}|${widget.track.source}|${widget.track.cover}|${widget.track.uri}|$_cachePixels';
+      '${widget.track.id}|${widget.track.source}|${widget.track.cover}|${widget.track.uri}|$_cachePixels|${widget.offlineUnavailable}';
 
   @override
   void didChangeDependencies() {
@@ -59,28 +75,39 @@ class _TrackCoverState extends ConsumerState<TrackCover> {
   }
 
   Future<void> _resolveArtwork(String key, int generation) async {
-    for (final candidate in await _artworkCandidates()) {
-      if (!mounted || generation != _requestGeneration) return;
-      final sized = ResizeImage.resizeIfNeeded(
-        _cachePixels,
-        _cachePixels,
-        candidate,
-      );
-      if (!await _canDecode(sized)) continue;
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() => _provider = sized);
-      return;
-    }
-
+    final candidates = await _artworkCandidates();
     if (!mounted || generation != _requestGeneration) return;
-    // Synced likes can contain a device-local artwork path from the device
-    // that originally downloaded the track. If that path is stale here, try
-    // the catalog thumbnail before showing the Luma fallback.
-    setState(() => _provider = null);
+    // Keep the previous artwork until this track's sources are ready, then let
+    // Image report decode/network failures so the next source can be tried.
+    setState(() {
+      _providers = candidates
+          .map(
+            (candidate) => ResizeImage(
+              candidate,
+              width: _cachePixels,
+              height: _cachePixels,
+              // Keep the source aspect ratio while bounding its decoded size.
+              policy: ResizeImagePolicy.fit,
+            ),
+          )
+          .toList(growable: false);
+      _providerIndex = 0;
+      _scheduledFailureIndex = null;
+    });
+    _armLoadTimeout(generation, 0);
   }
 
   Future<List<ImageProvider<Object>>> _artworkCandidates() async {
     final candidates = <ImageProvider<Object>>[];
+    if (widget.track.requiresAlbumArtworkResolution) {
+      final cachedAlbumArtwork = await ref
+          .read(offlineLibraryProvider)
+          .cachedAlbumArtworkPath(widget.track.id);
+      if (cachedAlbumArtwork != null) {
+        final file = File(cachedAlbumArtwork);
+        if (await file.exists()) candidates.add(FileImage(file));
+      }
+    }
     final cover = widget.track.cover.trim();
     if (cover.startsWith('data:image/')) {
       final comma = cover.indexOf(',');
@@ -94,92 +121,318 @@ class _TrackCoverState extends ConsumerState<TrackCover> {
     } else if (cover.isNotEmpty) {
       final uri = Uri.tryParse(cover);
       if (uri?.scheme == 'http' || uri?.scheme == 'https') {
-        final preferred = _preferredNetworkCover(uri!);
-        candidates.add(NetworkImage(preferred));
-        if (preferred != cover) candidates.add(NetworkImage(cover));
+        if (!widget.track.usesVideoThumbnailArtwork &&
+            !widget.track.isOffline &&
+            !widget.offlineUnavailable) {
+          candidates.addAll(_higherResolutionCandidates(uri!));
+          // YouTube video thumbnails are never album art. When the catalog
+          // only has a video frame, the resolver supplies release artwork;
+          // otherwise keep the neutral placeholder.
+          candidates.add(NetworkImage(uri.toString()));
+        }
       } else {
         try {
           final path = uri?.scheme == 'file' ? uri!.toFilePath() : cover;
           final file = File(path);
-          if (await file.exists()) candidates.add(FileImage(file));
+          final isCachedVideoFrame =
+              widget.track.isOffline &&
+              widget.track.usesVideoThumbnailArtwork &&
+              cover.toLowerCase().contains('.cover.');
+          if (!isCachedVideoFrame && await file.exists()) {
+            candidates.add(FileImage(file));
+          }
         } catch (_) {
           // Old profile syncs may contain paths from another device.
         }
       }
     }
 
-    if (widget.track.isLocal && widget.track.uri.isNotEmpty) {
+    // Offline rows must not depend on a remote cover. If the cached cover is
+    // missing, recover embedded audio artwork before showing the fallback.
+    final missingOfflineFileCover =
+        widget.track.isOffline &&
+        widget.track.usesVideoThumbnailArtwork &&
+        candidates.isEmpty;
+    if ((widget.track.source == 'device' || missingOfflineFileCover) &&
+        widget.track.uri.isNotEmpty) {
       try {
         final path = await ref
             .read(localAudioRepositoryProvider)
             .artworkFor(widget.track);
         if (path != null && path.isNotEmpty && await File(path).exists()) {
-          candidates.add(FileImage(File(path)));
+          final persistedPath = widget.track.isOffline
+              ? (await ref
+                        .read(offlineLibraryProvider)
+                        .persistEmbeddedArtwork(
+                          track: widget.track,
+                          artworkPath: path,
+                        ))
+                    .cover
+              : path;
+          final artworkFile = File(persistedPath);
+          if (!await artworkFile.exists()) return candidates;
+          final embeddedArtwork = FileImage(artworkFile);
+          if (widget.track.isOffline) {
+            candidates.insert(0, embeddedArtwork);
+          } else {
+            candidates.add(embeddedArtwork);
+          }
         }
       } catch (_) {
         // Reading embedded art is best-effort; it must not block the row.
       }
     }
 
-    if (widget.track.id.length == 11 && !widget.track.isLocal) {
-      final encodedId = Uri.encodeComponent(widget.track.id);
-      candidates.add(
-        NetworkImage('https://i.ytimg.com/vi/$encodedId/hqdefault.jpg'),
-      );
-    }
-    return candidates;
+    return _deduplicateCandidates(candidates);
   }
 
-  Future<bool> _canDecode(ImageProvider<Object> provider) async {
-    Object? loadError;
+  List<ImageProvider<Object>> _higherResolutionCandidates(Uri uri) {
+    final host = uri.host.toLowerCase();
+    if (host.endsWith('googleusercontent.com')) {
+      final upgraded = uri.toString().replaceFirst(
+        RegExp(r'=w\d+-h\d+[^#]*$'),
+        '=w$_cachePixels-h$_cachePixels-l90-rj',
+      );
+      if (upgraded != uri.toString()) return [NetworkImage(upgraded)];
+    }
+
+    return const [];
+  }
+
+  void _scheduleAlbumArtworkResolution(String baseUrl) {
+    final track = widget.track;
+    if (baseUrl.isEmpty ||
+        !track.requiresAlbumArtworkResolution ||
+        track.source == 'device' ||
+        widget.offlineUnavailable) {
+      return;
+    }
+    final requestKey =
+        '$baseUrl|${track.id}|${track.title}|${track.artist}|${track.durationSeconds}';
+    if (_albumArtworkRequestKey == requestKey) return;
+    final lastAttempt = _lastAlbumArtworkAttemptAt;
+    if (lastAttempt != null &&
+        DateTime.now().difference(lastAttempt) < const Duration(minutes: 2)) {
+      return;
+    }
+    _albumArtworkRequestKey = requestKey;
+    _lastAlbumArtworkAttemptAt = DateTime.now();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_resolveAlbumArtwork(track, baseUrl, requestKey));
+      }
+    });
+  }
+
+  Future<void> _resolveAlbumArtwork(
+    Track track,
+    String baseUrl,
+    String requestKey,
+  ) async {
     try {
-      await precacheImage(
-        provider,
-        context,
-        onError: (exception, _) => loadError = exception,
+      final cached = await ref
+          .read(offlineLibraryProvider)
+          .cachedAlbumArtworkPath(track.id);
+      if (cached != null) {
+        await _showResolvedAlbumArtwork(cached, track, requestKey);
+        return;
+      }
+      final artworkUrl = await ref
+          .read(albumArtworkResolverProvider)
+          .resolve(track, baseUrl: baseUrl);
+      if (artworkUrl == null || artworkUrl.isEmpty) {
+        _allowArtworkRetry(requestKey);
+        return;
+      }
+      final cachedPath = await ref
+          .read(offlineLibraryProvider)
+          .cacheResolvedAlbumArtwork(
+            trackId: track.id,
+            artworkUrl: artworkUrl,
+            baseUrl: baseUrl,
+            client: ref.read(httpClientProvider),
+          );
+      await _showResolvedAlbumArtwork(
+        cachedPath ?? artworkUrl,
+        track,
+        requestKey,
       );
-    } catch (error) {
-      loadError = error;
+    } catch (_) {
+      // Keep the currently available artwork. Resolution is best-effort and
+      // must never block scrolling or playback.
+      _allowArtworkRetry(requestKey);
     }
-    return loadError == null;
   }
 
-  String _preferredNetworkCover(Uri uri) {
-    if (uri.host != 'i.ytimg.com') return uri.toString();
-    final videoThumbnail = RegExp(
-      r'/(?:default|mqdefault|hqdefault|sddefault|maxresdefault)\.jpg$',
+  void _allowArtworkRetry(String requestKey) {
+    if (!mounted || _albumArtworkRequestKey != requestKey) return;
+    // Let a later rebuild retry after the short per-widget cooldown. The
+    // shared resolver still coalesces requests and caches negative results.
+    setState(() => _albumArtworkRequestKey = null);
+  }
+
+  Future<void> _showResolvedAlbumArtwork(
+    String pathOrUrl,
+    Track track,
+    String requestKey,
+  ) async {
+    if (!mounted ||
+        _albumArtworkRequestKey != requestKey ||
+        widget.track.id != track.id) {
+      return;
+    }
+    final uri = Uri.tryParse(pathOrUrl);
+    final ImageProvider<Object> provider;
+    if (uri?.scheme == 'http' || uri?.scheme == 'https') {
+      provider = NetworkImage(pathOrUrl);
+    } else {
+      final file = File(uri?.scheme == 'file' ? uri!.toFilePath() : pathOrUrl);
+      if (!await file.exists()) return;
+      provider = FileImage(file);
+    }
+    if (!mounted || _albumArtworkRequestKey != requestKey) return;
+    final resizedProvider = ResizeImage(
+      provider,
+      width: _cachePixels,
+      height: _cachePixels,
+      policy: ResizeImagePolicy.fit,
     );
-    if (!videoThumbnail.hasMatch(uri.path)) return uri.toString();
-    return uri
-        .replace(path: uri.path.replaceFirst(videoThumbnail, '/hq720.jpg'))
-        .toString();
+    setState(() {
+      _providers = [
+        resizedProvider,
+        ..._providers.where((candidate) => candidate != resizedProvider),
+      ];
+      _providerIndex = 0;
+      _scheduledFailureIndex = null;
+    });
+    _armLoadTimeout(_requestGeneration, 0);
+  }
+
+  List<ImageProvider<Object>> _deduplicateCandidates(
+    List<ImageProvider<Object>> candidates,
+  ) {
+    final seen = <String>{};
+    return candidates
+        .where((candidate) {
+          if (candidate is NetworkImage) return seen.add(candidate.url);
+          return true;
+        })
+        .toList(growable: false);
+  }
+
+  void _armLoadTimeout(int generation, int index) {
+    _loadTimeout?.cancel();
+    if (index >= _providers.length || _providers[index] is! ResizeImage) {
+      return;
+    }
+    _loadTimeout = Timer(const Duration(seconds: 8), () {
+      if (mounted && generation == _requestGeneration) {
+        _advanceCandidate(index, timedOut: true);
+      }
+    });
+  }
+
+  void _advanceCandidate(int failedIndex, {bool timedOut = false}) {
+    if (!mounted || failedIndex != _providerIndex) return;
+    _loadTimeout?.cancel();
+    if (_providerIndex + 1 >= _providers.length) {
+      // A timeout is not proof that the only available image is broken. Keep
+      // its ImageStream alive so a slow but valid cover can still arrive.
+      // Actual image errors continue to clear the failed candidate.
+      if (timedOut) return;
+      setState(() {
+        _providers = const [];
+        _providerIndex = 0;
+      });
+      return;
+    }
+    setState(() {
+      _providerIndex++;
+      _scheduledFailureIndex = null;
+    });
+    _armLoadTimeout(_requestGeneration, _providerIndex);
+  }
+
+  Widget _failedImage(int index) {
+    if (_scheduledFailureIndex != index) {
+      _scheduledFailureIndex = index;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _scheduledFailureIndex == index) {
+          _advanceCandidate(index);
+        }
+      });
+    }
+    return _LumaArtworkFallback(
+      offlineUnavailable: widget.offlineUnavailable,
+      size: widget.size,
+      videoThumbnail: widget.track.usesVideoThumbnailArtwork,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(widget.radius),
+    final baseUrl = ref.watch(lumaApiBaseUrlProvider);
+    _scheduleAlbumArtworkResolution(baseUrl);
+    final tokens = LumaTokens.of(context);
+    final coverRadius = LumaVisualTheme.of(context).coverRadiusFor(widget.size);
+    final content = ClipRRect(
+      borderRadius: BorderRadius.circular(coverRadius),
       child: SizedBox.square(
         dimension: widget.size,
         child: ColoredBox(
-          color: LumaColors.surfaceRaised,
+          // Blend the unused square area into the image's own black
+          // letterboxing instead of adding a visible grey frame.
+          color: widget.track.usesVideoThumbnailArtwork
+              ? tokens.canvas
+              : tokens.surfaceRaised,
           child: AnimatedSwitcher(
             duration: LumaMotion.duration(context, LumaMotion.artworkSwap),
             switchInCurve: LumaMotion.enterCurve,
             switchOutCurve: LumaMotion.exitCurve,
-            child: _provider == null
-                ? const _LumaArtworkFallback(key: ValueKey('luma-fallback'))
+            child: _providers.isEmpty
+                ? _LumaArtworkFallback(
+                    key: const ValueKey('luma-fallback'),
+                    offlineUnavailable: widget.offlineUnavailable,
+                    size: widget.size,
+                    videoThumbnail: widget.track.usesVideoThumbnailArtwork,
+                  )
                 : Image(
-                    key: ValueKey(_requestedKey),
-                    image: _provider!,
-                    fit: BoxFit.cover,
+                    key: ValueKey('$_requestedKey|$_providerIndex'),
+                    image: _providers[_providerIndex],
+                    // YouTube video thumbnails and embedded device artwork
+                    // are often landscape or portrait. Filling a square with
+                    // BoxFit.cover crops those sources, making the art look
+                    // cut off in both streaming and on-device lists.
+                    fit: BoxFit.contain,
                     gaplessPlayback: true,
-                    errorBuilder: (_, _, _) => const _LumaArtworkFallback(),
+                    frameBuilder:
+                        (context, child, frame, wasSynchronouslyLoaded) {
+                          if (frame != null || wasSynchronouslyLoaded) {
+                            _loadTimeout?.cancel();
+                          }
+                          return frame == null && !wasSynchronouslyLoaded
+                              ? _LumaArtworkFallback(
+                                  offlineUnavailable: widget.offlineUnavailable,
+                                  size: widget.size,
+                                  videoThumbnail:
+                                      widget.track.usesVideoThumbnailArtwork,
+                                )
+                              : child;
+                        },
+                    errorBuilder: (_, _, _) => _failedImage(_providerIndex),
                   ),
           ),
         ),
       ),
     );
+    if (widget.heroTag == null || widget.heroTag!.isEmpty) return content;
+    return Hero(tag: widget.heroTag!, child: content);
+  }
+
+  @override
+  void dispose() {
+    _loadTimeout?.cancel();
+    super.dispose();
   }
 }
 
@@ -257,86 +510,119 @@ class _CoverEqualizerOverlayState extends State<CoverEqualizerOverlay>
   }
 
   @override
-  Widget build(BuildContext context) => ClipRRect(
-    borderRadius: BorderRadius.circular(widget.radius),
-    child: ColoredBox(
-      color: Colors.black.withValues(
-        alpha: LumaEffects.coverEqualizerScrimOpacity,
-      ),
-      child: Center(
-        child: AnimatedBuilder(
-          animation: _controller,
-          builder: (context, _) {
-            const staticHeights = <double>[.46, .88, .62];
-            double heightFor(int index) {
-              if (!_shouldAnimate) {
-                return LumaEffects.coverEqualizerBarHeight *
-                    staticHeights[index];
-              }
-              final phase = 2 * math.pi * _controller.value - index * .72;
-              final level = .5 + .5 * math.sin(phase);
-              return LumaEffects.coverEqualizerBarHeight *
-                  (.18 + .82 * level.clamp(0.0, 1.0));
-            }
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final radius =
+          constraints.maxWidth.isFinite && constraints.maxHeight.isFinite
+          ? LumaVisualTheme.of(context).coverRadiusFor(
+              math.min(constraints.maxWidth, constraints.maxHeight),
+            )
+          : widget.radius;
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(radius),
+        child: ColoredBox(
+          color: Colors.black.withValues(
+            alpha: LumaEffects.coverEqualizerScrimOpacity,
+          ),
+          child: Center(
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, _) {
+                const staticHeights = <double>[.46, .88, .62];
+                double heightFor(int index) {
+                  if (!_shouldAnimate) {
+                    return LumaEffects.coverEqualizerBarHeight *
+                        staticHeights[index];
+                  }
+                  final phase = 2 * math.pi * _controller.value - index * .72;
+                  final level = .5 + .5 * math.sin(phase);
+                  return LumaEffects.coverEqualizerBarHeight *
+                      (.18 + .82 * level.clamp(0.0, 1.0));
+                }
 
-            return Row(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: [
-                for (var index = 0; index < staticHeights.length; index++)
-                  Padding(
-                    padding: EdgeInsets.only(
-                      right: index == staticHeights.length - 1
-                          ? 0
-                          : LumaEffects.coverEqualizerBarGap,
-                    ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: widget.accent,
-                        borderRadius: BorderRadius.circular(999),
+                return Row(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    for (var index = 0; index < staticHeights.length; index++)
+                      Padding(
+                        padding: EdgeInsets.only(
+                          right: index == staticHeights.length - 1
+                              ? 0
+                              : LumaEffects.coverEqualizerBarGap,
+                        ),
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: widget.accent,
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: SizedBox(
+                            width: LumaEffects.coverEqualizerBarWidth,
+                            height: heightFor(index),
+                          ),
+                        ),
                       ),
-                      child: SizedBox(
-                        width: LumaEffects.coverEqualizerBarWidth,
-                        height: heightFor(index),
-                      ),
-                    ),
-                  ),
-              ],
-            );
-          },
+                  ],
+                );
+              },
+            ),
+          ),
         ),
-      ),
-    ),
+      );
+    },
   );
 }
 
 class _LumaArtworkFallback extends StatelessWidget {
-  const _LumaArtworkFallback({super.key});
+  const _LumaArtworkFallback({
+    super.key,
+    this.offlineUnavailable = false,
+    this.size = 64,
+    this.videoThumbnail = false,
+  });
+
+  final bool offlineUnavailable;
+  final double size;
+  final bool videoThumbnail;
 
   @override
-  Widget build(BuildContext context) => ColoredBox(
-    color: LumaColors.surfaceRaised,
-    child: Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(
-            Icons.graphic_eq_rounded,
-            size: 22,
-            color: LumaColors.muted.withValues(alpha: .8),
-          ),
-          const SizedBox(height: 3),
-          Text(
-            'LUMA',
-            style: TextStyle(
-              color: LumaColors.muted.withValues(alpha: .72),
-              fontSize: 7,
-              fontWeight: FontWeight.w900,
-              letterSpacing: 1.5,
-            ),
-          ),
-        ],
+  Widget build(BuildContext context) {
+    final tokens = LumaTokens.of(context);
+    return Semantics(
+      label: offlineUnavailable
+          ? 'Artwork is not cached. Connect to load it.'
+          : 'Artwork unavailable',
+      child: ColoredBox(
+        color: videoThumbnail ? tokens.canvas : tokens.surfaceRaised,
+        child: Center(
+          child: offlineUnavailable
+              ? Icon(
+                  Icons.cloud_off_outlined,
+                  size: math.min(24, size * .48),
+                  color: LumaColors.muted.withValues(alpha: .9),
+                )
+              : Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.graphic_eq_rounded,
+                      size: 22,
+                      color: LumaColors.muted.withValues(alpha: .8),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      'LUMA',
+                      style: TextStyle(
+                        color: LumaColors.muted.withValues(alpha: .72),
+                        fontSize: 7,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: 1.5,
+                      ),
+                    ),
+                  ],
+                ),
+        ),
       ),
-    ),
-  );
+    );
+  }
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Bug, Check, Clock3, Download, ImagePlus, LoaderCircle, MessageSquareText, Send, X } from "lucide-react";
 
@@ -114,6 +115,7 @@ function statusDescription(status: ReportStatus) {
 }
 
 export function ReportCenterDialog({ open, onOpenChange, onReconnectGoogle, profileGoogleEmail, profileId, profileName, darkMode }: ReportCenterDialogProps) {
+  const router = useRouter();
   const theme = darkMode ? "dark" : "light";
   const contactRef = useRef<HTMLInputElement | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
@@ -176,7 +178,7 @@ export function ReportCenterDialog({ open, onOpenChange, onReconnectGoogle, prof
       setAdminEmail(access.adminEmail || "");
       setGoogleSessionEmail(session?.authenticated ? session.email || "" : "");
       if (access.isAdmin) {
-        window.location.assign("/reports");
+        router.push("/reports");
       } else {
         setError(session?.authenticated
           ? `Google is signed in as ${session.email}, but this account does not have report inbox access on the server.`

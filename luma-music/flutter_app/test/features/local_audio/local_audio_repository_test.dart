@@ -80,4 +80,28 @@ void main() {
 
     expect(LocalAudioRepository.merge([first], [second]), [first, second]);
   });
+
+  test(
+    'keeps a large device library while deduplicating by indexed metadata',
+    () {
+      final library = List.generate(
+        1500,
+        (index) => localTrack(
+          id: 'local:$index',
+          uri: 'content://media/$index',
+          title: 'Track $index',
+        ),
+      );
+      final secondProviderCopy = localTrack(
+        id: 'local:picker-copy',
+        uri: 'content://documents/track-750',
+        title: ' Track   750 ',
+      );
+
+      final merged = LocalAudioRepository.merge(library, [secondProviderCopy]);
+
+      expect(merged, hasLength(1500));
+      expect(merged[750], library[750]);
+    },
+  );
 }

@@ -187,14 +187,31 @@ class MainActivity : AudioServiceActivity() {
         if (uris.isEmpty()) data.data?.let(uris::add)
         val uniqueUris = uris.distinctBy(Uri::toString)
         val readFlag = data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val temporaryAccessUris = mutableListOf<Uri>()
         uniqueUris.forEach { uri ->
-            try {
-                contentResolver.takePersistableUriPermission(uri, readFlag)
-            } catch (_: SecurityException) {
-                // Some document providers grant temporary read access only.
-            } catch (_: IllegalArgumentException) {
-                // The URI may be supplied without persistable permissions.
+            var persisted = false
+            if (readFlag != 0) {
+                try {
+                    contentResolver.takePersistableUriPermission(uri, readFlag)
+                    persisted = contentResolver.persistedUriPermissions.any {
+                        it.uri == uri && it.isReadPermission
+                    }
+                } catch (_: SecurityException) {
+                    // Do not save a URI that will stop working after this app
+                    // process or temporary provider grant disappears.
+                } catch (_: IllegalArgumentException) {
+                    // The provider did not grant persistable document access.
+                }
             }
+            if (!persisted) temporaryAccessUris += uri
+        }
+        if (temporaryAccessUris.isNotEmpty()) {
+            result.error(
+                "temporary_audio_access",
+                "Some selected files only allow temporary access. Choose audio stored on this device so Luma can keep using it offline.",
+                mapOf("unavailableCount" to temporaryAccessUris.size),
+            )
+            return
         }
 
         executor.execute {
@@ -276,14 +293,26 @@ class MainActivity : AudioServiceActivity() {
         val rawUri = call.argument<String>("uri")?.trim().orEmpty()
         val id = call.argument<String>("id")?.trim().orEmpty()
         val uri = Uri.parse(rawUri)
-        if (uri.scheme != "content" || id.isBlank()) {
+        val isContentUri = uri.scheme == "content"
+        val audioFile = when (uri.scheme) {
+            "file" -> File(uri.path.orEmpty())
+            null -> File(rawUri)
+            else -> null
+        }
+        if (id.isBlank() ||
+            (!isContentUri && (audioFile == null || !audioFile.isFile))
+        ) {
             result.success(null)
             return
         }
         executor.execute {
             val retriever = MediaMetadataRetriever()
             try {
-                retriever.setDataSource(this, uri)
+                if (isContentUri) {
+                    retriever.setDataSource(this, uri)
+                } else {
+                    retriever.setDataSource(audioFile!!.absolutePath)
+                }
                 val path = saveArtwork(id, retriever.embeddedPicture)
                 runOnUiThread { result.success(path) }
             } catch (_: Exception) {
@@ -352,7 +381,11 @@ class MainActivity : AudioServiceActivity() {
 
     private fun saveArtwork(id: String, bytes: ByteArray?): String? {
         if (bytes == null || bytes.isEmpty()) return null
-        val artworkDirectory = File(cacheDir, "audio-artwork").apply { mkdirs() }
+        // MediaStore may expose a widescreen video thumbnail with a square
+        // album cover centered inside it. Crop those panoramic frames to the
+        // centered cover; keep portrait art intact so we do not cut off text
+        // or subjects near its top and bottom edges.
+        val artworkDirectory = File(cacheDir, "audio-artwork-square-v3").apply { mkdirs() }
         val key = sha256(id)
         val file = File(artworkDirectory, "$key.jpg")
         if (file.exists() && file.length() > 0) return file.absolutePath
@@ -369,7 +402,22 @@ class MainActivity : AudioServiceActivity() {
             BitmapFactory.Options().apply { inSampleSize = sample },
         ) ?: return null
         return try {
-            file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 86, it) }
+            val cropPanoramicFrame = bitmap.width > bitmap.height * 1.2f
+            val side = minOf(bitmap.width, bitmap.height)
+            val left = (bitmap.width - side) / 2
+            val top = (bitmap.height - side) / 2
+            val artwork = if (cropPanoramicFrame) {
+                Bitmap.createBitmap(bitmap, left, top, side, side)
+            } else {
+                bitmap
+            }
+            try {
+                file.outputStream().use {
+                    artwork.compress(Bitmap.CompressFormat.JPEG, 86, it)
+                }
+            } finally {
+                if (artwork !== bitmap) artwork.recycle()
+            }
             file.absolutePath.takeIf { file.length() > 0 }
         } finally {
             bitmap.recycle()

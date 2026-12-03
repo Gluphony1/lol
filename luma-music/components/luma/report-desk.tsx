@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Bell, Check, Download, LoaderCircle, RefreshCw, Search, ShieldCheck, Trash2, UserPlus, UserRound, X } from "lucide-react";
 
@@ -279,7 +280,10 @@ export function ReportDesk() {
   }, []);
 
   useEffect(() => {
-    if (access === "allowed") void loadReports();
+    if (access !== "allowed") return;
+    let active = true;
+    queueMicrotask(() => { if (active) void loadReports(); });
+    return () => { active = false; };
   }, [access, loadReports]);
 
   useEffect(() => {
@@ -294,17 +298,27 @@ export function ReportDesk() {
   }, [access]);
 
   useEffect(() => {
-    if (access === "allowed" && canManageAccess && deskView === "team" && !teamLoaded) void loadTeamMembers();
+    if (access !== "allowed" || !canManageAccess || deskView !== "team" || teamLoaded) return;
+    let active = true;
+    queueMicrotask(() => { if (active) void loadTeamMembers(); });
+    return () => { active = false; };
   }, [access, canManageAccess, deskView, teamLoaded, loadTeamMembers]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
+    let active = true;
     if (!("Notification" in window)) {
-      setBrowserPermission("unsupported");
-      return;
+      queueMicrotask(() => { if (active) setBrowserPermission("unsupported"); });
+      return () => { active = false; };
     }
-    setBrowserPermission(Notification.permission);
-    setBrowserAlertsEnabled(Notification.permission === "granted" && window.localStorage.getItem("luma-report-desk-browser-alerts") === "enabled");
+    const permission = Notification.permission;
+    const alertsEnabled = permission === "granted" && window.localStorage.getItem("luma-report-desk-browser-alerts") === "enabled";
+    queueMicrotask(() => {
+      if (!active) return;
+      setBrowserPermission(permission);
+      setBrowserAlertsEnabled(alertsEnabled);
+    });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -541,7 +555,7 @@ export function ReportDesk() {
 
       {access === "checking" && <div className="flex min-h-52 items-center justify-center gap-2 text-sm text-zinc-400"><LoaderCircle size={16} className="animate-spin" />Checking maintainer access…</div>}
       {access === "unavailable" && <section className="mx-auto max-w-xl rounded-md border border-zinc-800 p-6"><h2 className="text-base font-semibold">Ticket service unavailable</h2><p className="mt-2 text-sm text-zinc-400">Luma could not verify access right now. Check that the website and backend are running, then try again.</p><button type="button" onClick={() => window.location.reload()} className="mt-4 min-h-9 rounded-[4px] border border-zinc-700 px-3 text-xs font-medium hover:bg-zinc-900">Try again</button></section>}
-      {access === "denied" && <section className="mx-auto max-w-xl rounded-md border border-zinc-800 p-6"><h2 className="text-base font-semibold">This page is for report maintainers</h2><p className="mt-2 text-sm leading-relaxed text-zinc-400">{signedInEmail ? `The Google account ${signedInEmail} does not have permission to manage Luma tickets.` : "Sign in to Luma with an authorized Google account, then open this page again."}</p><a href="/?view=browse" className="mt-4 inline-flex min-h-9 items-center gap-2 rounded-[4px] border border-zinc-700 px-3 text-xs font-medium hover:bg-zinc-900"><ArrowLeft size={14} />Back to Browse</a></section>}
+      {access === "denied" && <section className="mx-auto max-w-xl rounded-md border border-zinc-800 p-6"><h2 className="text-base font-semibold">This page is for report maintainers</h2><p className="mt-2 text-sm leading-relaxed text-zinc-400">{signedInEmail ? `The Google account ${signedInEmail} does not have permission to manage Luma tickets.` : "Sign in to Luma with an authorized Google account, then open this page again."}</p></section>}
 
       {access === "allowed" && <>
         <div className={deskView === "tickets" ? "grid gap-5" : "hidden"}>

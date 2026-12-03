@@ -16,6 +16,9 @@ const managedLinux = readExecutionProfile() === "managed-linux";
 const localBindingConfig = {
   main: "vinext/server/fetch-handler",
   compatibility_flags: ["nodejs_compat"],
+  ...(process.env.LUMA_INTERNAL_AUDIO_ORIGIN
+    ? { vars: { LUMA_INTERNAL_AUDIO_ORIGIN: process.env.LUMA_INTERNAL_AUDIO_ORIGIN } }
+    : {}),
   d1_databases: d1
     ? [
         {

@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import 'luma_visual_theme.dart';
+
 /// Product palette primitives. Keep these values in the theme and expose
 /// semantic roles through [LumaTokens] to the interface.
 abstract final class LumaColors {
@@ -271,6 +273,7 @@ abstract final class LumaTheme {
       ),
       extensions: <ThemeExtension<dynamic>>[
         _tokens.copyWith(playbackAccent: accent),
+        LumaVisualTheme.defaults,
       ],
       useMaterial3: true,
       fontFamily: 'LumaSans',
@@ -566,6 +569,8 @@ abstract final class LumaMotion {
   static const playbackMorph = Duration(milliseconds: 240);
   static const playbackIconSwap = Duration(milliseconds: 180);
   static const playbackArtworkScale = Duration(milliseconds: 260);
+  static const studioRoll = Duration(milliseconds: 520);
+  static const interactionAck = Duration(milliseconds: 420);
   static const playbackPausedArtworkScale = .94;
   static const coverEqualizerCycle = Duration(milliseconds: 900);
   static const sheet = Duration(milliseconds: 280);

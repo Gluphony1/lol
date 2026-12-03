@@ -16,6 +16,7 @@ enum SeekBarStyle { wave, bars, line }
 class NowPlayingSheet extends StatefulWidget {
   final Stream<void> playbackChanges;
   final Stream<Duration> positionStream;
+  final Stream<Duration> lyricsPositionStream;
   final Duration? Function() duration;
   final bool Function() playing;
   final Future<void> Function() onTogglePlayback;
@@ -41,9 +42,9 @@ class NowPlayingSheet extends StatefulWidget {
   final String? Function() lyricsError;
   final Future<void> Function() loadLyrics;
   final Future<void> Function() retryLyrics;
+  final bool Function()? offline;
   final VoidCallback onMore;
   final SeekBarStyle Function() seekBarStyle;
-  final ValueListenable<Color> artworkAccent;
   final ValueListenable<int> uiStateChanges;
   final bool initialLyrics;
 
@@ -51,6 +52,7 @@ class NowPlayingSheet extends StatefulWidget {
     super.key,
     required this.playbackChanges,
     required this.positionStream,
+    required this.lyricsPositionStream,
     required this.duration,
     required this.playing,
     required this.onTogglePlayback,
@@ -76,9 +78,9 @@ class NowPlayingSheet extends StatefulWidget {
     required this.lyricsError,
     required this.loadLyrics,
     required this.retryLyrics,
+    this.offline,
     required this.onMore,
     required this.seekBarStyle,
-    required this.artworkAccent,
     required this.uiStateChanges,
     required this.initialLyrics,
   });
@@ -502,19 +504,25 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
+                              if (widget.offline?.call() == true)
+                                const Icon(Icons.cloud_off_rounded),
+                              const SizedBox(height: 8),
                               Text(
-                                error,
+                                widget.offline?.call() == true
+                                    ? 'Lyrics are not available offline for this track. Connect to the internet to try again.'
+                                    : error,
                                 textAlign: TextAlign.center,
                                 style: Theme.of(context).textTheme.bodySmall,
                               ),
-                              TextButton.icon(
-                                onPressed: () {
-                                  _selectionHaptic();
-                                  unawaited(widget.retryLyrics());
-                                },
-                                icon: const Icon(Icons.refresh_rounded),
-                                label: const Text('Try again'),
-                              ),
+                              if (widget.offline?.call() != true)
+                                TextButton.icon(
+                                  onPressed: () {
+                                    _selectionHaptic();
+                                    unawaited(widget.retryLyrics());
+                                  },
+                                  icon: const Icon(Icons.refresh_rounded),
+                                  label: const Text('Try again'),
+                                ),
                             ],
                           ),
                         )
@@ -528,99 +536,139 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                         )
                       : StreamBuilder<Duration>(
                           key: ValueKey('central-lyrics-${track.id}'),
-                          stream: widget.positionStream,
+                          stream: widget.lyricsPositionStream,
                           builder: (context, snapshot) {
                             final activeIndex = _activeLyricIndex(
                               lines,
                               snapshot.data ?? Duration.zero,
                             );
                             _keepActiveLyricVisible(activeIndex);
-                            return ShaderMask(
-                              shaderCallback: (bounds) => const LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [
-                                  Colors.transparent,
-                                  Colors.white,
-                                  Colors.white,
-                                  Colors.transparent,
-                                ],
-                                stops: [0, .12, .88, 1],
-                              ).createShader(bounds),
-                              blendMode: BlendMode.dstIn,
-                              child: ListView.builder(
-                                controller: _lyricsScrollController,
-                                padding: const EdgeInsets.symmetric(
-                                  vertical: 10,
-                                ),
-                                itemExtent: 56,
-                                itemCount: lines.length,
-                                itemBuilder: (context, index) {
-                                  final line = lines[index];
-                                  final active = index == activeIndex;
-                                  return Semantics(
-                                    button: line.isTimed,
-                                    label: line.isTimed
-                                        ? '${line.text}. Jump to ${_formatDuration(line.start!)}'
-                                        : line.text,
-                                    child: Material(
-                                      color: Colors.transparent,
-                                      child: InkWell(
-                                        onTap: line.isTimed
-                                            ? () {
-                                                widget.onSeek(line.start!);
-                                                _selectionHaptic();
-                                              }
-                                            : null,
-                                        borderRadius: BorderRadius.circular(10),
-                                        child: AnimatedContainer(
-                                          duration: LumaMotion.duration(
-                                            context,
-                                            LumaMotion.press,
-                                          ),
-                                          alignment: Alignment.centerLeft,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: active
-                                                ? accent.withValues(alpha: .12)
-                                                : Colors.transparent,
+                            final fadeColor = LumaColors.surfaceRaised;
+                            return Stack(
+                              children: [
+                                Positioned.fill(
+                                  child: ListView.builder(
+                                    controller: _lyricsScrollController,
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 10,
+                                    ),
+                                    itemExtent: 56,
+                                    itemCount: lines.length,
+                                    itemBuilder: (context, index) {
+                                      final line = lines[index];
+                                      final active = index == activeIndex;
+                                      return Semantics(
+                                        button: line.isTimed,
+                                        label: line.isTimed
+                                            ? '${line.text}. Jump to ${_formatDuration(line.start!)}'
+                                            : line.text,
+                                        child: Material(
+                                          color: Colors.transparent,
+                                          child: InkWell(
+                                            onTap: line.isTimed
+                                                ? () {
+                                                    widget.onSeek(line.start!);
+                                                    _selectionHaptic();
+                                                  }
+                                                : null,
                                             borderRadius: BorderRadius.circular(
                                               10,
                                             ),
-                                          ),
-                                          child: AnimatedDefaultTextStyle(
-                                            duration: LumaMotion.duration(
-                                              context,
-                                              LumaMotion.press,
-                                            ),
-                                            curve: LumaMotion.enterCurve,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .titleMedium!
-                                                .copyWith(
-                                                  color: active
-                                                      ? LumaColors.ink
-                                                      : LumaColors.muted,
-                                                  fontSize: active ? 17 : 14,
-                                                  fontWeight: active
-                                                      ? FontWeight.w700
-                                                      : FontWeight.w500,
-                                                  height: 1.15,
+                                            child: AnimatedContainer(
+                                              duration: LumaMotion.duration(
+                                                context,
+                                                LumaMotion.press,
+                                              ),
+                                              alignment: Alignment.centerLeft,
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 8,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: active
+                                                    ? accent.withValues(
+                                                        alpha: .12,
+                                                      )
+                                                    : Colors.transparent,
+                                                borderRadius:
+                                                    BorderRadius.circular(10),
+                                              ),
+                                              child: AnimatedDefaultTextStyle(
+                                                duration: LumaMotion.duration(
+                                                  context,
+                                                  LumaMotion.press,
                                                 ),
-                                            child: Text(
-                                              line.text,
-                                              maxLines: 2,
-                                              overflow: TextOverflow.ellipsis,
+                                                curve: LumaMotion.enterCurve,
+                                                style: Theme.of(context)
+                                                    .textTheme
+                                                    .titleMedium!
+                                                    .copyWith(
+                                                      color: active
+                                                          ? LumaColors.ink
+                                                          : LumaColors.muted,
+                                                      fontSize: active
+                                                          ? 17
+                                                          : 14,
+                                                      fontWeight: active
+                                                          ? FontWeight.w700
+                                                          : FontWeight.w500,
+                                                      height: 1.15,
+                                                    ),
+                                                child: Text(
+                                                  line.text,
+                                                  maxLines: 2,
+                                                  overflow:
+                                                      TextOverflow.ellipsis,
+                                                ),
+                                              ),
                                             ),
                                           ),
                                         ),
+                                      );
+                                    },
+                                  ),
+                                ),
+                                Positioned(
+                                  top: 0,
+                                  left: 0,
+                                  right: 0,
+                                  height: 30,
+                                  child: IgnorePointer(
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topCenter,
+                                          end: Alignment.bottomCenter,
+                                          colors: [
+                                            fadeColor,
+                                            fadeColor.withValues(alpha: 0),
+                                          ],
+                                        ),
                                       ),
                                     ),
-                                  );
-                                },
-                              ),
+                                  ),
+                                ),
+                                Positioned(
+                                  bottom: 0,
+                                  left: 0,
+                                  right: 0,
+                                  height: 30,
+                                  child: IgnorePointer(
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        gradient: LinearGradient(
+                                          begin: Alignment.topCenter,
+                                          end: Alignment.bottomCenter,
+                                          colors: [
+                                            fadeColor.withValues(alpha: 0),
+                                            fadeColor,
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             );
                           },
                         ),
@@ -650,6 +698,7 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
     final track = widget.track();
     final lyrics = widget.lyrics();
     final tokens = LumaTokens.of(context);
+    final useAmbientArtwork = !track.usesVideoThumbnailArtwork;
     final source = track.isOffline
         ? 'Downloaded'
         : track.source == 'device'
@@ -670,47 +719,49 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
           child: Stack(
             fit: StackFit.expand,
             children: [
-              RepaintBoundary(
-                child: IgnorePointer(
-                  child: ClipRect(
-                    child: ImageFiltered(
-                      imageFilter: ImageFilter.blur(
-                        sigmaX: tokens.ambientBlurSigma,
-                        sigmaY: tokens.ambientBlurSigma,
-                      ),
-                      child: Opacity(
-                        opacity: tokens.ambientArtworkOpacity,
-                        child: Transform.scale(
-                          scale: tokens.ambientArtworkScale,
-                          child: TrackCover(
-                            track: track,
-                            size: tokens.ambientArtworkSize,
-                            radius: 0,
+              if (useAmbientArtwork)
+                RepaintBoundary(
+                  child: IgnorePointer(
+                    child: ClipRect(
+                      child: ImageFiltered(
+                        imageFilter: ImageFilter.blur(
+                          sigmaX: tokens.ambientBlurSigma,
+                          sigmaY: tokens.ambientBlurSigma,
+                        ),
+                        child: Opacity(
+                          opacity: tokens.ambientArtworkOpacity,
+                          child: Transform.scale(
+                            scale: tokens.ambientArtworkScale,
+                            child: TrackCover(
+                              track: track,
+                              size: tokens.ambientArtworkSize,
+                              radius: 0,
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        tokens.canvas.withValues(
-                          alpha: tokens.ambientScrimTopOpacity,
-                        ),
-                        tokens.canvas.withValues(
-                          alpha: tokens.ambientScrimBottomOpacity,
-                        ),
-                      ],
+              if (useAmbientArtwork)
+                IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          tokens.canvas.withValues(
+                            alpha: tokens.ambientScrimTopOpacity,
+                          ),
+                          tokens.canvas.withValues(
+                            alpha: tokens.ambientScrimBottomOpacity,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
               SafeArea(
                 child: LayoutBuilder(
                   builder: (context, constraints) {
@@ -763,16 +814,15 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                             height: 44,
                             decoration: BoxDecoration(
                               color: selected
-                                  ? widget.artworkAccent.value.withValues(
-                                      alpha: .14,
-                                    )
+                                  ? tokens.playbackAccent.withValues(alpha: .14)
                                   : LumaColors.surfaceRaised,
                               borderRadius: BorderRadius.circular(999),
                               boxShadow: label == 'DJ Mix' && selected
                                   ? [
                                       BoxShadow(
-                                        color: widget.artworkAccent.value
-                                            .withValues(alpha: .12),
+                                        color: tokens.playbackAccent.withValues(
+                                          alpha: .12,
+                                        ),
                                         blurRadius: LumaEffects.djGlowBlur,
                                       ),
                                     ]
@@ -790,7 +840,7 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                       icon,
                                       size: 17,
                                       color: selected
-                                          ? widget.artworkAccent.value
+                                          ? tokens.playbackAccent
                                           : LumaColors.ink,
                                     ),
                                     const SizedBox(width: 5),
@@ -801,7 +851,7 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                         overflow: TextOverflow.ellipsis,
                                         style: TextStyle(
                                           color: selected
-                                              ? widget.artworkAccent.value
+                                              ? tokens.playbackAccent
                                               : LumaColors.ink,
                                         ),
                                       ),
@@ -903,39 +953,30 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                 return Stack(
                                   alignment: Alignment.center,
                                   children: [
-                                    Positioned.fill(
-                                      child: IgnorePointer(
-                                        child: AnimatedScale(
-                                          scale: widget.playing() ? 1.1 : 1,
-                                          duration: LumaMotion.duration(
-                                            context,
-                                            LumaMotion.ui,
-                                          ),
-                                          child: ValueListenableBuilder<Color>(
-                                            valueListenable:
-                                                widget.artworkAccent,
-                                            builder: (context, accent, _) =>
-                                                DecoratedBox(
-                                                  decoration: BoxDecoration(
-                                                    gradient: RadialGradient(
-                                                      radius: LumaEffects
-                                                          .playerGlowRadius,
-                                                      colors: [
-                                                        accent.withValues(
+                                    if (useAmbientArtwork)
+                                      Positioned.fill(
+                                        child: IgnorePointer(
+                                          child: ClipRect(
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                gradient: RadialGradient(
+                                                  radius: LumaEffects
+                                                      .playerGlowRadius,
+                                                  colors: [
+                                                    tokens.playbackAccent
+                                                        .withValues(
                                                           alpha: tokens
                                                               .playerGlowOpacity,
                                                         ),
-                                                        accent.withValues(
-                                                          alpha: 0,
-                                                        ),
-                                                      ],
-                                                    ),
-                                                  ),
+                                                    tokens.playbackAccent
+                                                        .withValues(alpha: 0),
+                                                  ],
                                                 ),
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
-                                    ),
                                     Positioned.fill(
                                       child: AnimatedSwitcher(
                                         duration: LumaMotion.duration(
@@ -956,22 +997,15 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                               ),
                                             ),
                                         child: showLyrics
-                                            ? ValueListenableBuilder<Color>(
-                                                valueListenable:
-                                                    widget.artworkAccent,
-                                                builder: (context, accent, _) =>
-                                                    _centralLyricsStage(
-                                                      context: context,
-                                                      accent: accent,
-                                                      track: track,
-                                                      lines: lyrics,
-                                                      loading: widget
-                                                          .lyricsLoading(),
-                                                      error: widget
-                                                          .lyricsError(),
-                                                      width: width,
-                                                      height: height,
-                                                    ),
+                                            ? _centralLyricsStage(
+                                                context: context,
+                                                accent: tokens.playbackAccent,
+                                                track: track,
+                                                lines: lyrics,
+                                                loading: widget.lyricsLoading(),
+                                                error: widget.lyricsError(),
+                                                width: width,
+                                                height: height,
                                               )
                                             : Center(
                                                 key: ValueKey(
@@ -1084,9 +1118,10 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                   await widget.onOpenListenTogether();
                                   if (mounted) setState(() {});
                                 },
-                                color: widget.artworkAccent.value,
-                                background: widget.artworkAccent.value
-                                    .withValues(alpha: .12),
+                                color: tokens.playbackAccent,
+                                background: tokens.playbackAccent.withValues(
+                                  alpha: .12,
+                                ),
                               ),
                               action(
                                 widget.onShare == null
@@ -1120,7 +1155,7 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                   widget.onLike(track);
                                 },
                                 color: _isLiked(track)
-                                    ? widget.artworkAccent.value
+                                    ? tokens.playbackAccent
                                     : LumaColors.ink,
                               ),
                             ],
@@ -1156,9 +1191,8 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                                         phase:
                                                             _wavePhaseController,
                                                         progress: progress,
-                                                        activeColor: widget
-                                                            .artworkAccent
-                                                            .value,
+                                                        activeColor: tokens
+                                                            .playbackAccent,
                                                         inactiveColor:
                                                             LumaColors.border,
                                                         isPlaying: widget
@@ -1168,9 +1202,8 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                                         phase:
                                                             _wavePhaseController,
                                                         progress: progress,
-                                                        activeColor: widget
-                                                            .artworkAccent
-                                                            .value,
+                                                        activeColor: tokens
+                                                            .playbackAccent,
                                                         inactiveColor:
                                                             LumaColors.border,
                                                         isPlaying: widget
@@ -1196,14 +1229,14 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                                                     ),
                                                 activeTrackColor:
                                                     style == SeekBarStyle.line
-                                                    ? widget.artworkAccent.value
+                                                    ? tokens.playbackAccent
                                                     : Colors.transparent,
                                                 inactiveTrackColor:
                                                     style == SeekBarStyle.line
                                                     ? LumaColors.border
                                                     : Colors.transparent,
                                                 thumbColor:
-                                                    widget.artworkAccent.value,
+                                                    tokens.playbackAccent,
                                               ),
                                           child: Slider(
                                             value: position.inMilliseconds
@@ -1274,7 +1307,7 @@ class _NowPlayingSheetState extends State<NowPlayingSheet>
                           StreamBuilder<void>(
                             stream: widget.playbackChanges,
                             builder: (context, _) {
-                              final accent = widget.artworkAccent.value;
+                              final accent = tokens.playbackAccent;
                               Widget transport(
                                 IconData icon,
                                 String tooltip,

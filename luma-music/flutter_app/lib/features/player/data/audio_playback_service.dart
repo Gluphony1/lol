@@ -1,65 +1,115 @@
 import 'dart:async';
 import 'dart:developer' as developer;
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:just_audio/just_audio.dart';
+import 'package:luma_music_mobile/features/player/data/playback_start_observer.dart';
 
 import '../../../core/models/track.dart';
+import '../../../core/theme/luma_visual_theme.dart';
+import '../domain/latest_serial_executor.dart';
+import '../domain/playback_progress_watchdog.dart';
+import '../domain/playback_source_load_guard.dart';
 
 /// Owns the Android audio focus, player session, and optional DJ handoff.
 /// Queue policy and listener state remain in the home feature.
 class AudioPlaybackService {
-  AudioPlaybackService()
-    : _primaryPlayer = AudioPlayer(
+  AudioPlaybackService() : this._(AndroidEqualizer(), AndroidEqualizer());
+
+  AudioPlaybackService._(
+    AndroidEqualizer primaryEqualizer,
+    AndroidEqualizer standbyEqualizer,
+  ) : _primaryEqualizer = primaryEqualizer,
+      _standbyEqualizer = standbyEqualizer,
+      _primaryPlayer = AudioPlayer(
         userAgent: 'LumaMusic/0.5 Android',
         useProxyForRequestHeaders: false,
+        audioPipeline: AudioPipeline(androidAudioEffects: [primaryEqualizer]),
       ),
       _standbyPlayer = AudioPlayer(
         userAgent: 'LumaMusic/0.5 DJ',
         useProxyForRequestHeaders: false,
+        audioPipeline: AudioPipeline(androidAudioEffects: [standbyEqualizer]),
       );
 
   static const djCrossfadeDuration = Duration(seconds: 6);
   static const quickCrossfadeDuration = Duration(milliseconds: 900);
   static const djPrepareLeadTime = Duration(seconds: 45);
   static const _fadeStep = Duration(milliseconds: 100);
+  static const _progressSampleInterval = Duration(seconds: 3);
 
   AudioPlayer _primaryPlayer;
   AudioPlayer _standbyPlayer;
+  AndroidEqualizer _primaryEqualizer;
+  AndroidEqualizer _standbyEqualizer;
+  LumaEqPreset _equalizerPreset = LumaEqPreset.balanced;
+  int _equalizerGeneration = 0;
   AudioPlayer get player => _primaryPlayer;
   AudioPlayer get _incomingPlayer => _standbyPlayer;
   final StreamController<void> _stateChanges = StreamController.broadcast();
   final StreamController<Duration> _positionChanges =
       StreamController.broadcast();
+  late final StreamController<Duration> _lyricsPositionChanges =
+      StreamController<Duration>.broadcast(
+        onListen: _startLyricsPositionStream,
+        onCancel: _stopLyricsPositionStream,
+      );
   final StreamController<PlayerException> _errorChanges =
       StreamController.broadcast();
+  final StreamController<String> _recoveryMessages =
+      StreamController.broadcast();
+  final LatestSerialExecutor _playRequests = LatestSerialExecutor();
+  final PlaybackStartObserver _playbackStartObserver = PlaybackStartObserver();
+  final PlaybackProgressWatchdog _progressWatchdog = PlaybackProgressWatchdog();
   AudioSession? _session;
   StreamSubscription<Duration>? _positionSubscription;
+  StreamSubscription<Duration>? _lyricsPositionSubscription;
+  AudioPlayer? _positionPlayer;
   StreamSubscription<PlayerState>? _primaryStateSubscription;
   StreamSubscription<PlayerState>? _incomingStateSubscription;
+  StreamSubscription<Duration?>? _primaryDurationSubscription;
+  StreamSubscription<Duration?>? _incomingDurationSubscription;
   StreamSubscription<PlayerException>? _primaryErrorSubscription;
   StreamSubscription<PlayerException>? _incomingErrorSubscription;
+  Timer? _progressWatchdogTimer;
   Track? _preparedTrack;
+  Track? _activeTrack;
+  Track? _activeOfflineFallback;
   String? _preparedBaseUrl;
+  String _activeBaseUrl = '';
+  bool _activeSourceIsFallback = false;
+  bool _networkAvailable = false;
+  bool _recoveringStalledPlayback = false;
+  bool Function()? _activeRequestIsCurrent;
+  int _playbackIntentGeneration = 0;
   int _standbyGeneration = 0;
   bool _transitioning = false;
   bool _pausedDuringTransition = false;
   double _mixProgress = 0;
   double _volume = .58;
+  String? _activeTrackId;
 
   void _promoteStandby() {
     final outgoing = _primaryPlayer;
     _primaryPlayer = _standbyPlayer;
     _standbyPlayer = outgoing;
+    final outgoingEqualizer = _primaryEqualizer;
+    _primaryEqualizer = _standbyEqualizer;
+    _standbyEqualizer = outgoingEqualizer;
   }
 
   Stream<void> get stateChanges => _stateChanges.stream;
   Stream<Duration> get positionStream => _positionChanges.stream;
+  Stream<Duration> get lyricsPositionStream => _lyricsPositionChanges.stream;
   Stream<PlayerException> get errorChanges => _errorChanges.stream;
+  Stream<String> get recoveryMessages => _recoveryMessages.stream;
   bool get isTransitioning => _transitioning;
   bool get hasPreparedTrack => _preparedTrack != null;
   String? get preparedTrackId => _preparedTrack?.id;
+  String? get activeTrackId => _activeTrackId;
   bool isPreparedFor(Track track, {required String baseUrl}) =>
       _samePreparedSource(track, baseUrl) &&
       _incomingPlayer.processingState == ProcessingState.ready;
@@ -77,6 +127,10 @@ class AudioPlaybackService {
   double get activeSpeed =>
       _transitioning ? _incomingPlayer.speed : player.speed;
 
+  void updateNetworkAvailability(bool available) {
+    _networkAvailable = available;
+  }
+
   Future<void> configure({required double volume}) async {
     final session = await AudioSession.instance;
     _session = session;
@@ -84,15 +138,27 @@ class AudioPlaybackService {
     _volume = volume.clamp(0.0, 1.0).toDouble();
     await player.setVolume(_volume);
     await _incomingPlayer.setVolume(0);
-    _positionSubscription = player.positionStream.listen(_emitPosition);
+    _bindPositionStream(player);
     _primaryStateSubscription = player.playerStateStream.listen(
       (_) => _notify(),
     );
     _incomingStateSubscription = _incomingPlayer.playerStateStream.listen(
       (_) => _notify(),
     );
-    _primaryErrorSubscription = player.errorStream.listen(_emitError);
-    _incomingErrorSubscription = _incomingPlayer.errorStream.listen(_emitError);
+    _primaryDurationSubscription = player.durationStream.listen(
+      (_) => _notify(),
+    );
+    _incomingDurationSubscription = _incomingPlayer.durationStream.listen(
+      (_) => _notify(),
+    );
+    final primary = player;
+    final standby = _incomingPlayer;
+    _primaryErrorSubscription = primary.errorStream.listen(
+      (error) => _handlePlayerError(primary, error),
+    );
+    _incomingErrorSubscription = standby.errorStream.listen(
+      (error) => _handlePlayerError(standby, error),
+    );
   }
 
   Future<bool> activate() async {
@@ -119,6 +185,89 @@ class AudioPlaybackService {
     await (_transitioning ? _incomingPlayer : player).seek(position);
   }
 
+  Future<void> setSpeed(double speed) async {
+    final clamped = speed.clamp(0.5, 2.0).toDouble();
+    await Future.wait([
+      _primaryPlayer.setSpeed(clamped),
+      _standbyPlayer.setSpeed(clamped),
+    ]);
+    _notify();
+  }
+
+  /// Applies a Studio equalizer preset to both players so DJ/crossfade
+  /// handoffs keep the same sound profile. The effect is Android-only; other
+  /// platforms safely keep the selected preference without native EQ calls.
+  Future<void> setEqualizerPreset(LumaEqPreset preset) async {
+    _equalizerPreset = preset;
+    if (kIsWeb || !Platform.isAndroid) return;
+
+    final generation = ++_equalizerGeneration;
+    final enabled = preset != LumaEqPreset.balanced;
+    await Future.wait([
+      _primaryEqualizer.setEnabled(enabled),
+      _standbyEqualizer.setEnabled(enabled),
+    ]);
+    if (!enabled) return;
+
+    unawaited(_applyEqualizerPreset(_primaryEqualizer, preset, generation));
+    unawaited(_applyEqualizerPreset(_standbyEqualizer, preset, generation));
+  }
+
+  Future<void> _applyEqualizerPreset(
+    AndroidEqualizer equalizer,
+    LumaEqPreset preset,
+    int generation,
+  ) async {
+    try {
+      final parameters = await equalizer.parameters;
+      if (generation != _equalizerGeneration || preset != _equalizerPreset) {
+        return;
+      }
+      await Future.wait(
+        parameters.bands.map((band) {
+          final frequency = band.centerFrequency;
+          final gain = switch (preset) {
+            LumaEqPreset.balanced => 0.0,
+            LumaEqPreset.bass =>
+              frequency < 150
+                  ? 4.0
+                  : frequency < 500
+                  ? 2.0
+                  : frequency > 8000
+                  ? 1.0
+                  : 0.0,
+            LumaEqPreset.vocal =>
+              frequency < 180
+                  ? -1.5
+                  : frequency <= 4000
+                  ? 2.5
+                  : frequency <= 8000
+                  ? 1.0
+                  : 0.0,
+            LumaEqPreset.club =>
+              frequency < 250
+                  ? 3.0
+                  : frequency < 1000
+                  ? 1.0
+                  : frequency < 5000
+                  ? -1.0
+                  : 2.5,
+          };
+          return band.setGain(
+            gain.clamp(parameters.minDecibels, parameters.maxDecibels),
+          );
+        }),
+      );
+    } catch (error, stackTrace) {
+      developer.log(
+        'stage=studio_equalizer preset=${preset.name} outcome=unavailable',
+        name: 'luma.audio.effects',
+        error: error,
+        stackTrace: stackTrace,
+      );
+    }
+  }
+
   Future<void> pause() async {
     if (_transitioning) {
       _pausedDuringTransition = true;
@@ -126,6 +275,39 @@ class AudioPlaybackService {
     } else {
       await player.pause();
     }
+    _notify();
+  }
+
+  /// Stops both decoders and releases audio focus without disposing the player
+  /// objects. The selected track and queue remain in the UI so playback can be
+  /// started again when Luma is opened.
+  Future<void> stop() async {
+    await _playbackStartObserver.cancel();
+    _stopProgressWatchdog();
+    _playbackIntentGeneration++;
+    _standbyGeneration++;
+    _transitioning = false;
+    _pausedDuringTransition = false;
+    _mixProgress = 0;
+    _activeTrackId = null;
+    _activeTrack = null;
+    _activeOfflineFallback = null;
+    _activeRequestIsCurrent = null;
+    _activeSourceIsFallback = false;
+    _preparedTrack = null;
+    _preparedBaseUrl = null;
+    try {
+      await Future.wait([_primaryPlayer.stop(), _standbyPlayer.stop()]);
+    } catch (_) {}
+    try {
+      await Future.wait([
+        _primaryPlayer.setVolume(_volume),
+        _standbyPlayer.setVolume(0),
+      ]);
+    } catch (_) {}
+    try {
+      await _session?.setActive(false);
+    } catch (_) {}
     _notify();
   }
 
@@ -137,6 +319,7 @@ class AudioPlaybackService {
     } else {
       await player.play();
     }
+    _startProgressWatchdogIfNeeded();
     _notify();
   }
 
@@ -204,14 +387,17 @@ class AudioPlaybackService {
     final timer = Stopwatch()..start();
     if (!await activate()) return false;
 
+    final outgoingTrackId = _activeTrackId;
     _transitioning = true;
     _pausedDuringTransition = false;
     _mixProgress = 0;
-    _bindPositionStream(_incomingPlayer.positionStream);
+    _stopProgressWatchdog();
+    _bindPositionStream(_incomingPlayer);
     try {
       await _incomingPlayer.setVolume(0);
       unawaited(_incomingPlayer.play().catchError((_) {}));
       await onTransitionStarted();
+      _activeTrackId = track.id;
       _notify();
 
       var mixedFor = Duration.zero;
@@ -250,7 +436,16 @@ class AudioPlaybackService {
       _transitioning = false;
       _pausedDuringTransition = false;
       _mixProgress = 0;
-      _bindPositionStream(player.positionStream);
+      _activeTrack = track;
+      _activeTrackId = track.id;
+      _activeBaseUrl = baseUrl;
+      _activeOfflineFallback = null;
+      _activeSourceIsFallback = false;
+      _activeRequestIsCurrent = () => true;
+      _playbackIntentGeneration++;
+      _progressWatchdog.reset(position: player.position);
+      _bindPositionStream(player);
+      _startProgressWatchdogIfNeeded();
       developer.log(
         'stage=dj_mix_handoff source=${track.source} track=${track.id} '
         'position_ms=${player.position.inMilliseconds} '
@@ -261,6 +456,9 @@ class AudioPlaybackService {
       return true;
     } catch (_) {
       await _recoverPrimaryAfterFailedTransition();
+      _activeTrackId = outgoingTrackId;
+      _startProgressWatchdogIfNeeded();
+      _notify();
       return false;
     }
   }
@@ -269,21 +467,119 @@ class AudioPlaybackService {
     required Track track,
     required String baseUrl,
     required double volume,
+    bool allowOnlineFallback = false,
+    Track? offlineFallback,
+  }) => _playRequests.run(
+    (generation) => _playTrackRequest(
+      track: track,
+      baseUrl: baseUrl,
+      volume: volume,
+      allowOnlineFallback: allowOnlineFallback,
+      offlineFallback: offlineFallback,
+      isCurrent: () => _playRequests.isCurrent(generation),
+    ),
+  );
+
+  Future<void> _playTrackRequest({
+    required Track track,
+    required String baseUrl,
+    required double volume,
+    required bool allowOnlineFallback,
+    required Track? offlineFallback,
+    required bool Function() isCurrent,
   }) async {
     final timer = Stopwatch()..start();
+    if (!isCurrent()) return;
+    final playbackGeneration = ++_playbackIntentGeneration;
+    _stopProgressWatchdog();
+    _activeTrack = null;
+    _activeOfflineFallback = null;
+    _activeRequestIsCurrent = isCurrent;
+    await _playbackStartObserver.cancel();
+    if (!isCurrent()) return;
     _volume = volume.clamp(0.0, 1.0).toDouble();
-    if (await _playPreparedTrack(track, baseUrl)) {
+    final usedPreparedTrack = await _playPreparedTrack(
+      track,
+      baseUrl,
+      isCurrent: isCurrent,
+    );
+    if (!isCurrent()) return;
+    if (usedPreparedTrack) {
+      _setActivePlayback(
+        track: track,
+        baseUrl: baseUrl,
+        offlineFallback: offlineFallback,
+        sourceIsFallback: false,
+        playbackGeneration: playbackGeneration,
+        isCurrent: isCurrent,
+      );
       _observePlaybackStart(player, track, timer);
       return;
     }
     await _cancelIncomingPlayer();
+    if (!isCurrent()) return;
     if (!await activate()) {
+      if (!isCurrent()) return;
       throw StateError('Android did not grant audio focus.');
     }
+    if (!isCurrent()) return;
 
     final bufferTimer = Stopwatch()..start();
-    await player.setAudioSource(_sourceFor(track, baseUrl));
+    _activeTrackId = null;
+    Future<void> cancelFailedSource() async {
+      _activeTrackId = null;
+      await player.stop();
+      await player.setVolume(_volume);
+      _notify();
+    }
+
+    var sourceIsFallback = false;
+    try {
+      await PlaybackSourceLoadGuard.load(
+        loadSource: () => player.setAudioSource(_sourceFor(track, baseUrl)),
+        cancelSource: cancelFailedSource,
+        timeout: track.isLocal
+            ? const Duration(seconds: 10)
+            : const Duration(seconds: 24),
+      );
+    } catch (error, stackTrace) {
+      developer.log(
+        'stage=primary_source_load_failed source=${track.source} '
+        'track=${track.id}',
+        name: 'luma.audio.playback',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      final fallback = _fallbackSourceFor(
+        track: track,
+        baseUrl: baseUrl,
+        offlineFallback: offlineFallback,
+        allowOnlineFallback: allowOnlineFallback,
+      );
+      if (fallback == null ||
+          (fallback.isOnline && !(allowOnlineFallback || _networkAvailable))) {
+        Error.throwWithStackTrace(error, stackTrace);
+      }
+      developer.log(
+        'stage=source_retry_fallback track=${track.id} '
+        'fallback=${fallback.isOnline ? 'online' : 'offline'}',
+        name: 'luma.audio.playback',
+      );
+      await PlaybackSourceLoadGuard.load(
+        loadSource: () => player.setAudioSource(fallback.source),
+        cancelSource: () async {
+          if (isCurrent()) await cancelFailedSource();
+        },
+        timeout: fallback.isOnline
+            ? const Duration(seconds: 24)
+            : const Duration(seconds: 10),
+      );
+      sourceIsFallback = true;
+    }
+    if (!isCurrent()) return;
+    _activeTrackId = track.id;
     await setVolume(volume);
+    if (!isCurrent()) return;
     developer.log(
       'stage=primary_buffer_ready source=${track.source} track=${track.id} '
       'ms=${bufferTimer.elapsedMilliseconds} '
@@ -291,10 +587,22 @@ class AudioPlaybackService {
       name: 'luma.audio.performance',
     );
     unawaited(player.play());
+    _setActivePlayback(
+      track: track,
+      baseUrl: baseUrl,
+      offlineFallback: offlineFallback,
+      sourceIsFallback: sourceIsFallback,
+      playbackGeneration: playbackGeneration,
+      isCurrent: isCurrent,
+    );
     _observePlaybackStart(player, track, timer);
   }
 
-  Future<bool> _playPreparedTrack(Track track, String baseUrl) async {
+  Future<bool> _playPreparedTrack(
+    Track track,
+    String baseUrl, {
+    required bool Function() isCurrent,
+  }) async {
     if (!isPreparedFor(track, baseUrl: baseUrl)) {
       return false;
     }
@@ -305,20 +613,25 @@ class AudioPlaybackService {
     final timer = Stopwatch()..start();
     final outgoing = player;
     final incoming = _incomingPlayer;
+    final outgoingTrackId = _activeTrackId;
     try {
       await incoming.setVolume(0);
+      if (!isCurrent()) throw StateError('Playback request superseded.');
       unawaited(incoming.play().catchError((_) {}));
       await incoming.playerStateStream
           .firstWhere((state) => state.playing)
           .timeout(const Duration(seconds: 2));
+      if (!isCurrent()) throw StateError('Playback request superseded.');
       await outgoing.setVolume(0);
+      if (!isCurrent()) throw StateError('Playback request superseded.');
       _promoteStandby();
+      _activeTrackId = track.id;
       await player.setVolume(_volume);
       await outgoing.stop();
       _preparedTrack = null;
       _preparedBaseUrl = null;
       _standbyGeneration++;
-      _bindPositionStream(player.positionStream);
+      _bindPositionStream(player);
       developer.log(
         'stage=prepared_handoff source=${track.source} track=${track.id} '
         'ms=${timer.elapsedMilliseconds}',
@@ -330,6 +643,7 @@ class AudioPlaybackService {
       await incoming.setVolume(0);
       await incoming.stop();
       await outgoing.setVolume(_volume);
+      _activeTrackId = outgoingTrackId;
       _preparedTrack = null;
       _preparedBaseUrl = null;
       developer.log(
@@ -347,27 +661,211 @@ class AudioPlaybackService {
     Track track,
     Stopwatch requestTimer,
   ) {
-    unawaited(
-      source.positionStream
-          .firstWhere((position) => position > Duration.zero)
-          .timeout(const Duration(seconds: 30))
-          .then((_) {
-            developer.log(
-              'stage=playback_position_advanced source=${track.source} '
-              'track=${track.id} total_ms=${requestTimer.elapsedMilliseconds}',
-              name: 'luma.audio.performance',
-            );
-          })
-          .catchError((Object error) {
-            developer.log(
-              'stage=playback_position_advanced source=${track.source} '
-              'track=${track.id} outcome=timeout '
-              'total_ms=${requestTimer.elapsedMilliseconds}',
-              name: 'luma.audio.performance',
-              error: error,
-            );
-          }),
+    _playbackStartObserver.watch(
+      positions: source.positionStream,
+      timeout: const Duration(seconds: 30),
+      onStarted: (_) => developer.log(
+        'stage=playback_position_advanced source=${track.source} '
+        'track=${track.id} total_ms=${requestTimer.elapsedMilliseconds}',
+        name: 'luma.audio.performance',
+      ),
+      onTimeout: () => developer.log(
+        'stage=playback_position_advanced source=${track.source} '
+        'track=${track.id} outcome=timeout '
+        'total_ms=${requestTimer.elapsedMilliseconds}',
+        name: 'luma.audio.performance',
+      ),
+      onError: (error, stackTrace) => developer.log(
+        'stage=playback_position_advanced source=${track.source} '
+        'track=${track.id} outcome=error '
+        'total_ms=${requestTimer.elapsedMilliseconds}',
+        name: 'luma.audio.performance',
+        error: error,
+        stackTrace: stackTrace,
+      ),
     );
+  }
+
+  void _setActivePlayback({
+    required Track track,
+    required String baseUrl,
+    required Track? offlineFallback,
+    required bool sourceIsFallback,
+    required int playbackGeneration,
+    required bool Function() isCurrent,
+  }) {
+    _activeTrack = track;
+    _activeTrackId = track.id;
+    _activeBaseUrl = baseUrl;
+    _activeOfflineFallback = offlineFallback;
+    _activeSourceIsFallback = sourceIsFallback;
+    _activeRequestIsCurrent = isCurrent;
+    _playbackIntentGeneration = playbackGeneration;
+    _progressWatchdog.reset(position: player.position);
+    _startProgressWatchdogIfNeeded();
+  }
+
+  ({AudioSource source, bool isOnline})? _fallbackSourceFor({
+    required Track track,
+    required String baseUrl,
+    required Track? offlineFallback,
+    bool allowOnlineFallback = false,
+  }) {
+    if (track.isOffline &&
+        baseUrl.isNotEmpty &&
+        (_networkAvailable || allowOnlineFallback)) {
+      return (source: _onlineSourceFor(track, baseUrl), isOnline: true);
+    }
+    if (!track.isLocal && offlineFallback?.isOffline == true) {
+      return (source: _sourceFor(offlineFallback!, baseUrl), isOnline: false);
+    }
+    return null;
+  }
+
+  void _startProgressWatchdogIfNeeded() {
+    if (_progressWatchdogTimer != null) return;
+    final track = _activeTrack;
+    final trackId = _activeTrackId;
+    final source = player;
+    final isCurrent = _activeRequestIsCurrent;
+    if (track == null || trackId == null || isCurrent == null) return;
+    final generation = _playbackIntentGeneration;
+    _progressWatchdog.reset(position: source.position);
+    _progressWatchdogTimer = Timer.periodic(_progressSampleInterval, (timer) {
+      final stillCurrent =
+          generation == _playbackIntentGeneration &&
+          isCurrent() &&
+          identical(source, player) &&
+          _activeTrackId == trackId;
+      if (!stillCurrent) {
+        timer.cancel();
+        if (identical(_progressWatchdogTimer, timer)) {
+          _progressWatchdogTimer = null;
+        }
+        return;
+      }
+      if (_transitioning ||
+          !source.playing ||
+          source.processingState == ProcessingState.completed) {
+        _progressWatchdog.reset(position: source.position);
+        return;
+      }
+      final stalled = _progressWatchdog.sample(
+        position: source.position,
+        isPlaying: true,
+        sampleInterval: _progressSampleInterval,
+      );
+      if (!stalled) return;
+
+      timer.cancel();
+      _progressWatchdogTimer = null;
+      unawaited(
+        _recoverStalledPlayback(
+          source: source,
+          track: track,
+          playbackGeneration: generation,
+          isCurrent: isCurrent,
+        ),
+      );
+    });
+  }
+
+  void _stopProgressWatchdog() {
+    _progressWatchdogTimer?.cancel();
+    _progressWatchdogTimer = null;
+    _progressWatchdog.reset();
+  }
+
+  Future<void> _recoverStalledPlayback({
+    required AudioPlayer source,
+    required Track track,
+    required int playbackGeneration,
+    required bool Function() isCurrent,
+  }) async {
+    if (_recoveringStalledPlayback) return;
+    _recoveringStalledPlayback = true;
+    bool stillCurrent() =>
+        playbackGeneration == _playbackIntentGeneration &&
+        isCurrent() &&
+        identical(source, player) &&
+        _activeTrackId == track.id;
+
+    try {
+      final fallback = _activeSourceIsFallback
+          ? null
+          : _fallbackSourceFor(
+              track: track,
+              baseUrl: _activeBaseUrl,
+              offlineFallback: _activeOfflineFallback,
+            );
+      if (fallback != null) {
+        await source.stop().timeout(const Duration(seconds: 3));
+        if (!stillCurrent()) return;
+        await PlaybackSourceLoadGuard.load(
+          loadSource: () => source.setAudioSource(fallback.source),
+          cancelSource: () async {
+            if (stillCurrent()) {
+              await source.stop();
+            }
+          },
+          timeout: fallback.isOnline
+              ? const Duration(seconds: 24)
+              : const Duration(seconds: 10),
+        );
+        if (!stillCurrent()) return;
+        await source.setVolume(_volume);
+        if (!stillCurrent()) return;
+        _activeSourceIsFallback = true;
+        _progressWatchdog.reset(position: source.position);
+        unawaited(source.play());
+        _startProgressWatchdogIfNeeded();
+        _recoveryMessages.add(
+          fallback.isOnline
+              ? 'The downloaded copy stopped responding. Luma switched to online playback.'
+              : 'The connection stalled. Luma switched to the downloaded copy.',
+        );
+        _notify();
+        return;
+      }
+
+      try {
+        await source.stop().timeout(const Duration(seconds: 3));
+      } catch (_) {
+        // Clear the stuck UI state even if the platform player cannot stop.
+      }
+      if (!stillCurrent()) return;
+      _activeTrackId = null;
+      _activeTrack = null;
+      _activeOfflineFallback = null;
+      _activeRequestIsCurrent = null;
+      _recoveryMessages.add(
+        '“${track.title}” stopped responding. Try playing it again or choose another copy.',
+      );
+      _notify();
+    } catch (error, stackTrace) {
+      developer.log(
+        'stage=stalled_playback_recovery source=${track.source} '
+        'track=${track.id} outcome=failed',
+        name: 'luma.audio.playback',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (!stillCurrent()) return;
+      try {
+        await source.stop().timeout(const Duration(seconds: 3));
+      } catch (_) {}
+      if (!stillCurrent()) return;
+      _activeTrackId = null;
+      _activeTrack = null;
+      _activeOfflineFallback = null;
+      _activeRequestIsCurrent = null;
+      _recoveryMessages.add(
+        '“${track.title}” could not continue. Try the other available copy.',
+      );
+      _notify();
+    } finally {
+      _recoveringStalledPlayback = false;
+    }
   }
 
   Future<void> _recoverPrimaryAfterFailedTransition() async {
@@ -381,7 +879,7 @@ class AudioPlaybackService {
     } catch (_) {}
     _preparedTrack = null;
     _preparedBaseUrl = null;
-    _bindPositionStream(player.positionStream);
+    _bindPositionStream(player);
     _notify();
   }
 
@@ -397,21 +895,72 @@ class AudioPlaybackService {
     } catch (_) {}
     _preparedTrack = null;
     _preparedBaseUrl = null;
-    _bindPositionStream(player.positionStream);
+    _bindPositionStream(player);
     _notify();
   }
 
-  void _bindPositionStream(Stream<Duration> stream) {
+  void _bindPositionStream(AudioPlayer player) {
     unawaited(_positionSubscription?.cancel());
-    _positionSubscription = stream.listen(_emitPosition);
+    _positionPlayer = player;
+    _positionSubscription = player.positionStream.listen(_emitPosition);
+    if (_lyricsPositionChanges.hasListener) {
+      _bindLyricsPositionStream(player);
+    }
+  }
+
+  void _startLyricsPositionStream() {
+    final player = _positionPlayer;
+    if (player != null) _bindLyricsPositionStream(player);
+  }
+
+  void _bindLyricsPositionStream(AudioPlayer player) {
+    unawaited(_lyricsPositionSubscription?.cancel());
+    _lyricsPositionSubscription = player
+        .createPositionStream(
+          steps: 10000,
+          minPeriod: const Duration(milliseconds: 50),
+          maxPeriod: const Duration(milliseconds: 50),
+        )
+        .listen(_emitLyricsPosition);
+  }
+
+  void _stopLyricsPositionStream() {
+    unawaited(_lyricsPositionSubscription?.cancel());
+    _lyricsPositionSubscription = null;
   }
 
   void _emitPosition(Duration position) {
     if (!_positionChanges.isClosed) _positionChanges.add(position);
   }
 
+  void _emitLyricsPosition(Duration position) {
+    if (!_lyricsPositionChanges.isClosed) {
+      _lyricsPositionChanges.add(position);
+    }
+  }
+
   void _emitError(PlayerException error) {
     if (!_errorChanges.isClosed) _errorChanges.add(error);
+  }
+
+  void _handlePlayerError(AudioPlayer source, PlayerException error) {
+    if (!identical(source, player) ||
+        _transitioning ||
+        _activeTrack == null ||
+        _activeTrackId == null ||
+        _activeRequestIsCurrent == null) {
+      return;
+    }
+    _emitError(error);
+    _stopProgressWatchdog();
+    unawaited(
+      _recoverStalledPlayback(
+        source: source,
+        track: _activeTrack!,
+        playbackGeneration: _playbackIntentGeneration,
+        isCurrent: _activeRequestIsCurrent!,
+      ),
+    );
   }
 
   void _notify() {
@@ -435,6 +984,10 @@ class AudioPlaybackService {
     // video ID with the exact album recording. Without it /stream can only
     // retry that same stale ID and playback fails even when the album audio is
     // available.
+    return _onlineSourceFor(track, baseUrl);
+  }
+
+  AudioSource _onlineSourceFor(Track track, String baseUrl) {
     final streamUri = Uri.parse('$baseUrl/stream').replace(
       queryParameters: {
         'id': track.id,
@@ -454,14 +1007,21 @@ class AudioPlaybackService {
       _preparedBaseUrl == baseUrl;
 
   Future<void> dispose() async {
+    await _playbackStartObserver.cancel();
+    _stopProgressWatchdog();
     await _positionSubscription?.cancel();
+    await _lyricsPositionSubscription?.cancel();
     await _primaryStateSubscription?.cancel();
     await _incomingStateSubscription?.cancel();
+    await _primaryDurationSubscription?.cancel();
+    await _incomingDurationSubscription?.cancel();
     await _primaryErrorSubscription?.cancel();
     await _incomingErrorSubscription?.cancel();
     await Future.wait([_primaryPlayer.dispose(), _standbyPlayer.dispose()]);
     await _stateChanges.close();
     await _positionChanges.close();
+    await _lyricsPositionChanges.close();
     await _errorChanges.close();
+    await _recoveryMessages.close();
   }
 }

@@ -17,6 +17,9 @@ class LibraryStore {
   static const _historyKey = 'luma-flutter-listening-history';
   static const _queueKey = 'luma-flutter-queue';
   static const _queueIndexKey = 'luma-flutter-queue-index';
+  static const _queueLikedCollectionKey = 'luma-flutter-queue-liked-collection';
+  static const _queueFixedSelectionKey = 'luma-flutter-queue-fixed-selection';
+  static const _queueManuallyClearedKey = 'luma-flutter-queue-manually-cleared';
   static const _currentKey = 'luma-flutter-current';
   static const _playedKey = 'luma-flutter-played-ids';
   static const _dismissedRecommendationsKey =
@@ -58,6 +61,12 @@ class LibraryStore {
       listeningHistory: await _readJsonList(scoped(_historyKey)),
       queue: await readTracks(scoped(_queueKey)),
       queueIndex: prefs.getInt(scoped(_queueIndexKey)) ?? -1,
+      queueIsLikedCollection:
+          prefs.getBool(scoped(_queueLikedCollectionKey)) ?? false,
+      queueIsFixedSelection:
+          prefs.getBool(scoped(_queueFixedSelectionKey)) ?? false,
+      queueManuallyCleared:
+          prefs.getBool(scoped(_queueManuallyClearedKey)) ?? false,
       current: await _readTrack(scoped(_currentKey)),
       playedIds: (prefs.getStringList(scoped(_playedKey)) ?? const <String>[])
           .toSet(),
@@ -87,6 +96,9 @@ class LibraryStore {
     List<Map<String, dynamic>> listeningHistory = const [],
     List<Track> queue = const [],
     int queueIndex = -1,
+    bool queueIsLikedCollection = false,
+    bool queueIsFixedSelection = false,
+    bool queueManuallyCleared = false,
     Track? current,
     Set<String> playedIds = const {},
     Map<String, int> dismissedRecommendationAt = const {},
@@ -140,9 +152,26 @@ class LibraryStore {
     );
     await prefs.setString(
       _scopedKey(_queueKey, profileId),
-      jsonEncode(queue.take(150).map((item) => item.toJson()).toList()),
+      jsonEncode(
+        queue
+            .take(queueIsLikedCollection || queueIsFixedSelection ? 1000 : 150)
+            .map((item) => item.toJson())
+            .toList(),
+      ),
     );
     await prefs.setInt(_scopedKey(_queueIndexKey, profileId), queueIndex);
+    await prefs.setBool(
+      _scopedKey(_queueLikedCollectionKey, profileId),
+      queueIsLikedCollection,
+    );
+    await prefs.setBool(
+      _scopedKey(_queueFixedSelectionKey, profileId),
+      queueIsFixedSelection,
+    );
+    await prefs.setBool(
+      _scopedKey(_queueManuallyClearedKey, profileId),
+      queueManuallyCleared,
+    );
     if (current == null) {
       await prefs.remove(_scopedKey(_currentKey, profileId));
     } else {
@@ -266,6 +295,9 @@ class LibrarySnapshot {
   final List<Map<String, dynamic>> listeningHistory;
   final List<Track> queue;
   final int queueIndex;
+  final bool queueIsLikedCollection;
+  final bool queueIsFixedSelection;
+  final bool queueManuallyCleared;
   final Track? current;
   final Set<String> playedIds;
   final Map<String, int> dismissedRecommendationAt;
@@ -286,6 +318,9 @@ class LibrarySnapshot {
     required this.listeningHistory,
     required this.queue,
     required this.queueIndex,
+    required this.queueIsLikedCollection,
+    required this.queueIsFixedSelection,
+    required this.queueManuallyCleared,
     required this.current,
     required this.playedIds,
     required this.dismissedRecommendationAt,

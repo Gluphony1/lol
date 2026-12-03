@@ -352,6 +352,9 @@ class ProfileSyncRepository {
     required List<Map<String, dynamic>> listeningHistory,
     required List<Track> queue,
     required int queueIndex,
+    bool queueIsLikedCollection = false,
+    bool queueIsFixedSelection = false,
+    bool queueManuallyCleared = false,
     required double volume,
     required String profileName,
     String? profileAccent,
@@ -359,6 +362,7 @@ class ProfileSyncRepository {
     String? profileAvatar,
     bool? publicProfileEnabled,
     Track? current,
+    Map<String, dynamic>? visualTheme,
   }) {
     final cloudHistory = <Map<String, dynamic>>[];
     for (final item in listeningHistory) {
@@ -429,10 +433,22 @@ class ProfileSyncRepository {
       'playbackHistory': cloudRecent,
       // A device-local listening session has its own queue. Sending an empty
       // cloud queue here would make a later sync erase that session remotely.
-      if (current?.isLocal != true) 'upNext': cloudQueue,
+      if (current?.isLocal != true)
+        'upNext': cloudQueue
+            .take(
+              queueIsLikedCollection || queueIsFixedSelection ? 1000 : 150,
+            )
+            .toList(growable: false),
+      if (current?.isLocal != true)
+        'queueIsLikedCollection': queueIsLikedCollection,
+      if (current?.isLocal != true)
+        'queueIsFixedSelection': queueIsFixedSelection,
+      if (current?.isLocal != true)
+        'queueManuallyCleared': queueManuallyCleared,
       if (current?.isLocal != true)
         'historyCursor': cloudQueue.isEmpty ? -1 : max(0, activeCloudIndex),
       'playlists': cloudPlaylists,
+      'visualTheme': ?visualTheme,
     };
   }
 
@@ -554,6 +570,19 @@ Map<String, dynamic> mergeProfileSnapshots(
   }
 
   final result = <String, dynamic>{...remote, ...local};
+  final localVisualTheme = local['visualTheme'];
+  final remoteVisualTheme = remote['visualTheme'];
+  if (localVisualTheme is Map && remoteVisualTheme is Map) {
+    final localUpdatedAt = (localVisualTheme['updatedAt'] as num?)?.toInt() ?? 0;
+    final remoteUpdatedAt = (remoteVisualTheme['updatedAt'] as num?)?.toInt() ?? 0;
+    result['visualTheme'] = localUpdatedAt >= remoteUpdatedAt
+        ? Map<String, dynamic>.from(localVisualTheme)
+        : Map<String, dynamic>.from(remoteVisualTheme);
+  } else if (localVisualTheme is Map) {
+    result['visualTheme'] = Map<String, dynamic>.from(localVisualTheme);
+  } else if (remoteVisualTheme is Map) {
+    result['visualTheme'] = Map<String, dynamic>.from(remoteVisualTheme);
+  }
   result['liked'] = likedIds.toList(growable: false);
   result['removedLikedIds'] = effectiveRemovedLikedIds.toList(growable: false);
   result['likedChanges'] = likedChanges;
@@ -574,10 +603,29 @@ Map<String, dynamic> mergeProfileSnapshots(
   ).take(50).toList(growable: false);
   final localQueue = _trackList(local['upNext']);
   final remoteQueue = _trackList(remote['upNext']);
-  final useLocalQueue = localQueue.isNotEmpty || local.containsKey('upNext');
+  final localCurrent = local['current'];
+  final hasLocalCurrent =
+      localCurrent is Map &&
+      _trackId(Map<String, dynamic>.from(localCurrent)).isNotEmpty;
+  final useLocalQueue =
+      localQueue.isNotEmpty ||
+      local['queueManuallyCleared'] == true ||
+      hasLocalCurrent;
+  final likedQueue = useLocalQueue
+      ? local['queueIsLikedCollection'] == true
+      : remote['queueIsLikedCollection'] == true;
+  final fixedQueue = useLocalQueue
+      ? local['queueIsFixedSelection'] == true
+      : remote['queueIsFixedSelection'] == true;
+  final manuallyClearedQueue = useLocalQueue
+      ? local['queueManuallyCleared'] == true
+      : remote['queueManuallyCleared'] == true;
   result['upNext'] = (useLocalQueue ? localQueue : remoteQueue)
-      .take(150)
+      .take(likedQueue || fixedQueue ? 1000 : 150)
       .toList(growable: false);
+  result['queueIsLikedCollection'] = likedQueue;
+  result['queueIsFixedSelection'] = fixedQueue;
+  result['queueManuallyCleared'] = manuallyClearedQueue;
   result['historyCursor'] = useLocalQueue
       ? local['historyCursor'] ?? -1
       : remote['historyCursor'] ?? -1;

@@ -1,7 +1,8 @@
 const LISTENER_KEY = "luma-listener-identity-v1";
-const LISTENER_ID_KEY = "luma-listener-profile-id-v1";
-const LISTENER_PROFILES_KEY = "luma-listener-profiles-v1";
-const LISTENER_SESSION_KEY = "luma-listener-session-profile-v1";
+export const LISTENER_ID_KEY = "luma-listener-profile-id-v1";
+export const LISTENER_PROFILES_KEY = "luma-listener-profiles-v1";
+export const LISTENER_SESSION_KEY = "luma-listener-session-profile-v1";
+export const SYNC_BRAND_ACCENT_KEY = "luma:sync-brand-accent";
 const LISTENER_DEVICE_KEY = "luma-listener-device-id-v1";
 
 export type ListenerProfile = { id: string; name: string; avatarDataUrl: string; createdAt: number; profileAccent?: string; syncPending?: boolean; deviceId?: string; familySynced?: boolean };

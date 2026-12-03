@@ -22,7 +22,7 @@ export const legacySeedTrackIds: Record<string, string> = {
 
 export const resultColors = ["#ff5ca8", "#60a5fa", "#a78bfa", "#fb7185", "#818cf8", "#22d3ee"];
 export const profileColors = [
-  "#6f66df", "#bc5d3f", "#397a70", "#9a6b24", "#805475",
+  "#8b5cf6", "#bc5d3f", "#397a70", "#9a6b24", "#805475",
   "#4d6b8a", "#c45568", "#6d7d48", "#b8783e", "#3f777f",
   "#8b6f4e", "#606b78",
 ];

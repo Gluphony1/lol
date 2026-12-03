@@ -36,7 +36,86 @@ export const artworkUrl = (coverValue: string | null | undefined, requestedSize 
   return cover;
 };
 
-export const durationLabel = (seconds: number) => `${Math.floor(seconds / 60)}:${Math.floor(seconds % 60).toString().padStart(2, "0")}`;
+const isYouTubeVideoId = (value: string) => /^[\w-]{11}$/.test(value);
+
+export const youtubeThumbnailVideoId = (coverValue: string | null | undefined) => {
+  let candidate = typeof coverValue === "string" ? coverValue.trim() : "";
+  for (let depth = 0; candidate && depth < 3; depth += 1) {
+    try {
+      const url = new URL(candidate, "https://luma.invalid");
+      if (url.pathname.replace(/\/+$/, "").endsWith("/api/luma/artwork")) {
+        const nestedArtwork = url.searchParams.get("url");
+        if (!nestedArtwork || nestedArtwork === candidate) return undefined;
+        candidate = nestedArtwork;
+        continue;
+      }
+      if (!/(?:^|\.)ytimg\.com$/i.test(url.hostname) && !/(?:^|\.)youtube\.com$/i.test(url.hostname)) return undefined;
+      return url.pathname.match(/\/(?:vi|vi_webp|an_webp)\/([\w-]{11})(?:\/|$)/i)?.[1];
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+};
+
+export const normalizeTrackCover = (coverValue: string | null | undefined, videoIdValue: string) => {
+  const cover = typeof coverValue === "string" ? coverValue.trim() : "";
+  const videoId = videoIdValue.trim();
+  const thumbnailVideoId = youtubeThumbnailVideoId(cover);
+  if (isYouTubeVideoId(videoId) && thumbnailVideoId && thumbnailVideoId !== videoId) {
+    return `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  }
+  if (cover) return cover;
+  return isYouTubeVideoId(videoId) ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : "/icon-192.png";
+};
+
+export const durationLabel = (seconds: number) => {
+  const safeSeconds = Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds)) : 0;
+  return `${Math.floor(safeSeconds / 60)}:${String(safeSeconds % 60).padStart(2, "0")}`;
+};
+
+export const parseDurationSeconds = (value: unknown): number | undefined => {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.floor(value);
+  if (typeof value !== "string") return undefined;
+  const parts = value.trim().split(":");
+  if ((parts.length !== 2 && parts.length !== 3) || parts.some((part) => !/^\d+$/.test(part))) return undefined;
+  const values = parts.map(Number);
+  const seconds = values.at(-1)!;
+  const minutes = values.at(-2)!;
+  if (seconds > 59 || (parts.length === 3 && minutes > 59)) return undefined;
+  return parts.length === 3 ? values[0] * 3600 + minutes * 60 + seconds : minutes * 60 + seconds;
+};
+
+const stableTrackHash = (track: Pick<Track, "id" | "videoId" | "title" | "artist">) => {
+  let hash = 2166136261;
+  for (const character of `${track.videoId || track.id}|${track.title}|${track.artist}`) {
+    hash = Math.imul(hash ^ character.charCodeAt(0), 16777619);
+  }
+  return hash >>> 0;
+};
+
+export const normalizeTrackAudioMetadata = (source: Partial<Track> & Partial<ApiTrack>): Pick<Track, "bpm" | "bpmEstimated" | "rootMidi" | "genre"> => {
+  const hash = stableTrackHash({
+    id: source.id || source.videoId || "unknown-track",
+    videoId: source.videoId || source.id || "unknown-track",
+    title: source.title || "Unknown track",
+    artist: source.artist || "Unknown artist",
+  });
+  const suppliedGenre = typeof source.genre === "string" ? source.genre.trim() : "";
+  const album = typeof source.album === "string" ? source.album.trim() : "";
+  const artist = typeof source.artist === "string" ? source.artist.trim() : "";
+  const genreFallback = album && album.toLocaleLowerCase() !== "single" ? album : artist || "Unclassified";
+  const suppliedBpm = typeof source.bpm === "number" && Number.isFinite(source.bpm) && source.bpm >= 40 && source.bpm <= 240
+    ? source.bpm
+    : undefined;
+  const bpm = suppliedBpm !== undefined
+    ? Math.round(suppliedBpm)
+    : 84 + (hash % 53);
+  const rootMidi = typeof source.rootMidi === "number" && Number.isFinite(source.rootMidi) && source.rootMidi >= 0 && source.rootMidi <= 127
+    ? Math.round(source.rootMidi)
+    : 60 + ((hash >>> 9) % 12);
+  return { bpm, bpmEstimated: source.bpmEstimated === true || suppliedBpm === undefined, rootMidi, genre: suppliedGenre || genreFallback };
+};
 
 export const discoveryScore = (value: string, salt: string) => {
   let hash = 2166136261;
@@ -86,18 +165,27 @@ export const uniqueRecordingTracks = (tracks: Track[], excluded: Track[] = []) =
   return unique;
 };
 
-export const mapApiTracks = (items: ApiTrack[]): Track[] => items.map((track, index) => ({
-  id: track.videoId,
-  videoId: track.videoId,
-  title: track.title,
-  artist: track.artist,
-  album: track.album,
-  albumId: track.albumId,
-  cover: track.cover,
-  color: resultColors[index % resultColors.length],
-  duration: durationLabel(track.durationSeconds || 0),
-  reason: track.reason || undefined,
-}));
+export const mapApiTracks = (items: ApiTrack[]): Track[] => items.map((track, index) => {
+  const durationSeconds = parseDurationSeconds(track.durationSeconds) ?? parseDurationSeconds((track as ApiTrack & { duration?: unknown }).duration) ?? 0;
+  const normalized = {
+    id: track.videoId,
+    videoId: track.videoId,
+    title: track.title,
+    artist: track.artist,
+    album: track.album,
+    albumId: track.albumId,
+    cover: normalizeTrackCover(track.cover, track.videoId),
+    color: resultColors[index % resultColors.length],
+    duration: durationLabel(durationSeconds),
+    durationSeconds,
+    bpm: track.bpm ?? undefined,
+    rootMidi: track.rootMidi ?? undefined,
+    genre: track.genre ?? undefined,
+    year: track.year ?? undefined,
+    reason: track.reason || undefined,
+  } satisfies Track;
+  return { ...normalized, ...normalizeTrackAudioMetadata(normalized) };
+});
 
 export const normalizeSavedTrack = (track: Track | null | undefined): Track => {
   const source = track && typeof track === "object"
@@ -110,18 +198,10 @@ export const normalizeSavedTrack = (track: Track | null | undefined): Track => {
   const titleValue = typeof source.title === "string" ? source.title : "";
   const artistValue = typeof source.artist === "string" ? source.artist : "";
   const durationValue = typeof source.duration === "string" ? source.duration.trim() : "";
-  const durationSeconds = typeof source.durationSeconds === "number"
-    ? source.durationSeconds
-    : typeof source.durationSeconds === "string" ? Number(source.durationSeconds) : Number.NaN;
-  const duration = /^\d+(?::\d{1,2}){1,2}$/.test(durationValue)
-    ? durationValue
-    : Number.isFinite(durationSeconds) && durationSeconds >= 0
-      ? durationLabel(durationSeconds)
-      : "0:00";
+  const durationSeconds = parseDurationSeconds(source.durationSeconds) ?? parseDurationSeconds(durationValue);
+  const duration = durationSeconds !== undefined ? durationLabel(durationSeconds) : "0:00";
   const suppliedCover = typeof source.cover === "string" ? source.cover.trim() : "";
-  const cover = suppliedCover || (/^[\w-]{11}$/.test(videoId)
-    ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`
-    : "/icon-192.png");
+  const cover = normalizeTrackCover(suppliedCover, videoId);
   const legacySeedId = legacySeedTrackIds[videoId];
   const canonicalSeed = legacySeedId ? seedTracks.find((seed) => seed.videoId === legacySeedId) : undefined;
   const savedTrack: Track = {
@@ -135,6 +215,12 @@ export const normalizeSavedTrack = (track: Track | null | undefined): Track => {
     cover,
     color: typeof source.color === "string" && source.color.trim() ? source.color.trim() : "",
     duration,
+    durationSeconds,
+    bpm: source.bpm,
+    bpmEstimated: source.bpmEstimated,
+    rootMidi: source.rootMidi,
+    genre: source.genre,
+    year: source.year,
     reason: typeof source.reason === "string" ? source.reason : undefined,
     localUrl: typeof source.localUrl === "string" ? source.localUrl : undefined,
   };
@@ -157,6 +243,18 @@ export const normalizeSavedTrack = (track: Track | null | undefined): Track => {
   // color. Older web code treated color as required and threw while hydrating
   // the whole liked-track list, leaving the library empty.
   const savedColor = hydratedTrack.color || resultColors[discoveryScore(hydratedTrack.videoId || hydratedTrack.id, "saved-track") % resultColors.length];
-  const color = ["#d7ff3f", "#64e4b3", "#38d9a9"].includes(savedColor.toLowerCase()) ? "#8b5cf6" : savedColor;
-  return { ...hydratedTrack, title: title || hydratedTrack.title, artist: artist || hydratedTrack.artist, color };
+  const color = savedColor;
+  const normalizedTitle = title || hydratedTrack.title;
+  const normalizedArtist = artist || hydratedTrack.artist;
+  const normalizedDuration = parseDurationSeconds(hydratedTrack.durationSeconds) ?? parseDurationSeconds(hydratedTrack.duration);
+  const audioMetadata = normalizeTrackAudioMetadata({ ...hydratedTrack, title: normalizedTitle, artist: normalizedArtist });
+  return {
+    ...hydratedTrack,
+    ...audioMetadata,
+    title: normalizedTitle,
+    artist: normalizedArtist,
+    color,
+    duration: normalizedDuration !== undefined ? durationLabel(normalizedDuration) : "0:00",
+    durationSeconds: normalizedDuration,
+  };
 };

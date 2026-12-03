@@ -19,9 +19,9 @@ Future<void> main() async {
       // on every Android build. Keep the media session alive with a dedicated
       // monochrome drawable that Android can render in the notification shade.
       androidNotificationIcon: 'drawable/luma_notification',
-      // Keep the foreground media service active while paused; Android may
-      // otherwise kill it in the lower-priority state.
-      androidStopForegroundOnPause: false,
+      // Release Android's foreground service and wake lock while paused.
+      // Active playback still stays foreground so lock-screen controls work.
+      androidStopForegroundOnPause: true,
       artDownscaleWidth: 512,
       artDownscaleHeight: 512,
     ),

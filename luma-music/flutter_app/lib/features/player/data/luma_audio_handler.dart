@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:audio_service_platform_interface/audio_service_platform_interface.dart';
 import 'package:just_audio/just_audio.dart' show ProcessingState;
 
 import '../../../core/models/track.dart';
@@ -12,6 +13,8 @@ import 'audio_playback_service.dart';
 /// controls.
 class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
   AudioPlaybackService? _playback;
+  Track? _currentTrack;
+  String? _currentArtworkPath;
   VoidCallback? _skipPrevious;
   VoidCallback? _skipNext;
   StreamSubscription<void>? _stateSubscription;
@@ -20,6 +23,7 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
   final Stopwatch _positionClock = Stopwatch()..start();
   Duration? _lastPositionPublish;
   static const _positionPublishInterval = Duration(seconds: 1);
+  static const _stopPlaybackTimeout = Duration(seconds: 3);
 
   void bind({
     required AudioPlaybackService playback,
@@ -41,27 +45,11 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   void updateTrack(Track track, {String? artworkPath}) {
-    final rawArtwork = artworkPath?.trim().isNotEmpty == true
+    _currentTrack = track;
+    _currentArtworkPath = artworkPath?.trim().isNotEmpty == true
         ? artworkPath!.trim()
-        : track.cover.trim();
-    final parsedArtwork = Uri.tryParse(rawArtwork);
-    final artwork = parsedArtwork?.hasScheme == true
-        ? parsedArtwork
-        : rawArtwork.startsWith('/')
-        ? Uri.file(rawArtwork)
         : null;
-    mediaItem.add(
-      MediaItem(
-        id: track.id,
-        title: track.title,
-        artist: track.artist,
-        album: track.album.isEmpty ? null : track.album,
-        duration: track.durationSeconds > 0
-            ? Duration(seconds: track.durationSeconds)
-            : null,
-        artUri: artwork,
-      ),
-    );
+    _publishMediaItem();
     _publishState();
   }
 
@@ -79,8 +67,41 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
 
   @override
   Future<void> stop() async {
-    // The system's stop intent should stop audio, not terminate Luma.
-    await pause();
+    _positionPublishTimer?.cancel();
+    _positionPublishTimer = null;
+    _lastPositionPublish = null;
+    _currentTrack = null;
+    _currentArtworkPath = null;
+    mediaItem.add(null);
+    playbackState.add(
+      PlaybackState(
+        controls: const [],
+        systemActions: const {},
+        processingState: AudioProcessingState.idle,
+        playing: false,
+        updatePosition: Duration.zero,
+        bufferedPosition: Duration.zero,
+        speed: 1,
+      ),
+    );
+    try {
+      await _playback?.stop().timeout(_stopPlaybackTimeout);
+    } catch (_) {}
+    await super.stop();
+  }
+
+  @override
+  Future<void> onTaskRemoved() async {
+    // Removing Luma from Recents should not leave an audio service running.
+    await stop();
+    try {
+      // Request the native stop directly as well as publishing idle. This is
+      // idempotent and avoids relying only on the package's idle-state watcher.
+      await AudioServicePlatform.instance
+          .stopService(const StopServiceRequest())
+          .timeout(_stopPlaybackTimeout);
+    } catch (_) {}
+    await super.onTaskRemoved();
   }
 
   @override
@@ -100,6 +121,11 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
   }
 
   void _schedulePositionPublish() {
+    if (_playback?.isPlaying != true) {
+      _positionPublishTimer?.cancel();
+      _positionPublishTimer = null;
+      return;
+    }
     final last = _lastPositionPublish;
     if (last == null) {
       _publishState();
@@ -120,6 +146,7 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
   void _publishState() {
     final playback = _playback;
     if (playback == null) return;
+    _publishMediaItem();
     _positionPublishTimer?.cancel();
     _positionPublishTimer = null;
     _lastPositionPublish = _positionClock.elapsed;
@@ -147,6 +174,45 @@ class LumaAudioHandler extends BaseAudioHandler with SeekHandler {
         updatePosition: playback.activePosition,
         bufferedPosition: playback.activeBufferedPosition,
         speed: playback.activeSpeed,
+      ),
+    );
+  }
+
+  void _publishMediaItem() {
+    final track = _currentTrack;
+    if (track == null) return;
+
+    final rawArtwork = _currentArtworkPath ?? track.cover.trim();
+    final parsedArtwork = Uri.tryParse(rawArtwork);
+    final artwork = parsedArtwork?.hasScheme == true
+        ? parsedArtwork
+        : rawArtwork.startsWith('/')
+        ? Uri.file(rawArtwork)
+        : null;
+    final playback = _playback;
+    final duration = track.durationSeconds > 0
+        ? Duration(seconds: track.durationSeconds)
+        : playback?.activeTrackId == track.id
+        ? playback?.activeDuration
+        : null;
+    final previous = mediaItem.valueOrNull;
+    if (previous != null &&
+        previous.id == track.id &&
+        previous.title == track.title &&
+        previous.artist == track.artist &&
+        previous.album == (track.album.isEmpty ? null : track.album) &&
+        previous.duration == duration &&
+        previous.artUri == artwork) {
+      return;
+    }
+    mediaItem.add(
+      MediaItem(
+        id: track.id,
+        title: track.title,
+        artist: track.artist,
+        album: track.album.isEmpty ? null : track.album,
+        duration: duration,
+        artUri: artwork,
       ),
     );
   }

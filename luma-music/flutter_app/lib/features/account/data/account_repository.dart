@@ -90,10 +90,36 @@ class AccountRepository {
     );
     await _googleInitialization;
 
-    final account = await _google.authenticate();
-    final authorization = await account.authorizationClient.authorizeScopes(
-      const ['openid', 'email', 'profile'],
-    );
+    // Clear Credential Manager's remembered account before opening the
+    // account picker. This lets a listener switch Google accounts without
+    // accidentally reusing the previous Android credential.
+    try {
+      await _google.signOut();
+    } catch (_) {
+      // Continue to the picker; the user can still select the intended account.
+    }
+
+    late final GoogleSignInAccount account;
+    try {
+      account = await _google.authenticate();
+    } on GoogleSignInException catch (error) {
+      throw AccountRepositoryException(
+        _googleSignInFailure(error, 'account selection'),
+      );
+    }
+
+    late final GoogleSignInClientAuthorization authorization;
+    try {
+      authorization = await account.authorizationClient.authorizeScopes(const [
+        'openid',
+        'email',
+        'profile',
+      ]);
+    } on GoogleSignInException catch (error) {
+      throw AccountRepositoryException(
+        _googleSignInFailure(error, 'account authorization'),
+      );
+    }
     final payload = await _request(
       'POST',
       '/api/auth/google',
@@ -111,6 +137,37 @@ class AccountRepository {
     );
     await _storeGoogleIdentity(session);
     return session;
+  }
+
+  /// Requests YouTube read access only after the listener starts a likes import.
+  /// The short-lived access token is returned to the caller and is never saved.
+  Future<({String email, String accessToken})> authorizeYouTubeReadAccess({
+    String? expectedEmail,
+  }) async {
+    if (_googleWebClientId.isEmpty) {
+      throw const AccountRepositoryException(
+        'Google sign-in needs the Luma web OAuth client ID.',
+      );
+    }
+    _googleInitialization ??= _google.initialize(
+      serverClientId: _googleWebClientId,
+    );
+    await _googleInitialization;
+
+    final account = await _google.authenticate();
+    final authorizedEmail = account.email.trim();
+    if (expectedEmail != null &&
+        expectedEmail.trim().isNotEmpty &&
+        authorizedEmail.toLowerCase() != expectedEmail.trim().toLowerCase()) {
+      throw const AccountRepositoryException(
+        'The selected Google account is different from the Google account connected to this Luma profile.',
+      );
+    }
+
+    final authorization = await account.authorizationClient.authorizeScopes(
+      const ['https://www.googleapis.com/auth/youtube.readonly'],
+    );
+    return (email: authorizedEmail, accessToken: authorization.accessToken);
   }
 
   Future<GoogleAccountSession?> restoreSession() async {
@@ -398,6 +455,23 @@ class AccountRepository {
         name: await _secureStorage.read(key: _nameKey) ?? '',
         avatarUrl: await _secureStorage.read(key: _avatarKey) ?? '',
       );
+
+  String _googleSignInFailure(GoogleSignInException error, String step) {
+    return switch (error.code) {
+      GoogleSignInExceptionCode.canceled =>
+        'Google canceled $step or Android rejected the credential. Check the Android OAuth client package name and signing SHA-1 in Google Cloud, then try again.',
+      GoogleSignInExceptionCode.clientConfigurationError => 'Google sign-in is misconfigured for Android. Check the OAuth client, package name, and signing SHA-1 in Google Cloud.',
+      GoogleSignInExceptionCode.providerConfigurationError =>
+        'Google Play services could not complete $step. Update Google Play services and try again.',
+      GoogleSignInExceptionCode.userMismatch =>
+        'Android returned a different Google account during $step. Choose the same account throughout the sign-in flow.',
+      GoogleSignInExceptionCode.uiUnavailable => 'Android could not open the Google account picker. Close other sign-in windows and try again.',
+      GoogleSignInExceptionCode.interrupted =>
+        'Google sign-in was interrupted during $step. Try again.',
+      GoogleSignInExceptionCode.unknownError =>
+        'Google sign-in failed during $step (unknown Google credential error).',
+    };
+  }
 }
 
 class GoogleAccountSession {

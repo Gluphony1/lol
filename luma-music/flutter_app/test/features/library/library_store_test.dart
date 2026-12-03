@@ -36,6 +36,73 @@ void main() {
   });
 
   test(
+    'an explicitly cleared queue stays empty per listener profile',
+    () async {
+      final store = LibraryStore();
+      final current = _offlineTrack('current');
+
+      await store.save(
+        liked: const [],
+        recent: [current],
+        playlists: const [],
+        queue: const [],
+        queueIndex: -1,
+        queueManuallyCleared: true,
+        current: current,
+        profileId: 'listener-one',
+      );
+
+      final restored = await store.load(profileId: 'listener-one');
+      final otherProfile = await store.load(profileId: 'listener-two');
+      expect(restored.queue, isEmpty);
+      expect(restored.queueManuallyCleared, isTrue);
+      expect(otherProfile.queueManuallyCleared, isFalse);
+    },
+  );
+
+  test(
+    'cleared upcoming tracks keep the current track without refilling',
+    () async {
+      final store = LibraryStore();
+      final current = _offlineTrack('current');
+
+      await store.save(
+        liked: const [],
+        recent: [current],
+        playlists: const [],
+        queue: [current],
+        queueIndex: 0,
+        queueManuallyCleared: true,
+        current: current,
+        profileId: 'listener-profile',
+      );
+
+      final restored = await store.load(profileId: 'listener-profile');
+      expect(restored.queue.map((track) => track.id), ['current']);
+      expect(restored.current?.id, 'current');
+      expect(restored.queueManuallyCleared, isTrue);
+
+      await store.save(
+        liked: const [],
+        recent: [current],
+        playlists: const [],
+        queue: [current, _offlineTrack('new-choice')],
+        queueIndex: 0,
+        queueManuallyCleared: false,
+        current: current,
+        profileId: 'listener-profile',
+      );
+
+      final restarted = await store.load(profileId: 'listener-profile');
+      expect(restarted.queue.map((track) => track.id), [
+        'current',
+        'new-choice',
+      ]);
+      expect(restarted.queueManuallyCleared, isFalse);
+    },
+  );
+
+  test(
     'dismissed queue recommendations persist per listener profile',
     () async {
       final store = LibraryStore();

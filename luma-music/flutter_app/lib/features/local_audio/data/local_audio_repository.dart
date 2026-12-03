@@ -109,13 +109,39 @@ class LocalAudioRepository {
   /// so use normalized tags and duration as a second identity signal.
   static List<Track> merge(Iterable<Track> existing, Iterable<Track> incoming) {
     final result = <Track>[];
+    final ids = <String>{};
+    final candidatesByTitleAndDuration = <(String, int), List<Track>>{};
     for (final track in [...existing, ...incoming]) {
-      if (track.id.isEmpty ||
-          result.any((candidate) => candidate.id == track.id)) {
-        continue;
+      if (track.id.isEmpty || ids.contains(track.id)) continue;
+
+      final title = _normalize(track.title);
+      var isDuplicateAudio = false;
+      if (title.isNotEmpty) {
+        final firstDuration = track.durationSeconds > 3
+            ? track.durationSeconds - 3
+            : 0;
+        final lastDuration = track.durationSeconds + 3;
+        for (
+          var duration = firstDuration;
+          duration <= lastDuration && !isDuplicateAudio;
+          duration++
+        ) {
+          final bucket = candidatesByTitleAndDuration[(title, duration)];
+          if (bucket == null) continue;
+          isDuplicateAudio = bucket.any(
+            (candidate) => _sameAudio(candidate, track),
+          );
+        }
       }
-      if (result.any((candidate) => _sameAudio(candidate, track))) continue;
+
+      if (isDuplicateAudio) continue;
       result.add(track);
+      ids.add(track.id);
+      if (title.isNotEmpty) {
+        candidatesByTitleAndDuration
+            .putIfAbsent((title, track.durationSeconds), () => <Track>[])
+            .add(track);
+      }
     }
     return result;
   }

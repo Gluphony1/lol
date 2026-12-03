@@ -6,7 +6,6 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/services.dart';
@@ -17,6 +16,8 @@ import 'package:just_audio/just_audio.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:luma_music_mobile/features/player/domain/lyric_catalog_matcher.dart';
+import 'package:luma_music_mobile/features/catalog/domain/offline_track_search.dart';
 
 import '../../../core/models/track.dart';
 import '../../../core/models/lyric_line.dart';
@@ -24,6 +25,7 @@ import '../../../core/models/playlist.dart';
 import '../../../core/di/providers.dart';
 import '../../../core/layout/window_size_class.dart';
 import '../../../core/theme/luma_theme.dart';
+import '../../../core/theme/luma_visual_theme.dart';
 import '../../../core/theme/artwork_accent.dart';
 import '../../account/data/account_repository.dart';
 import '../../account/data/profile_sync_repository.dart';
@@ -36,6 +38,9 @@ import '../../library/data/library_store.dart';
 import '../../library/data/playlist_import_repository.dart';
 import '../../library/presentation/track_cover.dart';
 import '../../library/presentation/track_row_tile.dart';
+import '../../library/presentation/youtube_likes_import_dialog.dart';
+import '../../studio/presentation/studio_view.dart';
+import 'alphabet_scrubber.dart';
 import 'mini_player_bar.dart';
 import 'mood_genre_carousel.dart';
 import 'recent_tracks_section.dart';
@@ -48,6 +53,10 @@ import '../../player/data/audio_playback_service.dart';
 import '../../player/data/listening_room_repository.dart';
 import '../../player/domain/listening_room.dart';
 import '../../player/domain/listening_room_track_policy.dart';
+import '../../player/domain/manual_skip_state.dart';
+import '../../player/domain/playback_queue_policy.dart';
+import '../../player/domain/queue_refill_request_gate.dart';
+import '../../player/domain/queue_cursor.dart';
 import '../../player/data/luma_audio_handler.dart';
 import '../../player/presentation/now_playing_sheet.dart';
 import '../../player/presentation/queue_sheet.dart';
@@ -58,6 +67,8 @@ enum _DeviceTrackSort { title, modified, manual }
 enum _LibraryTrackSort { collection, title, artist, year, genre, recent }
 
 enum _LibrarySearchWithin { all, artist, year, genre }
+
+enum _PlaylistVisibilityFilter { all, publicOnly, privateOnly }
 
 typedef _CatalogRoute = ({
   SearchEntity entity,
@@ -100,6 +111,16 @@ class LumaHome extends ConsumerStatefulWidget {
 
 class _LumaHomeState extends ConsumerState<LumaHome>
     with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  static const _navBrowse = 0;
+  static const _navSearch = 1;
+  static const _navStudio = 2;
+  static const _navLibrary = 3;
+  static const _navMore = 4;
+  static const _navAlbums = 5;
+  static const _navArtists = 6;
+  static const _maxOnlineQueueTracks = 150;
+  static const _maxLikedQueueTracks = 1000;
+
   static const _native = MethodChannel('luma/native');
   static const _searchDebounce = Duration(milliseconds: 280);
   static const _searchHints = <String>['Search', 'Artists', 'Albums'];
@@ -109,23 +130,49 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _searchHints.first,
   );
   final _libraryTrackSearch = TextEditingController();
+  Timer? _librarySearchDebounce;
+  late final PageController _pageController = PageController(
+    initialPage: _navIndex.clamp(0, 4),
+  );
+  LumaVisualTheme _visualTheme = LumaVisualTheme.defaults;
+  int _visualThemeUpdatedAt = 0;
+  _PlaylistVisibilityFilter _playlistVisibilityFilter =
+      _PlaylistVisibilityFilter.all;
+  List<Track>? _cachedLetterIndexSource;
+  LibraryLetterIndex _cachedLetterIndex = LibraryLetterIndex.empty;
+  List<Track>? _libraryTrackMetadataSource;
+  final Map<
+    String,
+    ({
+      String title,
+      String sortKey,
+      String letter,
+      String artistSortKey,
+      String yearSortKey,
+      String genreSortKey,
+      int yearNumber,
+    })
+  >
+  _libraryTrackMetadata = {};
+  List<Track>? _cachedVisibleCollection;
+  List<Track>? _cachedVisibleTracks;
+  int _cachedVisibleLibraryIndex = -1;
+  String? _cachedVisiblePlaylistId;
+  String? _cachedVisibleQuery;
+  _LibrarySearchWithin? _cachedVisibleSearchWithin;
+  _LibraryTrackSort? _cachedVisibleSort;
+  _DeviceTrackSort? _cachedVisibleDeviceSort;
   final _exploreScrollController = ScrollController();
   final _libraryScrollController = ScrollController();
   final _libraryRowsStartKey = GlobalKey();
-  final _libraryRowsEndKey = GlobalKey();
   double? _libraryRowsStartOffset;
-  double? _libraryRowsEndOffset;
-  bool _showLibraryLetterRail = false;
   bool _searchBarFocused = false;
   bool _libraryScrubCheckQueued = false;
-  bool _libraryLetterScrubbing = false;
-  int _libraryScrubGeneration = 0;
+  bool _primingLibraryTrackCache = false;
   final Map<String, GlobalKey> _libraryTrackKeys = {};
-  Timer? _libraryScrubHintTimer;
   Timer? _searchHintTimer;
   int _searchHintIndex = 0;
   String _lastHapticSearchText = '';
-  late final AnimationController _navigationTransitionController;
   final _random = Random();
   final Map<String, SearchBundle> _searchSuggestionCache = {};
   final Map<String, Future<SearchBundle>> _searchSuggestionRequests = {};
@@ -136,8 +183,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   bool _audioWarmupRunning = false;
   StreamSubscription<void>? _playerStateSubscription;
   StreamSubscription<PlayerException>? _playerErrorSubscription;
+  StreamSubscription<String>? _playbackRecoverySubscription;
   StreamSubscription<Duration>? _playbackPositionSubscription;
   StreamSubscription<Uri>? _appLinkSubscription;
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   late final ListeningRoomRepository _listeningRoomRepository;
   final ValueNotifier<ListenTogetherViewState> _listenTogetherView =
       ValueNotifier(const ListenTogetherViewState());
@@ -150,6 +199,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   DateTime? _lastListeningRoomHostSync;
   Future<void> _librarySaveTail = Future<void>.value();
   bool _libraryLoaded = false;
+  bool? _hasNetworkConnectivity;
 
   AudioPlaybackService get _playback => ref.read(audioPlaybackServiceProvider);
   LumaAudioHandler get _audioHandler => ref.read(lumaAudioHandlerProvider);
@@ -174,6 +224,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   int _genreRequestId = 0;
   int _lastGenreAutoLoadCount = -1;
   int _artistRotation = 0;
+  int _surpriseMeTurns = 0;
+  bool _surpriseMeLoading = false;
   bool _browseRecentCompact = false;
   bool _browseRecentShuffled = false;
   bool _uiPreferencesLoaded = false;
@@ -184,23 +236,17 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   int _searchSuggestionGeneration = 0;
   int _activeSuggestionGeneration = 0;
   String? _activeSuggestionQuery;
+  String? _activeSearchQueueQuery;
   bool _preserveSearchQueryOnClose = false;
   int _navIndex = 0;
-  double _compactNavDragDistance = 0;
-  Offset? _compactNavDragStartPosition;
-  int? _compactNavPointer;
-  VelocityTracker? _compactNavVelocityTracker;
-  bool _compactNavAxisResolved = false;
-  bool _compactNavHorizontalGesture = false;
-  bool _compactNavHorizontalChildScroll = false;
-  final ValueNotifier<double> _compactNavDragOffset = ValueNotifier(0);
-  double _navigationTransitionDirection = 1;
   int _libraryIndex = 0;
+  final List<int> _navigationHistory = [];
+  final List<int> _libraryFilterHistory = [];
+  final Set<String> _failedProfileAvatarUrls = <String>{};
+  final Set<String> _selectedLibraryTrackIds = {};
   String _libraryTrackQuery = '';
   _LibraryTrackSort _libraryTrackSort = _LibraryTrackSort.collection;
   _LibrarySearchWithin _librarySearchWithin = _LibrarySearchWithin.all;
-  String? _libraryScrubLetter;
-  String? _lastLibraryScrubLetter;
   bool _loading = true;
   bool _loadingMoreDiscover = false;
   bool _loadingRecommendations = false;
@@ -256,6 +302,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   String? _queueRecommendationsKey;
   List<Track> _queue = [];
   int _queueIndex = -1;
+  int _playSelectionGeneration = 0;
+  Timer? _manualSkipTimer;
+  final ManualSkipState _manualSkipState = ManualSkipState();
+  bool _manualSkipPlaybackRunning = false;
+  bool _queueUsesLikedCollection = false;
+  bool _queueIsFixedSelection = false;
+  bool _queueManuallyCleared = false;
+  int _queueRevision = 0;
+  final QueueRefillRequestGate<List<Track>> _queuedQueueSuggestions =
+      QueueRefillRequestGate<List<Track>>();
   final ValueNotifier<QueueSnapshot> _queueSnapshot =
       ValueNotifier<QueueSnapshot>(
         const QueueSnapshot(
@@ -271,6 +327,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   Timer? _maintenanceTimer;
   final Set<String> _playedTrackIds = {};
   final Set<String> _artworkBackfillRequests = {};
+  bool _artworkBackfillRunning = false;
   Map<String, int> _dismissedRecommendationAt = {};
   List<Track> _liked = [];
   Set<String> _removedLikedIds = {};
@@ -314,11 +371,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         error: error,
       ),
     );
-    _navigationTransitionController = AnimationController(
-      vsync: this,
-      duration: LumaMotion.ui,
-      value: 1,
-    );
     WidgetsBinding.instance.addObserver(this);
     _searchHintTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       if (!mounted ||
@@ -331,7 +383,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _searchHint.value = _searchHints[_searchHintIndex];
     });
     _exploreScrollController.addListener(_onExploreScroll);
-    _libraryScrollController.addListener(_updateLibraryScrubberVisibility);
+    _watchNetworkConnectivity();
     _audioHandler.bind(
       playback: _playback,
       onPrevious: () => _step(-1),
@@ -341,9 +393,58 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _boot();
   }
 
+  @override
+  void setState(VoidCallback fn) {
+    super.setState(() {
+      fn();
+      // Keep filtering, sorting, normalized title metadata, and A–Z offsets
+      // out of build(). List data and library controls change through setState.
+      _primeLibraryTrackCaches();
+    });
+  }
+
   void _handleSearchBarFocusChange() {
     if (!mounted) return;
     setState(() => _searchBarFocused = _searchBarFocusNode.hasFocus);
+  }
+
+  void _watchNetworkConnectivity() {
+    final connectivity = Connectivity();
+    _connectivitySubscription = connectivity.onConnectivityChanged.listen(
+      _applyConnectivityResults,
+      onError: (Object _) {},
+    );
+    unawaited(() async {
+      try {
+        _applyConnectivityResults(await connectivity.checkConnectivity());
+      } catch (_) {
+        // Network status only changes artwork presentation and recovery.
+      }
+    }());
+  }
+
+  void _applyConnectivityResults(List<ConnectivityResult> results) {
+    if (!mounted) return;
+    final available = results.any(
+      (result) => result != ConnectivityResult.none,
+    );
+    _playback.updateNetworkAvailability(available);
+    final previouslyAvailable = _hasNetworkConnectivity;
+    if (previouslyAvailable == available) return;
+    setState(() => _hasNetworkConnectivity = available);
+    _notifyPlayerUiChanged();
+    if (available && previouslyAvailable == false) {
+      unawaited(_refreshCloudLibrary());
+      final sync = ref.read(profileSyncRepositoryProvider);
+      unawaited(sync.flushPending());
+      unawaited(sync.flushPendingReports());
+      unawaited(sync.flushPendingPlaylistActions());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _navIndex == _navLibrary && _libraryIndex == 2) {
+          unawaited(_backfillDownloadedArtwork());
+        }
+      });
+    }
   }
 
   void _onExploreScroll() {
@@ -366,49 +467,26 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   void _updateLibraryScrubberVisibility() {
     if (!_libraryScrollController.hasClients) {
-      _libraryRowsStartOffset = null;
-      _libraryRowsEndOffset = null;
-      if (_showLibraryLetterRail && mounted) {
-        setState(() => _showLibraryLetterRail = false);
+      if (_libraryRowsStartOffset != null) {
+        _libraryRowsStartOffset = null;
+        if (mounted) setState(() {});
       }
       return;
     }
-    final position = _libraryScrollController.position;
     final startContext = _libraryRowsStartKey.currentContext;
     if (startContext != null && startContext.mounted) {
       final renderObject = startContext.findRenderObject();
       if (renderObject != null && renderObject.attached) {
-        _libraryRowsStartOffset = RenderAbstractViewport.of(renderObject)
+        final nextOffset = RenderAbstractViewport.of(renderObject)
             .getOffsetToReveal(renderObject, 0)
             .offset;
+        final previousOffset = _libraryRowsStartOffset;
+        if (previousOffset == null ||
+            (previousOffset - nextOffset).abs() > .5) {
+          _libraryRowsStartOffset = nextOffset;
+          if (mounted) setState(() {});
+        }
       }
-    }
-    final endContext = _libraryRowsEndKey.currentContext;
-    _libraryRowsEndOffset = null;
-    if (endContext != null && endContext.mounted) {
-      final renderObject = endContext.findRenderObject();
-      if (renderObject != null && renderObject.attached) {
-        _libraryRowsEndOffset = RenderAbstractViewport.of(renderObject)
-            .getOffsetToReveal(renderObject, 1)
-            .offset;
-      }
-    }
-    final isDeviceLibrary = _selectedPlaylistId == null && _libraryIndex == 3;
-    final sectionedByTitle = isDeviceLibrary
-        ? _deviceSort == _DeviceTrackSort.title
-        : _libraryTrackSort == _LibraryTrackSort.title;
-    final eligible =
-        _navIndex == 2 && sectionedByTitle && _visibleTracks.isNotEmpty;
-    final startOffset = _libraryRowsStartOffset;
-    final endOffset = _libraryRowsEndOffset;
-    final shouldShow =
-        eligible &&
-        startOffset != null &&
-        endOffset != null &&
-        position.pixels + position.viewportDimension >= startOffset &&
-        position.pixels <= endOffset;
-    if (shouldShow != _showLibraryLetterRail && mounted) {
-      setState(() => _showLibraryLetterRail = shouldShow);
     }
   }
 
@@ -422,15 +500,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   void _resetLibraryScrubberState() {
-    _libraryScrubGeneration++;
-    _libraryScrubHintTimer?.cancel();
-    _libraryScrubHintTimer = null;
-    _lastLibraryScrubLetter = null;
-    _libraryScrubLetter = null;
-    _libraryLetterScrubbing = false;
     _libraryRowsStartOffset = null;
-    _libraryRowsEndOffset = null;
-    _showLibraryLetterRail = false;
   }
 
   @override
@@ -490,6 +560,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             'This version could not be played. Try another recording.',
       );
     });
+    _playbackRecoverySubscription = _playback.recoveryMessages.listen((
+      message,
+    ) {
+      if (!mounted) return;
+      setState(() => _message = message);
+    });
   }
 
   Future<void> _restartRepeatedTrack() async {
@@ -504,6 +580,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   Future<void> _boot() async {
+    _cloudProfileId = await ref
+        .read(accountRepositoryProvider)
+        .activeProfileId();
     await _loadUiPreferences();
     if (!mounted) return;
     final profileSync = ref.read(profileSyncRepositoryProvider);
@@ -523,6 +602,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       final port = await _native.invokeMethod<int>('getServerPort') ?? 0;
       if (port > 0) {
         _baseUrl = 'http://127.0.0.1:$port';
+        ref.read(lumaApiBaseUrlProvider.notifier).update(_baseUrl);
         break;
       }
       await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -561,30 +641,228 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           preferences.getBool('luma-ui-browse-recent-compact') ?? false;
       _followedArtistKeys =
           preferences.getStringList('luma-followed-artists')?.toSet() ?? {};
+      _visualTheme = _loadVisualThemeFromPrefs(
+        preferences,
+        profileId: _cloudProfileId,
+        allowLegacyMigration: true,
+      );
+      _dynamicArtworkColorEnabled = _visualTheme.dynamicAlbumAccent;
+      _seekBarStyle = switch (_visualTheme.seekbarMode) {
+        StudioSeekbarMode.wave => SeekBarStyle.wave,
+        StudioSeekbarMode.glow => SeekBarStyle.bars,
+        StudioSeekbarMode.clean => SeekBarStyle.line,
+      };
       _uiPreferencesLoaded = true;
     });
+    if (_visualTheme.playbackRate != 1.0) {
+      unawaited(_playback.setSpeed(_visualTheme.playbackRate));
+    }
+    unawaited(_playback.setEqualizerPreset(_visualTheme.eqPreset));
+    unawaited(
+      _persistStudioThemeSnapshot(
+        _visualTheme,
+        _visualThemeUpdatedAt,
+        _cloudProfileId,
+      ),
+    );
     _artworkThemeTrackKey = null;
     _scheduleArtworkThemeUpdate();
   }
 
-  Future<void> _setDynamicArtworkColorEnabled(bool enabled) async {
-    setState(() => _dynamicArtworkColorEnabled = enabled);
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.setBool('luma-ui-dynamic-artwork-color', enabled);
-    if (!mounted) return;
-    _artworkThemeTrackKey = null;
-    _scheduleArtworkThemeUpdate();
-  }
+  String _studioThemePrefsKey(String? profileId) =>
+      'luma-studio-theme-${profileId?.isNotEmpty == true ? profileId : 'device'}';
 
-  Future<void> _setSeekBarStyle(SeekBarStyle style) async {
-    setState(() => _seekBarStyle = style);
-    final preferences = await SharedPreferences.getInstance();
-    await preferences.setString('luma-ui-seek-bar-style', style.name);
-    await preferences.setBool(
-      'luma-ui-waveform-scrubber',
-      style == SeekBarStyle.bars,
+  LumaVisualTheme _loadVisualThemeFromPrefs(
+    SharedPreferences prefs, {
+    String? profileId,
+    bool allowLegacyMigration = false,
+  }) {
+    final encoded = prefs.getString(_studioThemePrefsKey(profileId));
+    if (encoded != null) {
+      try {
+        final snapshot = Map<String, dynamic>.from(jsonDecode(encoded) as Map);
+        final rawUpdatedAt = snapshot['updatedAt'];
+        _visualThemeUpdatedAt = rawUpdatedAt is num
+            ? rawUpdatedAt.toInt().clamp(0, 9999999999999).toInt()
+            : 0;
+        return LumaVisualTheme.fromJson(snapshot);
+      } catch (_) {
+        // Fall back to the legacy preference keys and recover on the next save.
+      }
+    }
+    _visualThemeUpdatedAt = 0;
+    if (!allowLegacyMigration) return LumaVisualTheme.defaults;
+    final surfaceName = prefs.getString('luma-studio-surface');
+    final finishName = prefs.getString('luma-studio-finish');
+    final frameName = prefs.getString('luma-studio-frame');
+    final cornersName = prefs.getString('luma-studio-corners');
+    final glowName = prefs.getString('luma-studio-glow');
+    final seekbarName = prefs.getString('luma-studio-seekbar');
+    final rowDensityName = prefs.getString('luma-studio-row-density');
+    final eqName = prefs.getString('luma-studio-eq');
+    final accentValue = prefs.getInt('luma-studio-accent');
+    final dynamicAccent =
+        prefs.getBool('luma-ui-dynamic-artwork-color') ?? true;
+    final rate = prefs.getDouble('luma-studio-rate') ?? 1.0;
+
+    return LumaVisualTheme(
+      surfaceTheme: SurfaceTheme.values.firstWhere(
+        (v) => v.name == surfaceName,
+        orElse: () => SurfaceTheme.obsidian,
+      ),
+      cardFinish: CardFinish.values.firstWhere(
+        (v) => v.name == finishName,
+        orElse: () => CardFinish.matte,
+      ),
+      coverFrame: CoverFrameStyle.values.firstWhere(
+        (v) => v.name == frameName,
+        orElse: () => CoverFrameStyle.rounded,
+      ),
+      cornerStyle: CornerStyle.values.firstWhere(
+        (v) => v.name == cornersName,
+        orElse: () => CornerStyle.soft,
+      ),
+      glowLevel: GlowLevel.values.firstWhere(
+        (v) => v.name == glowName,
+        orElse: () => GlowLevel.subtle,
+      ),
+      seekbarMode: StudioSeekbarMode.values.firstWhere(
+        (v) => v.name == seekbarName,
+        orElse: () => StudioSeekbarMode.wave,
+      ),
+      rowDensity: StudioRowDensity.values.firstWhere(
+        (v) => v.name == rowDensityName,
+        orElse: () => StudioRowDensity.standard,
+      ),
+      eqPreset: LumaEqPreset.values.firstWhere(
+        (v) => v.name == eqName,
+        orElse: () => LumaEqPreset.balanced,
+      ),
+      playbackRate: rate,
+      customAccent: accentValue != null ? Color(accentValue) : LumaColors.lime,
+      dynamicAlbumAccent: dynamicAccent,
     );
   }
+
+  Future<Map<String, dynamic>> _readStudioThemeSnapshot(
+    String? profileId,
+  ) async {
+    final preferences = await SharedPreferences.getInstance();
+    final encoded = preferences.getString(_studioThemePrefsKey(profileId));
+    if (encoded != null) {
+      try {
+        return Map<String, dynamic>.from(jsonDecode(encoded) as Map);
+      } catch (_) {
+        // Treat a damaged local value as an uncustomized theme.
+      }
+    }
+    return {...LumaVisualTheme.defaults.toJson(), 'updatedAt': 0};
+  }
+
+  Future<void> _persistStudioThemeSnapshot(
+    LumaVisualTheme theme,
+    int updatedAt,
+    String? profileId,
+  ) async {
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setString(
+      _studioThemePrefsKey(profileId),
+      jsonEncode({...theme.toJson(), 'updatedAt': updatedAt}),
+    );
+  }
+
+  Future<void> _activateLocalStudioTheme(String? profileId) async {
+    final snapshot = await _readStudioThemeSnapshot(profileId);
+    _applyStudioThemeSnapshot(snapshot, persist: false);
+  }
+
+  void _applyStudioThemeSnapshot(
+    Map<String, dynamic>? snapshot, {
+    bool persist = true,
+  }) {
+    if (snapshot == null) return;
+    final next = LumaVisualTheme.fromJson(snapshot);
+    final rawUpdatedAt = snapshot['updatedAt'];
+    final updatedAt = rawUpdatedAt is num
+        ? rawUpdatedAt.toInt().clamp(0, 9999999999999).toInt()
+        : 0;
+    final changed =
+        jsonEncode(next.toJson()) != jsonEncode(_visualTheme.toJson()) ||
+        updatedAt != _visualThemeUpdatedAt;
+    if (!changed) return;
+    final previousRate = _visualTheme.playbackRate;
+    final previousEq = _visualTheme.eqPreset;
+    final previousDynamic = _visualTheme.dynamicAlbumAccent;
+    setState(() {
+      _visualTheme = next;
+      _visualThemeUpdatedAt = updatedAt;
+      _dynamicArtworkColorEnabled = next.dynamicAlbumAccent;
+      _seekBarStyle = switch (next.seekbarMode) {
+        StudioSeekbarMode.wave => SeekBarStyle.wave,
+        StudioSeekbarMode.glow => SeekBarStyle.bars,
+        StudioSeekbarMode.clean => SeekBarStyle.line,
+      };
+    });
+    if (previousRate != next.playbackRate) {
+      unawaited(_playback.setSpeed(next.playbackRate));
+    }
+    if (previousEq != next.eqPreset) {
+      unawaited(_playback.setEqualizerPreset(next.eqPreset));
+    }
+    if (previousDynamic != next.dynamicAlbumAccent ||
+        !next.dynamicAlbumAccent) {
+      _artworkThemeTrackKey = null;
+      _scheduleArtworkThemeUpdate();
+    }
+    if (persist) {
+      unawaited(_persistStudioThemeSnapshot(next, updatedAt, _cloudProfileId));
+    }
+  }
+
+  Future<void> _setVisualTheme(LumaVisualTheme next) async {
+    final prevRate = _visualTheme.playbackRate;
+    final prevEqPreset = _visualTheme.eqPreset;
+    final prevDynamic = _visualTheme.dynamicAlbumAccent;
+    final nextSeekBarStyle = switch (next.seekbarMode) {
+      StudioSeekbarMode.wave => SeekBarStyle.wave,
+      StudioSeekbarMode.glow => SeekBarStyle.bars,
+      StudioSeekbarMode.clean => SeekBarStyle.line,
+    };
+    setState(() {
+      _visualTheme = next;
+      _visualThemeUpdatedAt = DateTime.now().millisecondsSinceEpoch;
+      _dynamicArtworkColorEnabled = next.dynamicAlbumAccent;
+      _seekBarStyle = nextSeekBarStyle;
+    });
+    if (prevRate != next.playbackRate) {
+      unawaited(_playback.setSpeed(next.playbackRate));
+    }
+    if (prevEqPreset != next.eqPreset) {
+      unawaited(_playback.setEqualizerPreset(next.eqPreset));
+    }
+    if (prevDynamic != next.dynamicAlbumAccent || !next.dynamicAlbumAccent) {
+      _artworkThemeTrackKey = null;
+      _scheduleArtworkThemeUpdate();
+    }
+    final profileId = _cloudProfileId;
+    await _persistStudioThemeSnapshot(next, _visualThemeUpdatedAt, profileId);
+    if (_libraryLoaded && profileId == _cloudProfileId) {
+      await _saveLibrary();
+    }
+  }
+
+  Future<void> _setDynamicArtworkColorEnabled(bool enabled) =>
+      _setVisualTheme(_visualTheme.copyWith(dynamicAlbumAccent: enabled));
+
+  Future<void> _setSeekBarStyle(SeekBarStyle style) => _setVisualTheme(
+    _visualTheme.copyWith(
+      seekbarMode: switch (style) {
+        SeekBarStyle.wave => StudioSeekbarMode.wave,
+        SeekBarStyle.bars => StudioSeekbarMode.glow,
+        SeekBarStyle.line => StudioSeekbarMode.clean,
+      },
+    ),
+  );
 
   Future<void> _setBrowseRecentCompactEnabled(bool enabled) async {
     setState(() => _browseRecentCompact = enabled);
@@ -706,7 +984,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         .map((track) => restoreLocal(track))
         .whereType<Track>()
         .toList(growable: true);
-    if (restoredCurrent?.isLocal == true) {
+    if (!snapshot.queueManuallyCleared && restoredCurrent?.isLocal == true) {
       restoredQueue.removeWhere(
         (track) => !track.isLocal || track.source != restoredCurrent!.source,
       );
@@ -717,7 +995,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         final insertion = snapshot.queueIndex.clamp(0, restoredQueue.length);
         restoredQueue.insert(insertion, restoredCurrent!);
       }
-    } else if (restoredCurrent != null) {
+    } else if (!snapshot.queueManuallyCleared && restoredCurrent != null) {
       restoredQueue.removeWhere((track) => track.isLocal);
       if (restoredQueue.every((track) => track.id != restoredCurrent.id)) {
         final insertion = snapshot.queueIndex.clamp(0, restoredQueue.length);
@@ -725,6 +1003,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
     }
     _queue = restoredQueue;
+    _queueUsesLikedCollection = snapshot.queueIsLikedCollection;
+    _queueIsFixedSelection = snapshot.queueIsFixedSelection;
+    _queueManuallyCleared = snapshot.queueManuallyCleared;
     _assignCurrentTrack(restoredCurrent);
     _queueIndex = _restoredQueueIndex(
       restoredQueue,
@@ -756,6 +1037,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         .toList(growable: false);
     final queue = List<Track>.of(_queue);
     final queueIndex = _currentQueueIndex;
+    final queueIsLikedCollection = _queueUsesLikedCollection;
+    final queueIsFixedSelection = _queueIsFixedSelection;
+    final queueManuallyCleared = _queueManuallyCleared;
     final current = _current;
     final profileId = _cloudProfileId;
     final profileName = _profileName;
@@ -778,6 +1062,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         listeningHistory: listeningHistory,
         queue: queue,
         queueIndex: queueIndex,
+        queueIsLikedCollection: queueIsLikedCollection,
+        queueIsFixedSelection: queueIsFixedSelection,
+        queueManuallyCleared: queueManuallyCleared,
         current: current,
         playedIds: playedIds,
         dismissedRecommendationAt: dismissedRecommendationAt,
@@ -811,6 +1098,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     listeningHistory: _listeningHistory,
     queue: _queue,
     queueIndex: _queueIndex,
+    queueIsLikedCollection: _queueUsesLikedCollection,
+    queueIsFixedSelection: _queueIsFixedSelection,
+    queueManuallyCleared: _queueManuallyCleared,
     volume: _volume,
     profileName: _profileName,
     profileAccent: _profileAccent,
@@ -818,6 +1108,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     profileEmail: _googleAccount?.email,
     profileAvatar: _profileAvatar,
     current: _current,
+    visualTheme: {..._visualTheme.toJson(), 'updatedAt': _visualThemeUpdatedAt},
   );
 
   List<Track> _recentFromHistory(
@@ -959,9 +1250,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             .toList(growable: false);
       }
       if (!localPlaybackActive &&
+          !_queueManuallyCleared &&
           (queue.isNotEmpty || snapshot.containsKey('upNext'))) {
         _queue = List<Track>.of(queue);
         _queueIndex = _restoredQueueIndex(queue, cloudQueueIndex, cloudCurrent);
+        _queueUsesLikedCollection = snapshot['queueIsLikedCollection'] == true;
+        _queueIsFixedSelection = snapshot['queueIsFixedSelection'] == true;
+        _queueManuallyCleared = snapshot['queueManuallyCleared'] == true;
       }
       if (!localPlaybackActive &&
           _current == null &&
@@ -984,6 +1279,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       unawaited(_ensureQueueBuffer());
     }
     unawaited(_playback.setVolume(_volume));
+    _applyStudioThemeSnapshot(
+      snapshot['visualTheme'] is Map
+          ? Map<String, dynamic>.from(snapshot['visualTheme'] as Map)
+          : null,
+    );
   }
 
   Future<String> _ensureCloudProfile({
@@ -1031,11 +1331,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           oldProfileId != null && previousOwner == session.email.toLowerCase();
       final ownerChanged =
           previousOwner != null && previousOwner != session.email.toLowerCase();
-      var profileId = sameSavedProfile
-          ? oldProfileId
-          : ownerChanged
-          ? _newListenerId()
-          : session.profileId ?? oldProfileId;
+      // A Google account may already have a Luma listener created on the web
+      // or another device. Its server-owned profile is authoritative even
+      // when this device was last using a different Google account.
+      var profileId =
+          session.profileId ??
+          (sameSavedProfile
+              ? oldProfileId
+              : ownerChanged
+              ? _newListenerId()
+              : oldProfileId);
       profileId ??= await account.deviceId();
       if (ownerChanged) await _loadLocalProfile(profileId);
       _googleAccount = session;
@@ -1053,6 +1358,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       );
       _cloudProfileId = profileId;
       await account.setActiveProfileId(profileId, ownerEmail: session.email);
+      await _activateLocalStudioTheme(profileId);
       _listenerProfiles = await account.listenerProfiles();
       final merged = await ref
           .read(profileSyncRepositoryProvider)
@@ -1081,7 +1387,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     // app as resumed; returning from the background also refreshes immediately.
     unawaited(_refreshCloudLibrary());
     _cloudRefreshTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      if (_hasNetworkConnectivity != false &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
         unawaited(_refreshCloudLibrary());
         unawaited(ref.read(profileSyncRepositoryProvider).flushPending());
       }
@@ -1090,7 +1397,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   Future<void> _refreshCloudLibrary() async {
     final profileId = _cloudProfileId;
-    if (_cloudRefreshBusy || profileId == null || _googleAccount == null) {
+    if (_hasNetworkConnectivity == false ||
+        _cloudRefreshBusy ||
+        profileId == null ||
+        _googleAccount == null) {
       return;
     }
     _cloudRefreshBusy = true;
@@ -1145,11 +1455,17 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           oldProfileId != null && previousOwner == session.email.toLowerCase();
       final ownerChanged =
           previousOwner != null && previousOwner != session.email.toLowerCase();
-      var requestedProfileId = sameSavedProfile
-          ? oldProfileId
-          : ownerChanged
-          ? _newListenerId()
-          : session.profileId ?? oldProfileId;
+      // Prefer the selected Google account's existing Luma listener. Only
+      // create a fresh listener when that Google account has none; otherwise
+      // switching from another account would create a duplicate and then fail
+      // the server's ownership check.
+      var requestedProfileId =
+          session.profileId ??
+          (sameSavedProfile
+              ? oldProfileId
+              : ownerChanged
+              ? _newListenerId()
+              : oldProfileId);
       if (ownerChanged && requestedProfileId != null) {
         await _loadLocalProfile(requestedProfileId);
       }
@@ -1170,6 +1486,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       );
       _cloudProfileId = profileId;
       await account.setActiveProfileId(profileId, ownerEmail: session.email);
+      await _activateLocalStudioTheme(profileId);
       _listenerProfiles = await account.listenerProfiles();
       final merged = await ref
           .read(profileSyncRepositoryProvider)
@@ -1192,7 +1509,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         final rawError = '$error';
         final message = rawError.contains('Account reauth failed')
             ? 'Google rejected this Android build. Add an Android OAuth client in Google Cloud for package com.lumamusic.app and SHA-1 E9:18:D9:B3:EE:E8:0D:37:77:21:49:41:F4:D1:E0:A4:1D:58:3E:5B.'
-            : 'Could not connect to Google. Check your connection and try again.';
+            : error is AccountRepositoryException
+            ? error.message
+            : error is SocketException
+            ? 'This phone could not reach Luma. Check its internet or Tailscale connection and try again.'
+            : error is TimeoutException
+            ? 'Connecting to Google or Luma timed out. Check the connection and try again.'
+            : 'Google sign-in stopped unexpectedly (${error.runtimeType}). Try again; if it repeats, share this error type.';
         setState(() {
           _accountError = message;
           _message = message;
@@ -1232,7 +1555,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       final cloud = _googleAccount == null
           ? <String, dynamic>{}
           : await account.loadProfileData(profileId);
-      final merged = mergeProfileSnapshots(_localSnapshotFrom(snapshot), cloud);
+      final localVisualTheme = await _readStudioThemeSnapshot(profileId);
+      final merged = mergeProfileSnapshots(
+        _localSnapshotFrom(snapshot, visualTheme: localVisualTheme),
+        cloud,
+      );
       if (!mounted) return;
 
       await account.setActiveProfileId(
@@ -1264,6 +1591,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             .where((playlist) => !_removedPlaylistIds.contains(playlist.id))
             .toList(growable: false);
         _queue = snapshot.queue;
+        _queueUsesLikedCollection = snapshot.queueIsLikedCollection;
+        _queueIsFixedSelection = snapshot.queueIsFixedSelection;
+        _queueManuallyCleared = snapshot.queueManuallyCleared;
         _assignCurrentTrack(snapshot.current);
         _queueIndex = _restoredQueueIndex(
           snapshot.queue,
@@ -1316,6 +1646,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _profileAccent = snapshot.profileAccent;
       _playlists = snapshot.playlists;
       _queue = snapshot.queue;
+      _queueUsesLikedCollection = snapshot.queueIsLikedCollection;
+      _queueIsFixedSelection = snapshot.queueIsFixedSelection;
+      _queueManuallyCleared = snapshot.queueManuallyCleared;
       _assignCurrentTrack(snapshot.current);
       _queueIndex = _restoredQueueIndex(
         snapshot.queue,
@@ -1328,36 +1661,52 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         ..addAll(_recent.map((track) => track.id));
       _volume = snapshot.volume;
     });
+    await _activateLocalStudioTheme(profileId);
     await _playback.setVolume(_volume);
   }
 
-  Map<String, dynamic> _localSnapshotFrom(LibrarySnapshot snapshot) =>
-      ProfileSyncRepository.libraryPayload(
-        liked: snapshot.liked,
-        removedLikedIds: snapshot.removedLikedIds,
-        likedChanges: snapshot.likedChanges,
-        recent: snapshot.recent,
-        playlists: snapshot.playlists,
-        removedPlaylistIds: snapshot.removedPlaylistIds,
-        listeningHistory: snapshot.listeningHistory,
-        queue: snapshot.queue,
-        queueIndex: snapshot.queueIndex,
-        volume: snapshot.volume,
-        profileName: snapshot.profileName,
-        profileAccent: snapshot.profileAccent,
-        profileAvatar: snapshot.profileAvatar,
-        current: snapshot.current,
-        publicProfileEnabled: snapshot.publicProfileEnabled,
-      );
+  Map<String, dynamic> _localSnapshotFrom(
+    LibrarySnapshot snapshot, {
+    Map<String, dynamic>? visualTheme,
+  }) => ProfileSyncRepository.libraryPayload(
+    liked: snapshot.liked,
+    removedLikedIds: snapshot.removedLikedIds,
+    likedChanges: snapshot.likedChanges,
+    recent: snapshot.recent,
+    playlists: snapshot.playlists,
+    removedPlaylistIds: snapshot.removedPlaylistIds,
+    listeningHistory: snapshot.listeningHistory,
+    queue: snapshot.queue,
+    queueIndex: snapshot.queueIndex,
+    queueIsLikedCollection: snapshot.queueIsLikedCollection,
+    queueIsFixedSelection: snapshot.queueIsFixedSelection,
+    queueManuallyCleared: snapshot.queueManuallyCleared,
+    volume: snapshot.volume,
+    profileName: snapshot.profileName,
+    profileAccent: snapshot.profileAccent,
+    profileAvatar: snapshot.profileAvatar,
+    current: snapshot.current,
+    publicProfileEnabled: snapshot.publicProfileEnabled,
+    visualTheme: visualTheme,
+  );
 
   Future<void> _searchOnline(String query) async {
     if (_maintenanceMode) {
       if (mounted) setState(() => _message = _maintenanceMessage);
       return;
     }
-    if (_baseUrl.isEmpty || query.trim().isEmpty) return;
+    if (query.trim().isEmpty) return;
     _genreRequestId++;
     final requestId = ++_searchRequestId;
+    if (_baseUrl.isEmpty) {
+      _showOfflineSearchResults(query, requestId);
+      return;
+    }
+    final queryKey = query.trim().toLowerCase();
+    final cachedSuggestion = _searchSuggestionCache[queryKey];
+    final pendingSuggestion = cachedSuggestion == null
+        ? _searchSuggestions(query, _searchSuggestionGeneration)
+        : null;
     setState(() {
       _activeGenre = null;
       _activeGenreParams = null;
@@ -1366,7 +1715,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _loading = true;
       _message = 'Searching the catalog…';
       // Do not leave results from a previous query visible while this one loads.
-      _online = const [];
+      _online = cachedSuggestion?.tracks ?? const [];
       _searchArtists = const [];
       _searchAlbums = const [];
     });
@@ -1375,7 +1724,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       if (!mounted || requestId != _searchRequestId) return;
       setState(() {
         _lastDiscoverQuery = query.trim();
-        _online = bundle.tracks;
+        _online = mergePreferredSearchTracks(
+          preferred: cachedSuggestion?.tracks ?? const <Track>[],
+          catalog: bundle.tracks,
+        );
         _searchArtists = bundle.artists;
         _searchAlbums = bundle.albums;
         _loading = false;
@@ -1386,14 +1738,58 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             ? 'No close matches for “$query”. Try a shorter title or artist name.'
             : '';
       });
-    } catch (_) {
-      if (mounted && requestId == _searchRequestId) {
-        setState(() {
-          _loading = false;
-          _message = 'Could not load music. Check your connection.';
-        });
+      if (cachedSuggestion == null && pendingSuggestion != null) {
+        unawaited(
+          pendingSuggestion
+              .then((suggestions) {
+                if (!mounted ||
+                    requestId != _searchRequestId ||
+                    suggestions.tracks.isEmpty) {
+                  return;
+                }
+                setState(() {
+                  _online = mergePreferredSearchTracks(
+                    preferred: suggestions.tracks,
+                    catalog: _online,
+                  );
+                });
+              })
+              .then<void>((_) {}, onError: (Object _, StackTrace _) {}),
+        );
       }
+    } catch (_) {
+      _showOfflineSearchResults(query, requestId);
     }
+  }
+
+  void _showOfflineSearchResults(String query, int requestId) {
+    if (!mounted || requestId != _searchRequestId) return;
+    final candidates = <Track>[
+      ..._offline,
+      if (_deviceLoaded) ..._device,
+      ..._liked.where((track) => track.isLocal),
+      if (_current?.isLocal == true) _current!,
+    ];
+    final localMatches = OfflineTrackSearch.search(
+      query: query,
+      candidates: candidates,
+    );
+    final connectionLabel = _baseUrl.isEmpty
+        ? 'Luma is unavailable.'
+        : 'The online catalog is unavailable.';
+    setState(() {
+      _activeGenre = null;
+      _activeGenreParams = null;
+      _genreTracks = const [];
+      _genreLoading = false;
+      _loading = false;
+      _online = localMatches;
+      _searchArtists = const [];
+      _searchAlbums = const [];
+      _message = localMatches.isEmpty
+          ? 'You’re offline. No downloaded or on-device songs match “${query.trim()}”.'
+          : '$connectionLabel Showing local matches only.';
+    });
   }
 
   List<Track> get _tasteSeedTracks {
@@ -1466,6 +1862,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ).take(24).toList(growable: false);
   }
 
+  String get _suggestedSongsSubtitle {
+    if (_suggestedTracks.any((track) => track.isLocal)) {
+      return _hasNetworkConnectivity == false
+          ? 'Offline picks from your downloads and this device'
+          : 'Picks from your downloads and this device';
+    }
+    if (_tasteSeedTracks.isEmpty) return 'A few popular picks to get started';
+    return 'Based on your listening, likes, and playlists';
+  }
+
   static const _recommendationSnoozeDuration = Duration(hours: 24);
 
   Set<String> get _dismissedRecommendationIds {
@@ -1517,7 +1923,15 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   List<Track> get _queueSeedTracks {
     final current = _current;
-    if (current == null || current.isLocal) return _tasteSeedTracks;
+    if (current == null) return _tasteSeedTracks;
+    final hasOnlineId = current.id.length == 11;
+    if (current.isLocal && !hasOnlineId) return _tasteSeedTracks;
+
+    if (_activeSearchQueueQuery != null ||
+        _queue.any((track) => !track.isLocal)) {
+      return [current];
+    }
+
     final currentArtist = _primaryArtistKey(current);
     final seeds = <Track>[current];
     for (final track in _tasteSeedTracks) {
@@ -1533,12 +1947,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   List<Track> get _discoverSeedTracks {
-    if (_navIndex == 1 && _search.text.trim().isNotEmpty) {
-      // Search results are relevance-ranked. Use the best result as the
-      // related-music anchor instead of blending several loosely matching
-      // rows (which can seed recommendations from the wrong artist).
+    if ((_navIndex == 1 && _search.text.trim().isNotEmpty) ||
+        _activeSearchQueueQuery != null) {
+      if (_current != null && _current!.id.length == 11) {
+        return [_current!];
+      }
       final bestMatch = _online
-          .where((track) => !track.isLocal && track.id.isNotEmpty)
+          .where((track) => track.id.length == 11)
           .firstOrNull;
       if (bestMatch != null) return [bestMatch];
     }
@@ -1548,14 +1963,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   String get _queueRecommendationContext {
     final current = _current;
     if (current == null) return 'Picked from your listening';
+    if (_queueUsesLikedCollection) return 'Your liked songs';
+    if (_activeSearchQueueQuery != null) {
+      return 'Related to “$_activeSearchQueueQuery”';
+    }
     if (current.source == 'offline') return 'From your Luma downloads';
     if (current.isLocal) return 'From this device';
-    final likedIds = _liked.map((track) => track.id).toSet();
-    final upcoming = _queue.skip(_currentQueueIndex + 1).take(5).toList();
-    if (upcoming.isNotEmpty &&
-        upcoming.every((track) => likedIds.contains(track.id))) {
-      return 'Your liked songs play first · related picks can be added after them';
-    }
     if (_activeGenre != null &&
         _genreTracks.any((track) => track.id == current.id)) {
       return 'More ${_activeGenre!.toLowerCase()} picks';
@@ -1841,6 +2254,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     final requestId = ++_genreRequestId;
     _searchRequestId++;
     _search.clear();
+    _changeNav(
+      _navSearch,
+      fetchBrowseIfEmpty: false,
+      fetchSearchWhenActive: false,
+    );
     setState(() {
       _activeGenre = genre;
       _activeGenreParams = null;
@@ -1853,7 +2271,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _searchArtists = const [];
       _searchAlbums = const [];
       _message = '';
-      _navIndex = 1;
     });
 
     try {
@@ -1931,6 +2348,15 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         _message = 'Could not load $genre right now. Check your connection.';
       });
     }
+  }
+
+  Future<void> _playGenreMix(String genre) async {
+    await _openGenre(genre);
+    if (!mounted || _activeGenre != genre || _genreTracks.isEmpty) return;
+    final tracks = List<Track>.of(_genreTracks);
+    // A suggested mix is a starting point for the online discovery queue,
+    // not a fixed playlist. Let the queue refill with related online picks.
+    await _play(tracks.first, tracks);
   }
 
   Future<void> _loadPersonalizedRecommendations({bool force = false}) async {
@@ -2063,6 +2489,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     bool quiet = false,
     int maxAppends = 8,
     bool replaceVisible = false,
+    required int queueRevision,
+    bool explicitQueueRequest = false,
   }) async {
     if (_loadingMoreDiscover || _activeGenre == null || _baseUrl.isEmpty) {
       return const <Track>[];
@@ -2136,8 +2564,15 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         fresh = incoming.where((track) => seen.add(track.id)).toList();
       }
       fresh = fresh.take(maxAppends).toList();
-      added = fresh;
+      final mayCommitQueueRefill = PlaybackQueuePolicy.mayCommitRefill(
+        requestRevision: queueRevision,
+        currentRevision: _queueRevision,
+        queueManuallyCleared: _queueManuallyCleared,
+        explicitQueueRequest: explicitQueueRequest,
+      );
+      added = mayCommitQueueRefill && !replaceVisible ? fresh : const <Track>[];
       final shouldAdvance =
+          mayCommitQueueRefill &&
           !replaceVisible &&
           (autoplay || _advanceWhenBufferReady) &&
           currentBelongsToGenre;
@@ -2155,24 +2590,31 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         _message = fresh.isEmpty
             ? 'No new $genre tracks in this batch. Try the next mix.'
             : '';
-        if (!replaceVisible && currentBelongsToGenre) {
+        if (mayCommitQueueRefill && !replaceVisible && currentBelongsToGenre) {
           final queued = _queue.map(_queueTrackKey).toSet();
           _queue = [
             ..._queue,
             ...fresh.where((track) => queued.add(_queueTrackKey(track))),
           ].take(150).toList();
+          if (explicitQueueRequest && fresh.isNotEmpty) {
+            _queueManuallyCleared = false;
+            _queueUsesLikedCollection = false;
+            _queueIsFixedSelection = false;
+          }
         }
         _lastGenreAutoLoadCount = _genreTracks.length;
       });
-      _publishQueueSnapshot();
+      if (mayCommitQueueRefill && !replaceVisible && currentBelongsToGenre) {
+        _publishQueueSnapshot();
+      }
       if (shouldAdvance) {
         final nextIndex = _currentQueueIndex + 1;
         if (nextIndex >= 0 && nextIndex < _queue.length) {
-          await _play(_queue[nextIndex], _queue);
+          await _play(_queue[nextIndex], _queue, continueQueue: true);
         }
       } else {
         if (!replaceVisible) _saveLibrary();
-        if (fresh.isNotEmpty) unawaited(_prepareNextTrack(fresh.first));
+        if (added.isNotEmpty) unawaited(_prepareNextTrack(added.first));
       }
       if (mounted && fresh.isNotEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) => _onExploreScroll());
@@ -2186,6 +2628,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     } finally {
       _loadingMoreDiscover = false;
       if (mounted) setState(() {});
+      _runQueuedQueueSuggestion();
     }
     return added;
   }
@@ -2195,11 +2638,21 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     bool quiet = false,
     int maxAppends = 8,
     bool queueRequest = false,
+    int? requestRevision,
   }) async {
-    if (_loadingMoreDiscover) {
-      _advanceWhenBufferReady = _advanceWhenBufferReady || autoplay;
+    if ((_queueUsesLikedCollection || _queueIsFixedSelection) &&
+        (autoplay || quiet) &&
+        !queueRequest) {
       return const <Track>[];
     }
+    if (_loadingMoreDiscover) {
+      _advanceWhenBufferReady = _advanceWhenBufferReady || autoplay;
+      if (queueRequest) {
+        return _queuedQueueSuggestions.defer(requestRevision ?? _queueRevision);
+      }
+      return const <Track>[];
+    }
+    final queueRevision = requestRevision ?? _queueRevision;
     final currentIsGenreTrack =
         _current != null &&
         _genreTracks.any((track) => track.id == _current!.id);
@@ -2209,10 +2662,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         autoplay: autoplay,
         quiet: quiet,
         maxAppends: maxAppends,
+        queueRevision: queueRevision,
+        explicitQueueRequest: queueRequest,
       );
     }
-    final searchContext = _navIndex == 1 && _search.text.trim().isNotEmpty;
-    final searchQuery = _search.text.trim();
+    final searchContext =
+        (_navIndex == 1 && _search.text.trim().isNotEmpty) ||
+        _activeSearchQueueQuery != null;
+    final searchQuery = _activeSearchQueueQuery ?? _search.text.trim();
     final seeds = queueRequest ? _queueSeedTracks : _discoverSeedTracks;
     final recommendationKey = seeds.map((track) => track.id).join('|');
     if (_queueRecommendationsKey != recommendationKey) {
@@ -2232,10 +2689,27 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         .toList();
     if (_shuffle) stockedRecommendations.shuffle(_random);
     if (stockedRecommendations.isNotEmpty) {
-      final shouldAdvance = autoplay || _advanceWhenBufferReady;
+      final mayCommitQueueRefill = PlaybackQueuePolicy.mayCommitRefill(
+        requestRevision: queueRevision,
+        currentRevision: _queueRevision,
+        queueManuallyCleared: _queueManuallyCleared,
+        explicitQueueRequest: queueRequest,
+      );
+      final shouldAdvance =
+          mayCommitQueueRefill && (autoplay || _advanceWhenBufferReady);
       _advanceWhenBufferReady = false;
       setState(() {
-        _queue = [..._queue, ...stockedRecommendations].take(150).toList();
+        if (mayCommitQueueRefill) {
+          _queue = [
+            ..._queue,
+            ...stockedRecommendations,
+          ].take(_maxOnlineQueueTracks).toList();
+          _queueIsFixedSelection = false;
+          if (queueRequest) {
+            _queueUsesLikedCollection = false;
+            _queueManuallyCleared = false;
+          }
+        }
         if (_navIndex == 0) {
           final visibleIds = _suggestedTracks.map((track) => track.id).toSet();
           _suggestedTracks = [
@@ -2247,18 +2721,22 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         }
         if (!quiet) _message = '';
       });
-      _publishQueueSnapshot();
+      if (mayCommitQueueRefill) _publishQueueSnapshot();
       if (shouldAdvance) {
         final nextIndex = _currentQueueIndex + 1;
-        if (nextIndex < _queue.length) await _play(_queue[nextIndex], _queue);
+        if (nextIndex < _queue.length) {
+          await _play(_queue[nextIndex], _queue, continueQueue: true);
+        }
       } else {
-        _saveLibrary();
-        unawaited(_prepareNextTrack(stockedRecommendations.first));
+        if (mayCommitQueueRefill) {
+          _saveLibrary();
+          unawaited(_prepareNextTrack(stockedRecommendations.first));
+        }
       }
       if (!searchContext && !queueRequest) {
         unawaited(_prefetchDiscoverRecommendations(seeds, recommendationKey));
       }
-      return stockedRecommendations;
+      return mayCommitQueueRefill ? stockedRecommendations : const <Track>[];
     }
     if (seeds.isEmpty && _current == null && _online.isEmpty) {
       await _searchOnline(_lastDiscoverQuery);
@@ -2309,10 +2787,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       // active song/artist instead of leaving the action with no result.
       final current = _current;
       if (incoming.isEmpty && !queueRequest) {
+        final currentIsSearchable =
+            current != null && !current.isLocal && current.id.isNotEmpty;
         final searchSeed = searchContext
-            ? _online
-                  .where((track) => !track.isLocal && track.id.isNotEmpty)
-                  .firstOrNull
+            ? currentIsSearchable
+                  ? current
+                  : _online
+                        .where((track) => !track.isLocal && track.id.isNotEmpty)
+                        .firstOrNull
             : null;
         final relatedQueries = searchContext
             ? searchSeed != null
@@ -2348,6 +2830,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       if (!mounted || activeRecommendationKey != recommendationKey) {
         return const <Track>[];
       }
+      final mayCommitQueueRefill = PlaybackQueuePolicy.mayCommitRefill(
+        requestRevision: queueRevision,
+        currentRevision: _queueRevision,
+        queueManuallyCleared: _queueManuallyCleared,
+        explicitQueueRequest: queueRequest,
+      );
       final appended = <Track>[];
       for (final track in incoming) {
         if (_queue.every((existing) => existing.id != track.id) &&
@@ -2357,11 +2845,22 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
       final boundedAdds = appended.take(maxAppends).toList();
       if (_shuffle) boundedAdds.shuffle(_random);
-      final shouldAdvance = autoplay || _advanceWhenBufferReady;
+      final shouldAdvance =
+          mayCommitQueueRefill && (autoplay || _advanceWhenBufferReady);
       _advanceWhenBufferReady = false;
-      addedTracks = boundedAdds;
+      addedTracks = mayCommitQueueRefill ? boundedAdds : const <Track>[];
       setState(() {
-        _queue = [..._queue, ...boundedAdds].take(150).toList();
+        if (mayCommitQueueRefill) {
+          _queue = [
+            ..._queue,
+            ...boundedAdds,
+          ].take(_maxOnlineQueueTracks).toList();
+          if (queueRequest && boundedAdds.isNotEmpty) {
+            _queueUsesLikedCollection = false;
+            _queueManuallyCleared = false;
+          }
+          if (boundedAdds.isNotEmpty) _queueIsFixedSelection = false;
+        }
         final queuedRecommendationIds = _queueRecommendations
             .map((track) => track.id)
             .toSet();
@@ -2387,16 +2886,18 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               : '';
         }
       });
-      _publishQueueSnapshot();
+      if (mayCommitQueueRefill) _publishQueueSnapshot();
       if (shouldAdvance) {
         final nextIndex = _currentQueueIndex + 1;
         if (nextIndex < _queue.length) {
-          await _play(_queue[nextIndex], _queue);
+          await _play(_queue[nextIndex], _queue, continueQueue: true);
         }
       } else {
-        _saveLibrary();
-        if (boundedAdds.isNotEmpty) {
-          unawaited(_prepareNextTrack(boundedAdds.first));
+        if (mayCommitQueueRefill) {
+          _saveLibrary();
+          if (boundedAdds.isNotEmpty) {
+            unawaited(_prepareNextTrack(boundedAdds.first));
+          }
         }
       }
     } catch (_) {
@@ -2409,8 +2910,31 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     } finally {
       _loadingMoreDiscover = false;
       if (mounted && !quiet) setState(() {});
+      _runQueuedQueueSuggestion();
     }
     return addedTracks;
+  }
+
+  void _runQueuedQueueSuggestion() {
+    final request = _queuedQueueSuggestions.take();
+    if (request == null) return;
+    if (!mounted) {
+      request.complete(const <Track>[]);
+      return;
+    }
+    unawaited(() async {
+      try {
+        final added = await _fetchMoreDiscover(
+          quiet: true,
+          maxAppends: 7,
+          queueRequest: true,
+          requestRevision: request.revision,
+        );
+        request.complete(added);
+      } catch (error, stackTrace) {
+        request.completeError(error, stackTrace);
+      }
+    }());
   }
 
   Future<void> _shufflePlay() async {
@@ -2436,7 +2960,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     candidates.shuffle(_random);
     setState(() => _shuffle = true);
     _notifyPlayerUiChanged();
-    await _play(candidates.first, candidates);
+    await _play(candidates.first, candidates, useProvidedQueue: true);
   }
 
   void _assignCurrentTrack(Track? track) {
@@ -2481,7 +3005,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       return;
     }
     final enable = !_shuffle;
-    if (enable && _current?.isLocal == true) {
+    final queueHasOnline = _queue.any((track) => !track.isLocal);
+    final localSession = (_current?.isLocal ?? false) && !queueHasOnline;
+    if (enable && localSession) {
       _ensureLocalQueueBuffer();
     }
 
@@ -2508,7 +3034,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           listEquals(previousOrder, upcoming.map(_queueTrackKey).toList())) {
         upcoming.insert(0, upcoming.removeLast());
       }
-      _queue = [...previous, current, ...upcoming].take(150).toList();
+      _queue = [...previous, current, ...upcoming]
+          .take(
+            _queueUsesLikedCollection || _queueIsFixedSelection
+                ? _maxLikedQueueTracks
+                : _maxOnlineQueueTracks,
+          )
+          .toList();
       _queueIndex = activeIndex;
     });
     _notifyPlayerUiChanged();
@@ -2517,11 +3049,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     final nextIndex = _adjacentQueueIndex(
       _currentQueueIndex,
       1,
-      localOnly: _current?.isLocal ?? false,
-      source: _current?.isLocal == true ? _current!.source : null,
+      localOnly: localSession,
+      source: localSession ? _current!.source : null,
     );
     if (enable && nextIndex < 0) {
-      if (_current?.isLocal == true) {
+      if (localSession) {
         _ensureLocalQueueBuffer();
       } else {
         unawaited(_ensureQueueBuffer());
@@ -2564,6 +3096,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       );
       return;
     }
+    // This is a discovery mix, so let it grow with related online tracks as
+    // playback approaches the end instead of treating the first page as a
+    // fixed playlist.
     await _play(tracks.first, tracks);
   }
 
@@ -2624,6 +3159,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     final currentArtist = _primaryArtistKey(current);
     final currentAlbum = current.album.trim().toLowerCase();
     final recentIds = _recent.take(12).map((track) => track.id).toSet();
+    final likedIds = _liked.map((track) => track.id).toSet();
     final scored = candidates.map((track) {
       final artist = _primaryArtistKey(track);
       var score = artistAffinity[artist] ?? 0;
@@ -2632,7 +3168,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           track.album.trim().toLowerCase() == currentAlbum) {
         score += 4;
       }
-      if (_liked.any((liked) => liked.id == track.id)) score += 1.5;
+      if (likedIds.contains(track.id)) score += 1.5;
       if (!_playedTrackIds.contains(track.id)) score += 2.5;
       if (recentIds.contains(track.id)) score -= 4;
       if (track.id == current.id) score -= 100;
@@ -2684,16 +3220,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   int get _currentQueueIndex {
-    if (_queue.isEmpty) return -1;
-    if (_current != null) {
-      final currentKey = _queueTrackKey(_current!);
-      final found = _queue.indexWhere(
-        (track) => _queueTrackKey(track) == currentKey,
-      );
-      if (found >= 0) return found;
-    }
-    if (_queueIndex < 0) return -1;
-    return _queueIndex.clamp(0, _queue.length - 1).toInt();
+    return QueueCursor.resolveIndex(
+      queue: _queue,
+      rememberedIndex: _queueIndex,
+      currentTrack: _current,
+      trackKey: _queueTrackKey,
+    );
   }
 
   int _adjacentQueueIndex(
@@ -2716,17 +3248,39 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return -1;
   }
 
-  bool _ensureLocalQueueBuffer({int minimumFutureTracks = 7}) {
+  bool _ensureLocalQueueBuffer({
+    int minimumFutureTracks = 7,
+    int refillWhenFutureBelow = 3,
+  }) {
     final current = _current;
-    if (current == null || !current.isLocal) return false;
+    if (_queueManuallyCleared ||
+        _queueUsesLikedCollection ||
+        _queueIsFixedSelection ||
+        current == null ||
+        !current.isLocal) {
+      return false;
+    }
+    if (_queue.any((track) => !track.isLocal)) return false;
 
     final currentIndex = _currentQueueIndex;
     if (currentIndex < 0) return false;
+    final dismissedIds = _dismissedRecommendationIds;
     final allUpcoming = _queue.skip(currentIndex + 1).toList();
     final existingUpcoming = allUpcoming
-        .where((track) => track.isLocal && track.source == current.source)
+        .where(
+          (track) =>
+              track.isLocal &&
+              track.source == current.source &&
+              !dismissedIds.contains(_recommendationDismissalKey(track)),
+        )
         .toList();
     if (existingUpcoming.length >= minimumFutureTracks &&
+        allUpcoming.every((track) => track.source == current.source)) {
+      return true;
+    }
+    // Keep a few songs ready so ordinary Next presses never sort the whole
+    // device library synchronously. Refill before the buffer is nearly empty.
+    if (existingUpcoming.length >= refillWhenFutureBelow &&
         allUpcoming.every((track) => track.source == current.source)) {
       return true;
     }
@@ -2740,9 +3294,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               _playedTrackIds.contains(track.id),
         )
         .toList();
-    final preservedPrevious = playedBefore.isEmpty
-        ? const <Track>[]
-        : <Track>[playedBefore.last];
+    final preservedPrevious = playedBefore.length <= 50
+        ? playedBefore
+        : playedBefore.sublist(playedBefore.length - 50);
     final reservedIds = <String>{
       current.id,
       ...preservedPrevious.map((track) => track.id),
@@ -2763,6 +3317,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     final unplayed = localLibrary.where(
       (track) =>
           !reservedIds.contains(track.id) &&
+          !dismissedIds.contains(_recommendationDismissalKey(track)) &&
           !_playedTrackIds.contains(track.id) &&
           !recentIds.contains(track.id) &&
           !seen.contains(track.id),
@@ -2778,7 +3333,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         localLibrary
             .where(
               (track) =>
-                  !reservedIds.contains(track.id) && !seen.contains(track.id),
+                  !reservedIds.contains(track.id) &&
+                  !dismissedIds.contains(_recommendationDismissalKey(track)) &&
+                  !seen.contains(track.id),
             )
             .toList(),
         current,
@@ -2833,8 +3390,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   Future<void> _ensureQueueBuffer() async {
-    if (_current == null) return;
-    if (_current!.isLocal) {
+    if (_queueManuallyCleared ||
+        _current == null ||
+        _queueUsesLikedCollection ||
+        _queueIsFixedSelection) {
+      return;
+    }
+    final queueHasOnline = _queue.any((track) => !track.isLocal);
+    if (_current!.isLocal && !queueHasOnline) {
       _ensureLocalQueueBuffer();
       return;
     }
@@ -2851,8 +3414,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     setState(() => _djMixEnabled = !_djMixEnabled);
     _notifyPlayerUiChanged();
     if (_djMixEnabled) {
-      if (_current?.isLocal ?? false) _ensureLocalQueueBuffer();
+      if ((_current?.isLocal ?? false) && !_queueIsFixedSelection) {
+        _ensureLocalQueueBuffer();
+      }
       _prepareNextTrack();
+    } else {
+      unawaited(_playback.discardPreparedTransition());
     }
   }
 
@@ -2869,14 +3436,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     final remaining = duration - _playback.activePosition;
     if (remaining > AudioPlaybackService.djPrepareLeadTime) return;
 
-    if (_current!.isLocal) _ensureLocalQueueBuffer();
+    final queueHasOnline = _queue.any((track) => !track.isLocal);
+    final localSession = _current!.isLocal && !queueHasOnline;
+    if (localSession && !_queueIsFixedSelection) _ensureLocalQueueBuffer();
     var nextIndex = _adjacentQueueIndex(
       _currentQueueIndex,
       1,
-      localOnly: _current!.isLocal,
-      source: _current!.isLocal ? _current!.source : null,
+      localOnly: localSession,
+      source: localSession ? _current!.source : null,
     );
-    if (nextIndex < 0 && _current!.isLocal) {
+    if (nextIndex < 0 && localSession && !_queueIsFixedSelection) {
       _ensureLocalQueueBuffer();
       nextIndex = _adjacentQueueIndex(
         _currentQueueIndex,
@@ -2903,19 +3472,24 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   Future<void> _prepareNextTrack([Track? requested]) async {
-    if (_djMixPreparing || _playback.isTransitioning) return;
+    final queueHasOnline = _queue.any((track) => !track.isLocal);
+    final localSession = (_current?.isLocal ?? false) && !queueHasOnline;
+    if ((!localSession && !_djMixEnabled) ||
+        _djMixPreparing ||
+        _playback.isTransitioning) {
+      return;
+    }
     final nextIndex = _adjacentQueueIndex(
       _currentQueueIndex,
       1,
-      localOnly: _current?.isLocal ?? false,
-      source: _current?.isLocal == true ? _current!.source : null,
+      localOnly: localSession,
+      source: localSession ? _current!.source : null,
     );
     if (nextIndex < 0) return;
     final expected = _queue[nextIndex];
     final track = requested ?? expected;
     if (track.id != expected.id) return;
-    if ((_current?.isLocal ?? false) &&
-        (!track.isLocal || track.source != _current!.source)) {
+    if (localSession && (!track.isLocal || track.source != _current!.source)) {
       return;
     }
     if (!track.isLocal && _baseUrl.isEmpty) return;
@@ -2939,7 +3513,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         name: 'luma.audio.performance',
         error: error,
       );
-      if (mounted && generation == _djTransitionGeneration) {
+      if (_djMixEnabled && mounted && generation == _djTransitionGeneration) {
         setState(() {
           _message =
               'DJ Mix could not prepare the next song; it will play normally.';
@@ -2991,12 +3565,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _recordTrackPlay(next);
       _saveLibrary();
       unawaited(_ensureQueueBuffer());
-      if (_current?.isLocal ?? false) _ensureLocalQueueBuffer();
+      final queueHasOnline = _queue.any((track) => !track.isLocal);
+      final localSession = (_current?.isLocal ?? false) && !queueHasOnline;
+      if (localSession) _ensureLocalQueueBuffer();
       final upcomingIndex = _adjacentQueueIndex(
         _currentQueueIndex,
         1,
-        localOnly: _current?.isLocal ?? false,
-        source: _current?.isLocal == true ? _current!.source : null,
+        localOnly: localSession,
+        source: localSession ? _current!.source : null,
       );
       if (upcomingIndex >= 0) {
         unawaited(_prepareNextTrack(_queue[upcomingIndex]));
@@ -3077,7 +3653,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   void _enqueueTrack(Track track, {bool listenLater = false}) {
-    final queuedTrack = _resolvePlayableTrack(track);
+    final queuedTrack = _resolveTrackForActiveConnection(track);
     if (_current != null && !_current!.isLocal && queuedTrack.isLocal) {
       setState(
         () => _message = 'Local music has its own queue. Start it from your library to switch sources.',
@@ -3104,12 +3680,15 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       if (index < 0) {
         _queue = [queuedTrack];
         _queueIndex = -1;
+        _queueManuallyCleared = false;
       } else if (listenLater) {
         _queue = [..._queue, queuedTrack].take(150).toList();
         _queueIndex = index;
+        _queueManuallyCleared = false;
       } else {
         _queue.insert(index + 1, queuedTrack);
         _queueIndex = index;
+        _queueManuallyCleared = false;
       }
       _message = listenLater
           ? 'Added ${queuedTrack.title} to the end of the listening sequence.'
@@ -3161,7 +3740,17 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     unawaited(_ensureQueueBuffer());
   }
 
+  void _invalidateQueueRefills() {
+    _queueRevision++;
+    _advanceWhenBufferReady = false;
+    _queuedQueueSuggestions.cancel(const <Track>[]);
+  }
+
   void _clearUpcoming() {
+    _invalidateQueueRefills();
+    _manualSkipTimer?.cancel();
+    _manualSkipTimer = null;
+    _manualSkipState.clear();
     final index = _currentQueueIndex;
     final removed = index < 0
         ? List<Track>.of(_queue)
@@ -3170,6 +3759,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     setState(() {
       _queue = index < 0 ? <Track>[] : _queue.take(index + 1).toList();
       _queueIndex = index < 0 ? -1 : index;
+      // Clearing the upcoming tracks is an explicit stop to queue refill even
+      // when the current track remains visible and keeps playing.
+      _queueManuallyCleared = true;
+      if (index < 0) {
+        _queueUsesLikedCollection = false;
+        _activeSearchQueueQuery = null;
+      }
     });
     _publishQueueSnapshot();
     _saveLibrary();
@@ -3178,7 +3774,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   Future<List<Track>> _loadMoreQueueTracks() async {
     final current = _current;
     if (current == null || !current.isLocal) {
-      return _fetchMoreDiscover(quiet: true, maxAppends: 7, queueRequest: true);
+      final added = await _fetchMoreDiscover(
+        quiet: true,
+        maxAppends: 7,
+        queueRequest: true,
+        requestRevision: _queueRevision,
+      );
+      if (added.isNotEmpty && mounted) {
+        setState(() => _queueManuallyCleared = false);
+      }
+      return added;
     }
 
     final currentIndex = _currentQueueIndex;
@@ -3217,6 +3822,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     setState(() {
       _queue = [..._queue, ...added];
       _queueIndex = currentIndex;
+      _queueManuallyCleared = false;
     });
     _publishQueueSnapshot();
     unawaited(_saveLibrary());
@@ -3231,7 +3837,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       useSafeArea: true,
       showDragHandle: true,
       sheetAnimationStyle: _sheetAnimation(context),
-      backgroundColor: LumaColors.surface,
+      backgroundColor: LumaTokens.of(context).surface,
       builder: (sheetContext) => ValueListenableBuilder<Color>(
         valueListenable: widget.artworkAccent,
         builder: (context, accent, _) => Theme(
@@ -3241,7 +3847,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             bottom: false,
             child: QueueSheet(
               snapshot: _queueSnapshot,
-              onPlay: (track) => unawaited(_play(track, _queue)),
+              onPlay: (track) {
+                _invalidateQueueRefills();
+                unawaited(_play(track, _queue, continueQueue: true));
+              },
               onReorder: _reorderQueue,
               onRemove: _removeQueuedTrack,
               onClear: _clearUpcoming,
@@ -3321,14 +3930,15 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _DeviceTrackSort? sort,
   }) {
     final result = tracks.toList();
+    _prepareLibraryTrackMetadata(result);
     switch (sort ?? _deviceSort) {
       case _DeviceTrackSort.title:
         result.sort((first, second) {
           final titleOrder = _compareLibraryTitles(first, second);
           return titleOrder != 0
               ? titleOrder
-              : _normalizedSortTitle(first.artist)
-                    .compareTo(_normalizedSortTitle(second.artist));
+              : _metadataForLibraryTrack(first).artistSortKey
+                    .compareTo(_metadataForLibraryTrack(second).artistSortKey);
         });
         break;
       case _DeviceTrackSort.modified:
@@ -3369,8 +3979,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       return searchable.toLowerCase().contains(query);
     }).toList();
 
-    int compareText(String first, String second) =>
-        _normalizedSortTitle(first).compareTo(_normalizedSortTitle(second));
+    final recentIndexById = <String, int>{};
+    for (var index = 0; index < _recent.length; index++) {
+      recentIndexById.putIfAbsent(_recent[index].id, () => index);
+    }
 
     switch (_libraryTrackSort) {
       case _LibraryTrackSort.collection:
@@ -3379,41 +3991,47 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         result.sort(_compareLibraryTitles);
       case _LibraryTrackSort.artist:
         result.sort((first, second) {
-          final artistOrder = compareText(first.artist, second.artist);
+          final firstMetadata = _metadataForLibraryTrack(first);
+          final secondMetadata = _metadataForLibraryTrack(second);
+          final artistOrder = firstMetadata.artistSortKey.compareTo(
+            secondMetadata.artistSortKey,
+          );
           return artistOrder != 0
               ? artistOrder
-              : compareText(first.title, second.title);
+              : _compareLibraryTitles(first, second);
         });
       case _LibraryTrackSort.year:
         result.sort((first, second) {
-          final firstYear = _yearNumber(first.year);
-          final secondYear = _yearNumber(second.year);
+          final firstMetadata = _metadataForLibraryTrack(first);
+          final secondMetadata = _metadataForLibraryTrack(second);
+          final firstYear = firstMetadata.yearNumber;
+          final secondYear = secondMetadata.yearNumber;
           if (firstYear == 0) return secondYear == 0 ? 0 : 1;
           if (secondYear == 0) return -1;
           final yearOrder = secondYear.compareTo(firstYear);
           return yearOrder != 0
               ? yearOrder
-              : compareText(first.title, second.title);
+              : _compareLibraryTitles(first, second);
         });
       case _LibraryTrackSort.genre:
         result.sort((first, second) {
-          final genreOrder = compareText(first.genre, second.genre);
+          final firstMetadata = _metadataForLibraryTrack(first);
+          final secondMetadata = _metadataForLibraryTrack(second);
+          final genreOrder = firstMetadata.genreSortKey.compareTo(
+            secondMetadata.genreSortKey,
+          );
           return genreOrder != 0
               ? genreOrder
-              : compareText(first.title, second.title);
+              : _compareLibraryTitles(first, second);
         });
       case _LibraryTrackSort.recent:
-        int recentOrder(Track track) {
-          final index = _recent.indexWhere((item) => item.id == track.id);
-          return index < 0 ? 1 << 30 : index;
-        }
-
         result.sort((first, second) {
-          final recencyOrder = recentOrder(first)
-              .compareTo(recentOrder(second));
+          final recencyOrder = (recentIndexById[first.id] ?? 1 << 30).compareTo(
+            recentIndexById[second.id] ?? 1 << 30,
+          );
           return recencyOrder != 0
               ? recencyOrder
-              : compareText(first.title, second.title);
+              : _compareLibraryTitles(first, second);
         });
     }
     return result;
@@ -3424,35 +4042,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return int.tryParse(match?.group(0) ?? '') ?? 0;
   }
 
-  String _normalizedSortTitle(String title) => title
-      .trim()
-      .replaceFirst(RegExp(r"""^[#¿¡"'(\[]+\s*"""), '')
-      .replaceAll('Á', 'A')
-      .replaceAll('É', 'E')
-      .replaceAll('Í', 'I')
-      .replaceAll('Ó', 'O')
-      .replaceAll('Ú', 'U')
-      .replaceAll('Ü', 'U')
-      .replaceAll('Ñ', 'N')
-      .replaceAll('á', 'a')
-      .replaceAll('é', 'e')
-      .replaceAll('í', 'i')
-      .replaceAll('ó', 'o')
-      .replaceAll('ú', 'u')
-      .replaceAll('ü', 'u')
-      .replaceAll('ñ', 'n')
-      .trim()
-      .toLowerCase();
-
   int _compareLibraryTitles(Track first, Track second) {
-    final firstLetter = _libraryLetter(first);
-    final secondLetter = _libraryLetter(second);
+    final firstMetadata = _metadataForLibraryTrack(first);
+    final secondMetadata = _metadataForLibraryTrack(second);
+    final firstLetter = firstMetadata.letter;
+    final secondLetter = secondMetadata.letter;
     if (firstLetter == '#' && secondLetter != '#') return 1;
     if (secondLetter == '#' && firstLetter != '#') return -1;
     final letterOrder = firstLetter.compareTo(secondLetter);
     if (letterOrder != 0) return letterOrder;
-    return _normalizedSortTitle(first.title)
-        .compareTo(_normalizedSortTitle(second.title));
+    return firstMetadata.sortKey.compareTo(secondMetadata.sortKey);
   }
 
   void _clearLibraryTrackSearch() {
@@ -3460,53 +4059,58 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _libraryTrackSearch.clear();
   }
 
-  String _libraryLetter(Track track) {
-    final title = _normalizedSortTitle(track.title).toUpperCase();
-    if (title.isEmpty) return '#';
-    final first = title.substring(0, 1).toUpperCase();
-    return RegExp(r'^[A-Z]$').hasMatch(first) ? first : '#';
+  void _prepareLibraryTrackMetadata(List<Track> tracks) {
+    if (identical(_libraryTrackMetadataSource, tracks)) return;
+    _libraryTrackMetadataSource = tracks;
+    _libraryTrackMetadata.clear();
+    for (final track in tracks) {
+      final sortKey = LibraryLetterIndex.sortKeyForTitle(track.title);
+      _libraryTrackMetadata[track.id] = (
+        title: track.title,
+        sortKey: sortKey,
+        letter: LibraryLetterIndex.letterForNormalizedTitle(sortKey),
+        artistSortKey: track.artist.trim().toLowerCase(),
+        yearSortKey: track.year.trim().toLowerCase(),
+        genreSortKey: track.genre.trim().toLowerCase(),
+        yearNumber: _yearNumber(track.year),
+      );
+    }
+  }
+
+  ({
+    String title,
+    String sortKey,
+    String letter,
+    String artistSortKey,
+    String yearSortKey,
+    String genreSortKey,
+    int yearNumber,
+  })
+  _metadataForLibraryTrack(Track track) {
+    final cached = _libraryTrackMetadata[track.id];
+    if (cached != null &&
+        cached.title == track.title &&
+        cached.artistSortKey == track.artist.trim().toLowerCase() &&
+        cached.yearSortKey == track.year.trim().toLowerCase() &&
+        cached.genreSortKey == track.genre.trim().toLowerCase()) {
+      return cached;
+    }
+    final sortKey = LibraryLetterIndex.sortKeyForTitle(track.title);
+    final metadata = (
+      title: track.title,
+      sortKey: sortKey,
+      letter: LibraryLetterIndex.letterForNormalizedTitle(sortKey),
+      artistSortKey: track.artist.trim().toLowerCase(),
+      yearSortKey: track.year.trim().toLowerCase(),
+      genreSortKey: track.genre.trim().toLowerCase(),
+      yearNumber: _yearNumber(track.year),
+    );
+    _libraryTrackMetadata[track.id] = metadata;
+    return metadata;
   }
 
   GlobalKey _libraryTrackKey(String id) =>
       _libraryTrackKeys.putIfAbsent(id, GlobalKey.new);
-
-  int _libraryHeadersBetween(List<Track> tracks, int first, int last) {
-    final start = min(first, last);
-    final end = max(first, last);
-    var headers = 0;
-    for (var index = start + 1; index <= end; index++) {
-      if (_libraryLetter(tracks[index]) != _libraryLetter(tracks[index - 1])) {
-        headers++;
-      }
-    }
-    return headers;
-  }
-
-  double _measuredLibraryRowExtent(List<Track> tracks, bool sectioned) {
-    final indexById = <String, int>{
-      for (var index = 0; index < tracks.length; index++)
-        tracks[index].id: index,
-    };
-    var total = 0.0;
-    var count = 0;
-    for (final entry in _libraryTrackKeys.entries) {
-      final index = indexById[entry.key];
-      final rowContext = entry.value.currentContext;
-      if (index == null || rowContext == null || !rowContext.mounted) continue;
-      final renderObject = rowContext.findRenderObject();
-      if (renderObject is! RenderBox || !renderObject.attached) continue;
-      var height = renderObject.size.height;
-      if (sectioned &&
-          index > 0 &&
-          _libraryLetter(tracks[index]) != _libraryLetter(tracks[index - 1])) {
-        height -= 34;
-      }
-      if (height < 52 || height > 140) continue;
-      total += height;
-      count++;
-    }
-    return count == 0 ? 82 : total / count;
-  }
 
   Future<void> _scrollLibraryTo(
     double requestedOffset, {
@@ -3561,10 +4165,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     final startContext = _libraryRowsStartKey.currentContext;
     if (startContext == null && _libraryRowsStartOffset == null) return;
 
-    final isDeviceLibrary = _selectedPlaylistId == null && _libraryIndex == 3;
-    final hasSectionHeaders = isDeviceLibrary
-        ? _deviceSort == _DeviceTrackSort.title
-        : _libraryTrackSort == _LibraryTrackSort.title;
     final startRenderObject = startContext?.findRenderObject();
     final listStart =
         startContext != null &&
@@ -3575,14 +4175,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               .getOffsetToReveal(startRenderObject, 0)
               .offset
         : _libraryRowsStartOffset!;
-    final rowExtent = _measuredLibraryRowExtent(
-      currentTracks,
-      hasSectionHeaders,
-    );
-    final initialHeaders = hasSectionHeaders
-        ? _libraryHeadersBetween(currentTracks, 0, index) + 1
-        : 0;
-    var estimatedOffset = listStart + index * rowExtent + initialHeaders * 34;
+    final rowExtent = _visualTheme.rowHeight;
+    var estimatedOffset = listStart + index * rowExtent;
     final indexById = <String, int>{
       for (var itemIndex = 0; itemIndex < currentTracks.length; itemIndex++)
         currentTracks[itemIndex].id: itemIndex,
@@ -3643,116 +4237,17 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
       if (anchorIndex >= 0) {
         final delta = index - anchorIndex;
-        final headerDelta = hasSectionHeaders
-            ? _libraryHeadersBetween(currentTracks, anchorIndex, index) * 34
-            : 0;
-        estimatedOffset =
-            anchorOffset +
-            delta * rowExtent +
-            (delta < 0 ? -headerDelta : headerDelta);
+        estimatedOffset = anchorOffset + delta * rowExtent;
       }
       await _scrollLibraryTo(estimatedOffset, animate: animate && attempt == 0);
       await WidgetsBinding.instance.endOfFrame;
     }
   }
 
-  void _jumpToLibraryLetter(
-    String letter,
-    List<Track> tracks, {
-    bool animate = true,
-  }) {
-    final track = tracks.cast<Track?>().firstWhere(
-      (item) => item != null && _libraryLetter(item) == letter,
-      orElse: () => null,
-    );
-    if (track != null) {
-      unawaited(_jumpToLibraryTrack(track, animate: animate));
-    }
-  }
-
-  void _scrubLibraryLetters(
-    double localY,
-    double railHeight,
-    List<String> letters,
-    List<Track> tracks,
-  ) {
-    if (letters.isEmpty || railHeight <= 0) return;
-    const verticalInset = 4.0;
-    final contentHeight = max(1.0, railHeight - verticalInset * 2);
-    final y = (localY - verticalInset).clamp(0.0, contentHeight - 0.001);
-    final index = (y / contentHeight * letters.length).floor().clamp(
-      0,
-      letters.length - 1,
-    );
-    final letter = letters[index];
-    if (!_libraryLetterScrubbing && mounted) {
-      setState(() => _libraryLetterScrubbing = true);
-    }
-    if (_lastLibraryScrubLetter == letter) return;
-    _lastLibraryScrubLetter = letter;
-    _libraryScrubHintTimer?.cancel();
-    if (mounted) {
-      setState(() {
-        _libraryScrubLetter = letter;
-        _libraryLetterScrubbing = true;
-      });
-    }
-    unawaited(HapticFeedback.selectionClick());
-    _jumpToLibraryLetter(letter, tracks, animate: false);
-  }
-
-  void _endLibraryLetterScrub() {
-    _lastLibraryScrubLetter = null;
-    _libraryScrubHintTimer?.cancel();
-    if (mounted && _libraryLetterScrubbing) {
-      setState(() => _libraryLetterScrubbing = false);
-    }
-    _libraryScrubHintTimer = Timer(const Duration(milliseconds: 180), () {
-      if (mounted && !_libraryLetterScrubbing) {
-        setState(() => _libraryScrubLetter = null);
-      }
-    });
-  }
-
-  Widget _libraryTrackItem(
-    Track track,
-    List<Track> tracks,
-    int index, {
-    required bool showLetterHeader,
-  }) {
-    final letter = _libraryLetter(track);
-    final startsSection =
-        showLetterHeader &&
-        (index == 0 || _libraryLetter(tracks[index - 1]) != letter);
-    return KeyedSubtree(
-      key: _libraryTrackKey(track.id),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (startsSection) _libraryLetterHeading(letter),
-          _trackTile(track, tracks),
-        ],
-      ),
-    );
-  }
-
-  Widget _libraryLetterHeading(String letter) => Padding(
-    padding: const EdgeInsets.fromLTRB(4, 16, 4, 4),
-    child: Text(
-      letter,
-      style: const TextStyle(
-        color: LumaColors.ink,
-        fontSize: 12,
-        fontWeight: FontWeight.w700,
-        letterSpacing: .8,
-      ),
-    ),
-  );
-
   Widget _nowPlayingLibraryCard(Track track) => Padding(
     padding: const EdgeInsets.only(top: 12, bottom: 8),
     child: Material(
-      color: LumaColors.surfaceRaised,
+      color: LumaTokens.of(context).surfaceRaised,
       borderRadius: BorderRadius.circular(LumaRadii.control),
       child: InkWell(
         onTap: () => unawaited(_jumpToLibraryTrack(track)),
@@ -3813,124 +4308,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       ),
     ),
   );
-
-  List<String> _libraryLetters(List<Track> tracks) =>
-      tracks.map(_libraryLetter).toSet().toList()..sort((first, second) {
-        if (first == '#') return second == '#' ? 0 : 1;
-        if (second == '#') return -1;
-        return first.compareTo(second);
-      });
-
-  Widget _libraryLetterRail(
-    List<Track> tracks,
-    Color accent, {
-    required List<String> letters,
-    required double railHeight,
-  }) {
-    if (tracks.length < 16 || letters.isEmpty) {
-      return const SizedBox.shrink();
-    }
-    final scrubGeneration = _libraryScrubGeneration;
-    void scrub(double y) {
-      if (scrubGeneration != _libraryScrubGeneration) return;
-      _scrubLibraryLetters(y, railHeight, letters, tracks);
-    }
-
-    final selectedLetter = _libraryLetterScrubbing ? _libraryScrubLetter : null;
-    final selectedIndex = letters.indexOf(_libraryScrubLetter ?? '');
-    final bubbleTop = selectedIndex < 0
-        ? 0.0
-        : max(0.0, railHeight - 40) *
-              (letters.length <= 1 ? .5 : selectedIndex / (letters.length - 1));
-
-    return SizedBox(
-      width: 44,
-      height: railHeight,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          Positioned.fill(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapDown: (details) => scrub(details.localPosition.dy),
-              onTapUp: (_) => _endLibraryLetterScrub(),
-              onTapCancel: _endLibraryLetterScrub,
-              onVerticalDragStart: (details) => scrub(details.localPosition.dy),
-              onVerticalDragUpdate: (details) =>
-                  scrub(details.localPosition.dy),
-              onVerticalDragEnd: (_) => _endLibraryLetterScrub(),
-              onVerticalDragCancel: _endLibraryLetterScrub,
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: SizedBox(
-                  width: 24,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Column(
-                      children: [
-                        for (final letter in letters)
-                          Expanded(
-                            child: Center(
-                              child: Text(
-                                letter,
-                                style: TextStyle(
-                                  color: selectedLetter == letter
-                                      ? accent
-                                      : LumaColors.muted,
-                                  fontSize: 9.5,
-                                  height: 1,
-                                  fontWeight: selectedLetter == letter
-                                      ? FontWeight.w700
-                                      : FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            left: -24,
-            top: bubbleTop,
-            child: IgnorePointer(
-              child: AnimatedScale(
-                scale: _libraryLetterScrubbing && selectedIndex >= 0 ? 1 : .82,
-                duration: LumaMotion.duration(context, LumaMotion.press),
-                curve: LumaMotion.enterCurve,
-                child: AnimatedOpacity(
-                  opacity: _libraryLetterScrubbing && selectedIndex >= 0
-                      ? 1
-                      : 0,
-                  duration: const Duration(milliseconds: 150),
-                  child: Container(
-                    width: 40,
-                    height: 40,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: accent,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: Text(
-                      _libraryScrubLetter ?? '',
-                      style: TextStyle(
-                        color: LumaColors.onAccent(accent),
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 
   void _setDeviceSort(_DeviceTrackSort sort) {
     if (_deviceSort == sort) return;
@@ -4008,7 +4385,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _catalogError = null;
       _catalogLoading = true;
       _catalogParentIndex = parentIndex ?? _navIndex;
-      _navIndex = entity.type == 'album' ? 4 : 5;
+      _navIndex = entity.type == 'album' ? _navAlbums : _navArtists;
     });
     try {
       final api = LumaApi(_client, _baseUrl);
@@ -4194,7 +4571,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         _catalogError = previous.error;
         _catalogLoading = false;
         _catalogParentIndex = previous.parentIndex;
-        _navIndex = previous.entity.type == 'album' ? 4 : 5;
+        _navIndex = previous.entity.type == 'album' ? _navAlbums : _navArtists;
       });
       return;
     }
@@ -4269,12 +4646,79 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _showFeedback('${track.title} was removed from downloads.');
   }
 
+  void _toggleLibraryTrackSelection(Track track) {
+    HapticFeedback.selectionClick();
+    setState(() {
+      if (!_selectedLibraryTrackIds.add(track.id)) {
+        _selectedLibraryTrackIds.remove(track.id);
+      }
+    });
+  }
+
+  void _beginLibraryTrackSelection(Track track) {
+    if (_selectedLibraryTrackIds.contains(track.id)) return;
+    HapticFeedback.selectionClick();
+    setState(() => _selectedLibraryTrackIds.add(track.id));
+  }
+
+  void _clearLibraryTrackSelection() {
+    if (_selectedLibraryTrackIds.isEmpty) return;
+    setState(_selectedLibraryTrackIds.clear);
+  }
+
+  Future<void> _removeSelectedDownloads(List<Track> tracks) async {
+    final downloadedIds = _offline.map((track) => track.id).toSet();
+    final downloaded = tracks
+        .where((track) => downloadedIds.contains(track.id))
+        .toList(growable: false);
+    if (downloaded.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Remove downloads?'),
+        content: Text(
+          'Remove ${_songCount(downloaded.length)} from this device? They will stay in Favorites and playlists.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Remove downloads'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ref.read(offlineTracksProvider.notifier).removeMany(downloaded);
+    if (!mounted) return;
+    setState(_selectedLibraryTrackIds.clear);
+    _showFeedback('${_songCount(downloaded.length)} removed from downloads.');
+  }
+
   Track _resolvePlayableTrack(Track requested) => requested.isLocal
       ? requested
       : _offline.where((item) => item.id == requested.id).firstOrNull ??
             requested;
 
+  Track _resolveTrackForActiveConnection(Track requested) =>
+      requested.isLocal || _hasNetworkConnectivity == false
+      ? _resolvePlayableTrack(requested)
+      : requested;
+
   void _updateSystemTrack(Track track) {
+    if (track.usesVideoThumbnailArtwork) {
+      // Never publish a video still to Android's lock screen or media pill as
+      // if it were album art. Use a blank art URI until a release cover or
+      // embedded audio cover is available.
+      _audioHandler.updateTrack(track.copyWith(cover: ''));
+      if (_systemArtworkRequests.add(track.id)) {
+        unawaited(_resolveSystemAlbumArtwork(track));
+      }
+      return;
+    }
     _audioHandler.updateTrack(track);
     if (_baseUrl.isNotEmpty &&
         Uri.tryParse(track.cover.trim())?.scheme == 'https' &&
@@ -4320,45 +4764,213 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     );
   }
 
-  Future<void> _backfillDownloadedArtwork() async {
-    if (_baseUrl.isEmpty) return;
-    final candidates = _offline
-        .where((track) => Uri.tryParse(track.cover.trim())?.scheme == 'https')
-        .take(120)
-        .where((track) => _artworkBackfillRequests.add(track.id))
-        .toList(growable: false);
-    if (candidates.isEmpty) return;
-
-    var nextIndex = 0;
-    Future<void> worker() async {
-      while (nextIndex < candidates.length) {
-        final track = candidates[nextIndex++];
-        try {
-          final updated = await ref
-              .read(offlineTracksProvider.notifier)
-              .ensureArtwork(track, baseUrl: _baseUrl, client: _client);
-          if (mounted && _current?.id == updated.id) {
-            setState(() => _assignCurrentTrack(updated));
-            _audioHandler.updateTrack(updated);
-          }
-        } catch (_) {
-          // A failed artwork request must not block the downloaded audio list.
-        } finally {
-          _artworkBackfillRequests.remove(track.id);
+  Future<void> _resolveSystemAlbumArtwork(Track track) async {
+    try {
+      final offlineLibrary = ref.read(offlineLibraryProvider);
+      var artworkPath = await offlineLibrary.cachedAlbumArtworkPath(track.id);
+      if (artworkPath == null && !track.isOffline && _baseUrl.isNotEmpty) {
+        final artworkUrl = await ref
+            .read(albumArtworkResolverProvider)
+            .resolve(track, baseUrl: _baseUrl);
+        if (artworkUrl != null && artworkUrl.isNotEmpty) {
+          artworkPath = await offlineLibrary.cacheResolvedAlbumArtwork(
+            trackId: track.id,
+            artworkUrl: artworkUrl,
+            baseUrl: _baseUrl,
+            client: _client,
+          );
         }
       }
+      if (artworkPath == null && track.isLocal && track.uri.isNotEmpty) {
+        final embeddedPath = await ref
+            .read(localAudioRepositoryProvider)
+            .artworkFor(track);
+        if (embeddedPath != null && embeddedPath.isNotEmpty) {
+          artworkPath = track.isOffline
+              ? (await offlineLibrary.persistEmbeddedArtwork(
+                  track: track,
+                  artworkPath: embeddedPath,
+                )).cover
+              : embeddedPath;
+        }
+      }
+      if (artworkPath == null || !mounted || _current?.id != track.id) return;
+      final updated = track.copyWith(cover: artworkPath);
+      setState(() => _assignCurrentTrack(updated));
+      _audioHandler.updateTrack(updated, artworkPath: artworkPath);
+    } catch (_) {
+      // A missing release cover must not interrupt audio playback.
+    } finally {
+      _systemArtworkRequests.remove(track.id);
     }
+  }
 
-    await Future.wait(
-      List.generate(min(3, candidates.length), (_) => worker()),
+  Future<void> _backfillDownloadedArtwork() async {
+    if (_baseUrl.isEmpty || _artworkBackfillRunning) return;
+    _artworkBackfillRunning = true;
+    try {
+      try {
+        final connectivity = await Connectivity().checkConnectivity().timeout(
+          const Duration(seconds: 2),
+        );
+        if (connectivity.isEmpty ||
+            connectivity.every((result) => result == ConnectivityResult.none)) {
+          return;
+        }
+      } catch (_) {
+        // Artwork recovery is optional; never hold the offline library on a
+        // connectivity plugin failure.
+        return;
+      }
+
+      final offlineLibrary = ref.read(offlineLibraryProvider);
+      final candidates = _offline
+          .where(
+            (track) =>
+                track.usesVideoThumbnailArtwork &&
+                RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(track.id),
+          )
+          .where((track) => !_artworkBackfillRequests.contains(track.id))
+          .toList(growable: false);
+      if (candidates.isEmpty) return;
+
+      // Walk the full download index with only three requests in flight. A
+      // fixed first-page cap caused the same early entries to occupy every
+      // later backfill attempt and left older downloads with video frames.
+      var nextIndex = 0;
+      Future<void> worker() async {
+        while (nextIndex < candidates.length) {
+          if (!mounted || _navIndex != _navLibrary || _libraryIndex != 2) {
+            return;
+          }
+          final track = candidates[nextIndex++];
+          if (!_artworkBackfillRequests.add(track.id)) continue;
+          try {
+            var artworkPath = await offlineLibrary.cachedAlbumArtworkPath(
+              track.id,
+            );
+            if (artworkPath == null) {
+              final artworkUrl = await ref
+                  .read(albumArtworkResolverProvider)
+                  .resolve(track, baseUrl: _baseUrl);
+              if (artworkUrl == null || artworkUrl.isEmpty) continue;
+              artworkPath = await offlineLibrary.cacheResolvedAlbumArtwork(
+                trackId: track.id,
+                artworkUrl: artworkUrl,
+                baseUrl: _baseUrl,
+                client: _client,
+              );
+            }
+            if (artworkPath != null && mounted && _current?.id == track.id) {
+              final updated = track.copyWith(cover: artworkPath);
+              setState(() => _assignCurrentTrack(updated));
+              _audioHandler.updateTrack(updated, artworkPath: artworkPath);
+            }
+          } catch (_) {
+            // Album art is best-effort; never block offline playback or lists.
+          } finally {
+            _artworkBackfillRequests.remove(track.id);
+          }
+        }
+      }
+
+      await Future.wait(
+        List.generate(min(3, candidates.length), (_) => worker()),
+      );
+    } finally {
+      _artworkBackfillRunning = false;
+    }
+  }
+
+  List<Track> _queueForSelectedTrack(
+    Track track,
+    List<Track> sourceQueue, {
+    required bool fromSearch,
+  }) {
+    final isLikedCollection =
+        !fromSearch &&
+        _navIndex == _navLibrary &&
+        _selectedPlaylistId == null &&
+        _libraryIndex == 0;
+    // Outside the Liked collection, a selected online song starts a related
+    // discovery queue. Search results and the current screen's rows are not
+    // allowed to silently replace that queue with a local/curated list.
+    final includeBrowseFeed =
+        !fromSearch &&
+        _navIndex == _navBrowse &&
+        _activeGenre == null &&
+        _search.text.trim().isEmpty;
+    return PlaybackQueuePolicy.forSelection(
+      selectedTrack: track,
+      providedQueue: sourceQueue,
+      discoveryCandidates: [
+        if (_navIndex == _navBrowse && _activeGenre != null)
+          ...sourceQueue.where((candidate) => !candidate.isLocal),
+        ..._suggestedTracks,
+        if (includeBrowseFeed) ..._online,
+      ],
+      fromLikedCollection: isLikedCollection,
+      trackKey: _queueTrackKey,
+      likedQueueLimit: _maxLikedQueueTracks,
+      discoveryQueueLimit: _maxOnlineQueueTracks,
     );
   }
 
-  Future<void> _play(Track track, List<Track> queue) async {
+  Future<void> _play(
+    Track track,
+    List<Track> queue, {
+    bool preserveQueue = false,
+    bool useProvidedQueue = false,
+    bool fromSearch = false,
+    bool continueQueue = false,
+    bool fromManualSkipDrain = false,
+  }) async {
+    if (!continueQueue || fromManualSkipDrain) {
+      _invalidateQueueRefills();
+    }
+    if (!fromManualSkipDrain) {
+      _manualSkipTimer?.cancel();
+      _manualSkipTimer = null;
+      _manualSkipState.clear();
+    }
+    final selectionGeneration = ++_playSelectionGeneration;
+    if (continueQueue) preserveQueue = true;
+    final isLikedCollectionPlayback =
+        !fromSearch &&
+        _navIndex == _navLibrary &&
+        _selectedPlaylistId == null &&
+        _libraryIndex == 0;
+    final fixedSelectionQueue =
+        useProvidedQueue ||
+        _catalogEntity != null ||
+        (_navIndex == _navLibrary && _selectedPlaylistId != null);
+    if (!continueQueue) {
+      _queueUsesLikedCollection = false;
+      _queueIsFixedSelection =
+          fixedSelectionQueue && !isLikedCollectionPlayback;
+      _queueManuallyCleared = false;
+    }
+    if (!preserveQueue && !fixedSelectionQueue) {
+      _queueUsesLikedCollection = isLikedCollectionPlayback;
+      queue = _queueForSelectedTrack(
+        track,
+        queue,
+        fromSearch: fromSearch || _navIndex == _navSearch,
+      );
+    } else if (fixedSelectionQueue && !continueQueue) {
+      _queueUsesLikedCollection = false;
+      if (!queue.any((item) => _queueTrackKey(item) == _queueTrackKey(track))) {
+        queue = [track, ...queue];
+      }
+    }
     final requestTimer = Stopwatch()..start();
     _djTransitionGeneration++;
     _djMixStarting = false;
-    final playable = _resolvePlayableTrack(track);
+    final playable = _resolveTrackForActiveConnection(track);
+    final useOfflineCopy = playable.isLocal;
+    // An online pick remains an online pick even when the same recording is
+    // downloaded. Only switch it to the local file when the listener picked a
+    // local row or the device has lost its connection.
     if (_maintenanceMode &&
         !playable.isLocal &&
         !_offline.any((item) => item.id == playable.id)) {
@@ -4370,32 +4982,53 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
       return;
     }
-    final sequence = <Track>[];
-    for (final item in queue) {
-      final resolved = _resolvePlayableTrack(item);
-      if (sequence.every(
-        (existing) => _queueTrackKey(existing) != _queueTrackKey(resolved),
-      )) {
-        sequence.add(resolved);
-      }
+    if (!continueQueue &&
+        (fromSearch ||
+            (_navIndex == _navSearch && _search.text.trim().isNotEmpty))) {
+      _activeSearchQueueQuery = _search.text.trim().isNotEmpty
+          ? _search.text.trim()
+          : _lastDiscoverQuery;
+    } else if (!continueQueue) {
+      _activeSearchQueueQuery = null;
     }
-    sequence.removeWhere((item) {
+
+    final sequence = <Track>[];
+    final sequenceKeys = <String>{};
+    for (final item in queue) {
+      final resolved = useOfflineCopy ? _resolvePlayableTrack(item) : item;
       if (playable.isLocal) {
-        return !item.isLocal || item.source != playable.source;
+        if (!resolved.isLocal || resolved.source != playable.source) continue;
+      } else if (resolved.isLocal) {
+        continue;
       }
-      return item.isLocal;
-    });
+      if (sequenceKeys.add(_queueTrackKey(resolved))) sequence.add(resolved);
+    }
+    final queueHasOnline = sequence.any((item) => !item.isLocal);
     var activeIndex = sequence.indexWhere(
       (item) => _queueTrackKey(item) == _queueTrackKey(playable),
     );
     if (activeIndex < 0) {
+      activeIndex = sequence.indexWhere((item) => item.id == playable.id);
+    }
+    if (activeIndex < 0) {
       sequence.add(playable);
       activeIndex = sequence.length - 1;
     }
+    final queueLimit = _queueUsesLikedCollection || _queueIsFixedSelection
+        ? _maxLikedQueueTracks
+        : _maxOnlineQueueTracks;
+    final boundedSequence = PlaybackQueuePolicy.keepSelectionInWindow(
+      tracks: sequence,
+      selectedIndex: activeIndex,
+      maximumLength: queueLimit,
+    );
+    final boundedActiveIndex = boundedSequence.indexWhere(
+      (item) => _queueTrackKey(item) == _queueTrackKey(playable),
+    );
     setState(() {
       _assignCurrentTrack(playable);
-      _queue = sequence.take(150).toList();
-      _queueIndex = activeIndex.clamp(0, _queue.length - 1).toInt();
+      _queue = boundedSequence.toList(growable: false);
+      _queueIndex = max(0, boundedActiveIndex);
       _lyrics = [];
       _lyricsLoading = false;
       _lyricsError = null;
@@ -4403,28 +5036,43 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _lyricsRequestGeneration++;
       _preparingTrackId = playable.id;
     });
-    _updateSystemTrack(playable);
-    _recordTrackPlay(playable);
-    if (playable.isLocal) _ensureLocalQueueBuffer();
-    _saveLibrary();
+    _publishQueueSnapshot();
+    unawaited(_saveLibrary());
     try {
+      // Replacing a completed player can emit a state update while the old
+      // source still reports `completed`. Suppress that completion so it
+      // cannot enqueue an automatic Next over the listener's selection.
+      _handlingCompletedState = true;
       await _playback.playTrack(
         track: playable,
         baseUrl: _baseUrl,
         volume: _volume,
+        allowOnlineFallback:
+            playable.source == 'offline' && _hasNetworkConnectivity == true,
+        offlineFallback: playable.isLocal
+            ? null
+            : _offline.where((item) => item.id == playable.id).firstOrNull,
       );
+      if (selectionGeneration != _playSelectionGeneration) return;
+      _updateSystemTrack(playable);
+      _recordTrackPlay(playable);
+      unawaited(_saveLibrary());
       developer.log(
         'stage=flutter_play_command_returned source=${playable.source} '
         'track=${playable.id} ms=${requestTimer.elapsedMilliseconds}',
         name: 'luma.audio.performance',
       );
       unawaited(_ensureQueueBuffer());
-      if (playable.isLocal) _ensureLocalQueueBuffer();
+      if (playable.isLocal && !queueHasOnline && !_queueIsFixedSelection) {
+        _ensureLocalQueueBuffer();
+      }
       final nextIndex = _currentQueueIndex + 1;
       if (nextIndex > 0 && nextIndex < _queue.length) {
         unawaited(_prepareNextTrack(_queue[nextIndex]));
       }
     } catch (error) {
+      if (selectionGeneration != _playSelectionGeneration) return;
+      _handlingCompletedState = false;
       developer.log(
         'stage=playback_failed source=${playable.source} track=${playable.id}',
         name: 'luma.audio.playback',
@@ -4434,7 +5082,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         '“${playable.title}” could not be played. Its source may be unavailable; check your connection or try another version.',
       );
     } finally {
-      if (mounted && _preparingTrackId == playable.id) {
+      if (mounted &&
+          selectionGeneration == _playSelectionGeneration &&
+          _preparingTrackId == playable.id) {
         setState(() => _preparingTrackId = null);
       }
     }
@@ -4445,7 +5095,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     if (_playback.isPlaying) {
       await _playback.pause();
     } else if (_player.processingState == ProcessingState.idle) {
-      await _play(_current!, _queue.isEmpty ? _visibleTracks : _queue);
+      await _play(
+        _current!,
+        _queue.isEmpty ? _visibleTracks : _queue,
+        continueQueue: _queue.isNotEmpty,
+      );
     } else {
       await _playback.play();
       if (!_playback.isPlaying && mounted) {
@@ -4457,115 +5111,139 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
   }
 
-  Track? _previousRecentTrack({String? source}) {
-    for (final track in _recent) {
-      if (track.id == _current?.id) continue;
-      if (source != null && track.source != source) continue;
-      return track;
-    }
-    return null;
+  void _scheduleManualSkip(Track track, int index) {
+    _manualSkipState.schedule(track, index);
+    _manualSkipTimer?.cancel();
+    _manualSkipTimer = Timer(
+      const Duration(milliseconds: 90),
+      () => unawaited(_drainManualSkips()),
+    );
   }
 
-  void _playPreviousFromHistory(Track previous) {
-    final activeIndex = _currentQueueIndex;
-    final beforeActive = activeIndex < 0
-        ? const <Track>[]
-        : _queue.take(activeIndex).toList();
-    final afterActive = activeIndex < 0
-        ? _queue
-        : _queue.skip(activeIndex + 1).toList();
-    final ordered = <Track>[];
-    final seen = <String>{};
-    void add(Track track) {
-      if (seen.add(_queueTrackKey(track))) ordered.add(track);
-    }
+  Future<void> _drainManualSkips() async {
+    if (!mounted || _manualSkipPlaybackRunning) return;
+    final request = _manualSkipState.takePending(_queue, _queueTrackKey);
+    if (request == null) return;
 
-    for (final track in beforeActive) {
-      if (track.id != previous.id) add(track);
-    }
-    add(previous);
-    if (_current case final current?) add(current);
-    for (final track in afterActive) {
-      if (track.id != previous.id) add(track);
-    }
-
-    setState(() {
-      _queue = ordered.take(150).toList();
-      _queueIndex = _queue.indexWhere(
-        (track) => _queueTrackKey(track) == _queueTrackKey(previous),
+    _manualSkipTimer = null;
+    _manualSkipPlaybackRunning = true;
+    try {
+      await _play(
+        request.track,
+        _queue,
+        continueQueue: true,
+        fromManualSkipDrain: true,
       );
-    });
-    _publishQueueSnapshot();
-    unawaited(_saveLibrary());
-    unawaited(_play(previous, _queue));
+    } finally {
+      _manualSkipPlaybackRunning = false;
+      if (mounted) {
+        if (_manualSkipState.hasPending) {
+          _manualSkipTimer?.cancel();
+          _manualSkipTimer = Timer(
+            const Duration(milliseconds: 70),
+            () => unawaited(_drainManualSkips()),
+          );
+        } else {
+          _manualSkipState.finish();
+        }
+      }
+    }
   }
 
   void _step(int direction) {
     if (_current == null) return;
-    if (_playback.isTransitioning) {
-      // A manual skip is handled by _play(), which cancels the standby player
-      // before replacing the active source.
-      final index = _adjacentQueueIndex(
-        _currentQueueIndex,
-        direction.sign,
-        localOnly: _current!.isLocal,
-        source: _current!.isLocal ? _current!.source : null,
-      );
-      if (index >= 0) unawaited(_play(_queue[index], _queue));
-      if (index < 0 && direction < 0) {
-        final previous = _previousRecentTrack(
-          source: _current!.isLocal ? _current!.source : null,
+    if (_queueManuallyCleared && direction > 0) {
+      if (mounted) {
+        setState(
+          () => _message = 'Your queue is empty. Choose a song to continue.',
         );
-        if (previous != null) _playPreviousFromHistory(previous);
       }
       return;
     }
-    final currentIndex = _currentQueueIndex;
-    if (_current!.isLocal) {
+    final queueHasOnline = _queue.any((item) => !item.isLocal);
+    final localSession = _current!.isLocal && !queueHasOnline;
+    final activeSkip = _manualSkipState.active;
+    final pendingIndex = activeSkip == null
+        ? -1
+        : _queue.indexWhere(
+            (item) => _queueTrackKey(item) == _queueTrackKey(activeSkip.track),
+          );
+    var currentIndex = pendingIndex >= 0
+        ? pendingIndex
+        : activeSkip?.index ?? _currentQueueIndex;
+    if (_playback.isTransitioning) {
+      // Coalesce quick skips and only replace the active source after the
+      // previous source change has completed.
+      final index = _adjacentQueueIndex(
+        currentIndex,
+        direction.sign,
+        localOnly: localSession,
+        source: localSession ? _current!.source : null,
+      );
+      if (index >= 0) {
+        _scheduleManualSkip(_queue[index], index);
+      }
+      return;
+    }
+    if (localSession) {
       var localIndex = _adjacentQueueIndex(
         currentIndex,
         direction.sign,
         localOnly: true,
         source: _current!.source,
       );
-      if (localIndex < 0 && direction > 0) {
+      if (localIndex < 0 && direction > 0 && !_queueIsFixedSelection) {
         _ensureLocalQueueBuffer();
+        // Refilling can compact the queue around the active track. Resolve its
+        // new position before choosing a destination; the old index could now
+        // point beyond the queue or skip several songs.
+        currentIndex = _currentQueueIndex;
         localIndex = _adjacentQueueIndex(
-          _currentQueueIndex,
+          currentIndex,
           1,
           localOnly: true,
           source: _current!.source,
         );
       }
       if (localIndex >= 0) {
-        unawaited(_play(_queue[localIndex], _queue));
+        _scheduleManualSkip(_queue[localIndex], localIndex);
       } else if (direction < 0) {
-        final previous = _previousRecentTrack(source: _current!.source);
-        if (previous != null) _playPreviousFromHistory(previous);
+        unawaited(_restartRepeatedTrack());
       } else if (direction > 0 && mounted) {
-        setState(() => _message = 'End of this local listening queue.');
+        setState(
+          () => _message = _queueIsFixedSelection
+              ? 'End of this playlist or mix.'
+              : 'End of this local listening queue.',
+        );
       }
       return;
     }
     if (direction < 0) {
       if (currentIndex <= 0) {
-        final previous = _previousRecentTrack();
-        if (previous != null) _playPreviousFromHistory(previous);
+        unawaited(_restartRepeatedTrack());
         return;
       }
       final previousIndex = currentIndex - 1;
-      unawaited(_play(_queue[previousIndex], _queue));
+      _scheduleManualSkip(_queue[previousIndex], previousIndex);
       return;
     }
     final firstUpcoming = currentIndex + 1;
     if (firstUpcoming >= _queue.length) {
+      if (_queueIsFixedSelection) {
+        if (mounted) setState(() => _message = 'End of this playlist or mix.');
+        return;
+      }
+      if (_queueUsesLikedCollection) {
+        if (mounted) setState(() => _message = 'End of your liked songs.');
+        return;
+      }
       unawaited(_fetchMoreDiscover(autoplay: true, quiet: true));
       return;
     }
     // Shuffle is applied to the upcoming queue when the mode changes. Advancing
     // sequentially through that reordered list keeps the visible queue and the
     // Previous button aligned with what actually played.
-    unawaited(_play(_queue[firstUpcoming], _queue));
+    _scheduleManualSkip(_queue[firstUpcoming], firstUpcoming);
   }
 
   void _toggleLike(Track track) {
@@ -4618,6 +5296,80 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   bool _isLiked(Track track) => _liked.any((item) => item.id == track.id);
+
+  Future<void> _importYouTubeLikes() async {
+    final knownTracks = <Track>[
+      ..._online,
+      ..._suggestedTracks,
+      ..._recent,
+      ..._liked,
+      ..._offline,
+      ..._device,
+      for (final playlist in _playlists) ...playlist.tracks,
+    ];
+    final imported = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => ValueListenableBuilder<Color>(
+        valueListenable: widget.artworkAccent,
+        builder: (context, accent, _) => Theme(
+          data: _themeWithAccent(dialogContext, accent),
+          child: YouTubeLikesImportDialog(
+            accountRepository: ref.read(accountRepositoryProvider),
+            client: _client,
+            linkedGoogleEmail: _googleAccount?.email,
+            alreadyLikedIds: _liked.map((track) => track.id).toSet(),
+            knownTracks: knownTracks,
+            onImport: _persistImportedYouTubeLikes,
+          ),
+        ),
+      ),
+    );
+    if (!mounted || imported != true) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('New YouTube Music likes were added to Favorites.'),
+      ),
+    );
+  }
+
+  Future<void> _persistImportedYouTubeLikes(List<Track> tracks) async {
+    final existingIds = _liked.map((track) => track.id).toSet();
+    final additions = <Track>[
+      for (final track in tracks)
+        if (track.id.isNotEmpty && existingIds.add(track.id)) track,
+    ];
+    if (additions.isEmpty) return;
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final likedChanges = _likedChanges.map(
+      (id, change) => MapEntry(id, Map<String, dynamic>.of(change)),
+    );
+    setState(() {
+      _liked = [...additions, ..._liked];
+      for (var index = 0; index < additions.length; index++) {
+        final track = additions[index];
+        _removedLikedIds.remove(track.id);
+        likedChanges[track.id] = {'liked': true, 'updatedAt': now + index};
+      }
+      _likedChanges = likedChanges;
+    });
+
+    await _saveLibrary(syncCloud: false);
+    final profileId = _cloudProfileId;
+    if (profileId == null || _googleAccount == null) return;
+    try {
+      await ref
+          .read(profileSyncRepositoryProvider)
+          .saveSnapshot(profileId, _cloudSnapshot());
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _message =
+              'Favorites are saved on this device and will sync when online.';
+        });
+      }
+    }
+  }
 
   Future<void> _importPlaylist() async {
     final urlController = TextEditingController();
@@ -4863,9 +5615,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           : _playlists
                 .map((item) => item.id == playlist.id ? playlist : item)
                 .toList(growable: false);
+      _selectedLibraryTrackIds.clear();
       _selectedPlaylistId = playlist.id;
       _clearLibraryTrackSearch();
-      _navIndex = 2;
+      _navIndex = _navLibrary;
       _libraryIndex = 4;
       _message = '$details. The imported playlist is ready in Your playlists.';
     });
@@ -4879,143 +5632,306 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ImportedPlaylist imported, {
     required bool playlistSaved,
   }) async {
-    final diagnosticSections =
-        <({String title, int count, List<UnmatchedPlaylistTrack> tracks})>[
-          (
-            title: 'Not found in Luma',
-            count: imported.unmatchedCount,
-            tracks: imported.unmatched,
-          ),
-          (
-            title: 'Unavailable from source',
-            count: imported.unavailableCount,
-            tracks: imported.unavailable,
-          ),
-          (
-            title: 'Unsupported source items',
-            count: imported.unsupportedCount,
-            tracks: imported.unsupported,
-          ),
-          (
-            title: 'Already in this playlist',
-            count: imported.duplicateCount,
-            tracks: imported.duplicates,
-          ),
-        ].where((section) => section.count > 0).toList(growable: false);
-    final listHeight = min(360.0, MediaQuery.sizeOf(context).height * .42);
+    var latestImport = imported;
+    var wasSaved = playlistSaved;
+    var retrying = false;
+    var retryCompleted = 0;
+    var retryTotal = 0;
+    var retryMessage = '';
+    final alreadySearched = <String>{};
+    String retryKey(UnmatchedPlaylistTrack track) =>
+        '${track.title.trim().toLowerCase()}|${track.artist.trim().toLowerCase()}';
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: Text(playlistSaved ? 'Playlist imported' : 'No tracks matched'),
-        content: SizedBox(
-          width: 460,
-          height: min(560.0, MediaQuery.sizeOf(context).height * .68),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  playlistSaved
-                      ? '${imported.matchedCount} of ${imported.sourceTrackCount} ${imported.sourceTrackCount == 1 ? 'track' : 'tracks'} were added to Luma.'
-                      : 'Luma could not find a playable match for ${imported.sourceTrackCount == 1 ? 'this track' : 'any of the ${imported.sourceTrackCount} tracks'}.',
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  'Checked ${imported.checkedTrackCount}: ${imported.matchedCount} imported · ${imported.unmatchedCount} not found · ${imported.duplicateCount} duplicates · ${imported.unavailableCount} unavailable · ${imported.unsupportedCount} unsupported.',
-                  style: Theme.of(dialogContext).textTheme.bodySmall,
-                ),
-                if (imported.unprocessedTrackCount > 0) ...[
-                  const SizedBox(height: 10),
-                  Text(
-                    '${imported.unprocessedTrackCount} source tracks were not returned by the provider. Luma could not inspect them; they are not counted as “not found.”',
-                    style: Theme.of(dialogContext).textTheme.bodySmall
-                        ?.copyWith(
-                          color: Theme.of(dialogContext).colorScheme.tertiary,
-                        ),
-                  ),
-                ],
-                if (imported.accountingGapCount > 0) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    '${imported.accountingGapCount} returned entries could not be classified. They were not marked as imported.',
-                    style: Theme.of(dialogContext).textTheme.bodySmall
-                        ?.copyWith(
-                          color: Theme.of(dialogContext).colorScheme.error,
-                        ),
-                  ),
-                ],
-                if (imported.truncated) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    imported.checkedTrackCount >= 2000
-                        ? 'Luma’s import limit is 2,000 tracks per playlist. Checked ${imported.checkedTrackCount} of ${imported.sourceTrackCount} source tracks.'
-                        : 'The source returned ${imported.checkedTrackCount} of ${imported.sourceTrackCount} tracks. The import is incomplete; try again later or split the source playlist.',
-                  ),
-                ],
-                for (final section in diagnosticSections) ...[
-                  const SizedBox(height: 10),
-                  ExpansionTile(
-                    tilePadding: EdgeInsets.zero,
-                    childrenPadding: EdgeInsets.zero,
-                    title: Text('${section.title} (${section.count})'),
-                    children: [
-                      if (section.tracks.isEmpty)
-                        const ListTile(
-                          dense: true,
-                          title: Text(
-                            'The provider did not include song details.',
-                          ),
-                        )
-                      else
-                        SizedBox(
-                          height: listHeight,
-                          child: ListView.separated(
-                            itemCount: section.tracks.length,
-                            separatorBuilder: (_, _) =>
-                                const Divider(height: 1),
-                            itemBuilder: (context, index) {
-                              final track = section.tracks[index];
-                              return ListTile(
-                                dense: true,
-                                contentPadding: EdgeInsets.zero,
-                                title: Text(
-                                  track.title.isEmpty
-                                      ? 'Track name unavailable'
-                                      : track.title,
-                                ),
-                                subtitle: Text(
-                                  [
-                                    if (track.artist.isNotEmpty) track.artist,
-                                    if (track.reason.isNotEmpty) track.reason,
-                                  ].join(' · '),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                      if (section.count > section.tracks.length)
-                        ListTile(
-                          dense: true,
-                          title: Text(
-                            'The provider returned details for ${section.tracks.length} of ${section.count} items.',
-                          ),
-                        ),
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          final diagnosticSections =
+              <
+                    ({
+                      String title,
+                      int count,
+                      List<UnmatchedPlaylistTrack> tracks,
+                    })
+                  >[
+                    (
+                      title: 'Not found in Luma',
+                      count: latestImport.unmatchedCount,
+                      tracks: latestImport.unmatched,
+                    ),
+                    (
+                      title: 'Unavailable from source',
+                      count: latestImport.unavailableCount,
+                      tracks: latestImport.unavailable,
+                    ),
+                    (
+                      title: 'Unsupported source items',
+                      count: latestImport.unsupportedCount,
+                      tracks: latestImport.unsupported,
+                    ),
+                    (
+                      title: 'Already in this playlist',
+                      count: latestImport.duplicateCount,
+                      tracks: latestImport.duplicates,
+                    ),
+                  ]
+                  .where((section) => section.count > 0)
+                  .toList(growable: false);
+          final listHeight = min(
+            360.0,
+            MediaQuery.sizeOf(dialogContext).height * .42,
+          );
+          final retryableCount = latestImport.unmatched
+              .where((track) => !alreadySearched.contains(retryKey(track)))
+              .length;
+
+          return AlertDialog(
+            title: Text(wasSaved ? 'Playlist imported' : 'No tracks matched'),
+            content: SizedBox(
+              width: 460,
+              height: min(560.0, MediaQuery.sizeOf(dialogContext).height * .68),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      wasSaved
+                          ? '${latestImport.matchedCount} of ${latestImport.sourceTrackCount} ${latestImport.sourceTrackCount == 1 ? 'track' : 'tracks'} matched in Luma.'
+                          : 'Luma could not find a playable match for ${latestImport.sourceTrackCount == 1 ? 'this track' : 'any of the ${latestImport.sourceTrackCount} tracks'}.',
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      'Checked ${latestImport.checkedTrackCount}: ${latestImport.matchedCount} imported · ${latestImport.unmatchedCount} not found · ${latestImport.duplicateCount} duplicates · ${latestImport.unavailableCount} unavailable · ${latestImport.unsupportedCount} unsupported.',
+                      style: Theme.of(dialogContext).textTheme.bodySmall,
+                    ),
+                    if (retrying) ...[
+                      const SizedBox(height: 12),
+                      LinearProgressIndicator(
+                        value: retryTotal == 0
+                            ? null
+                            : retryCompleted / retryTotal,
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Searching $retryCompleted of $retryTotal songs…',
+                        style: Theme.of(dialogContext).textTheme.bodySmall,
+                      ),
                     ],
-                  ),
-                ],
-              ],
+                    if (retryMessage.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        retryMessage,
+                        style: Theme.of(dialogContext).textTheme.bodySmall
+                            ?.copyWith(
+                              color: retryMessage.startsWith('Could not')
+                                  ? Theme.of(dialogContext).colorScheme.error
+                                  : null,
+                            ),
+                      ),
+                    ],
+                    if (latestImport.unprocessedTrackCount > 0) ...[
+                      const SizedBox(height: 10),
+                      Text(
+                        '${latestImport.unprocessedTrackCount} source tracks were not returned by the provider. Luma could not inspect them; they are not counted as “not found.”',
+                        style: Theme.of(dialogContext).textTheme.bodySmall
+                            ?.copyWith(
+                              color: Theme.of(dialogContext)
+                                  .colorScheme
+                                  .tertiary,
+                            ),
+                      ),
+                    ],
+                    if (latestImport.accountingGapCount > 0) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        '${latestImport.accountingGapCount} returned entries could not be classified. They were not marked as imported.',
+                        style: Theme.of(dialogContext).textTheme.bodySmall
+                            ?.copyWith(
+                              color: Theme.of(dialogContext).colorScheme.error,
+                            ),
+                      ),
+                    ],
+                    if (latestImport.truncated) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        latestImport.checkedTrackCount >= 2000
+                            ? 'Luma’s import limit is 2,000 tracks per playlist. Checked ${latestImport.checkedTrackCount} of ${latestImport.sourceTrackCount} source tracks.'
+                            : 'The source returned ${latestImport.checkedTrackCount} of ${latestImport.sourceTrackCount} tracks. The import is incomplete; try again later or split the source playlist.',
+                      ),
+                    ],
+                    for (final section in diagnosticSections) ...[
+                      const SizedBox(height: 10),
+                      ExpansionTile(
+                        tilePadding: EdgeInsets.zero,
+                        childrenPadding: EdgeInsets.zero,
+                        title: Text('${section.title} (${section.count})'),
+                        children: [
+                          if (section.tracks.isEmpty)
+                            const ListTile(
+                              dense: true,
+                              title: Text(
+                                'The provider did not include song details.',
+                              ),
+                            )
+                          else
+                            SizedBox(
+                              height: listHeight,
+                              child: ListView.separated(
+                                itemCount: section.tracks.length,
+                                separatorBuilder: (_, _) =>
+                                    const Divider(height: 1),
+                                itemBuilder: (context, index) {
+                                  final track = section.tracks[index];
+                                  return ListTile(
+                                    dense: true,
+                                    contentPadding: EdgeInsets.zero,
+                                    title: Text(
+                                      track.title.isEmpty
+                                          ? 'Track name unavailable'
+                                          : track.title,
+                                    ),
+                                    subtitle: Text(
+                                      [
+                                        if (track.artist.isNotEmpty)
+                                          track.artist,
+                                        if (track.reason.isNotEmpty)
+                                          track.reason,
+                                      ].join(' · '),
+                                    ),
+                                  );
+                                },
+                              ),
+                            ),
+                          if (section.count > section.tracks.length)
+                            ListTile(
+                              dense: true,
+                              title: Text(
+                                'The provider returned details for ${section.tracks.length} of ${section.count} items.',
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
-          ),
-        ),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Done'),
-          ),
-        ],
+            actions: [
+              if (latestImport.unmatchedCount > 0 && retryableCount > 0)
+                TextButton.icon(
+                  onPressed: retrying
+                      ? null
+                      : () async {
+                          setDialogState(() {
+                            retrying = true;
+                            retryCompleted = 0;
+                            retryTotal = min(50, retryableCount);
+                            retryMessage = '';
+                          });
+                          try {
+                            final result =
+                                await PlaylistImportRepository(
+                                  _client,
+                                  _baseUrl,
+                                ).retryUnmatched(
+                                  latestImport,
+                                  alreadySearched: alreadySearched,
+                                  onProgress: (completed, total) {
+                                    if (!dialogContext.mounted) return;
+                                    setDialogState(() {
+                                      retryCompleted = completed;
+                                      retryTotal = total;
+                                    });
+                                  },
+                                );
+                            alreadySearched.addAll(result.attemptedKeys);
+                            latestImport = result.playlist;
+                            if (latestImport.tracks.isNotEmpty) {
+                              await _saveRetriedPlaylistImport(latestImport);
+                              wasSaved = true;
+                            }
+                            if (dialogContext.mounted) {
+                              setDialogState(() {
+                                retryMessage = result.recoveredCount > 0
+                                    ? '${result.recoveredCount} additional ${result.recoveredCount == 1 ? 'song was' : 'songs were'} added to the playlist.'
+                                    : result.failedSearchCount > 0
+                                    ? '${result.failedSearchCount} searches could not reach the catalog. You can retry them.'
+                                    : 'No stronger title and artist matches were found.';
+                              });
+                            }
+                          } catch (error) {
+                            if (dialogContext.mounted) {
+                              setDialogState(() {
+                                retryMessage =
+                                    'Could not retry matches: $error';
+                              });
+                            }
+                          } finally {
+                            if (dialogContext.mounted) {
+                              setDialogState(() => retrying = false);
+                            }
+                          }
+                        },
+                  icon: retrying
+                      ? const SizedBox.square(
+                          dimension: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.refresh_rounded),
+                  label: Text(
+                    retrying
+                        ? 'Retrying…'
+                        : 'Retry up to ${min(50, retryableCount)}',
+                  ),
+                ),
+              FilledButton(
+                onPressed: retrying ? null : () => Navigator.pop(dialogContext),
+                child: const Text('Done'),
+              ),
+            ],
+          );
+        },
       ),
     );
+  }
+
+  Future<void> _saveRetriedPlaylistImport(ImportedPlaylist imported) async {
+    if (imported.tracks.isEmpty) return;
+    final importDescription =
+        'Imported from ${imported.provider == 'spotify' ? 'Spotify' : 'YouTube Music'} · ${imported.sourceUrl}';
+    final existing = _playlists
+        .where((playlist) => playlist.description == importDescription)
+        .firstOrNull;
+    final existingIds =
+        existing?.tracks.map((track) => track.id).toSet() ?? <String>{};
+    final additions = imported.tracks
+        .where((track) => existingIds.add(track.id))
+        .toList(growable: false);
+    if (existing != null && additions.isEmpty) return;
+    final playlist = existing == null
+        ? Playlist(
+            id: 'import-${DateTime.now().microsecondsSinceEpoch}',
+            name: imported.name.substring(0, min(60, imported.name.length)),
+            description: importDescription,
+            coverUrl: imported.tracks.first.cover,
+            tracks: imported.tracks,
+            createdAt: DateTime.now(),
+          )
+        : existing.copyWith(tracks: [...existing.tracks, ...additions]);
+    if (!mounted) return;
+    setState(() {
+      _playlists = existing == null
+          ? [..._playlists, playlist]
+          : _playlists
+                .map((item) => item.id == playlist.id ? playlist : item)
+                .toList(growable: false);
+      _selectedLibraryTrackIds.clear();
+      _selectedPlaylistId = playlist.id;
+      _clearLibraryTrackSearch();
+      _navIndex = _navLibrary;
+      _libraryIndex = 4;
+    });
+    await _saveLibrary();
   }
 
   Playlist? get _selectedPlaylist => _playlists
@@ -5038,7 +5954,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       isScrollControlled: true,
       useSafeArea: true,
       sheetAnimationStyle: _sheetAnimation(context),
-      backgroundColor: LumaColors.surface,
+      backgroundColor: LumaTokens.of(context).surface,
       showDragHandle: true,
       builder: (sheetContext) => ValueListenableBuilder<Color>(
         valueListenable: widget.artworkAccent,
@@ -5160,7 +6076,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                               textInputAction: TextInputAction.done,
                               onChanged: (_) => setSheetState(() {}),
                               onSubmitted: (_) => submit(),
-                              decoration: const InputDecoration(
+                              decoration: InputDecoration(
                                 labelText: 'Playlist name',
                                 hintText: 'e.g. Night drive',
                                 prefixIcon: Icon(Icons.queue_music_rounded),
@@ -5203,7 +6119,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                               contentPadding: EdgeInsets.zero,
                               value: isPublic,
                               activeTrackColor: widget.artworkAccent.value,
-                              activeThumbColor: LumaColors.background,
+                              activeThumbColor: LumaTokens.of(context).canvas,
                               onChanged: canPublish
                                   ? (value) =>
                                         setSheetState(() => isPublic = value)
@@ -5271,10 +6187,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     );
     setState(() {
       _playlists = [..._playlists, playlist];
+      _selectedLibraryTrackIds.clear();
       _selectedPlaylistId = null;
       _clearLibraryTrackSearch();
       _libraryIndex = 4;
-      _navIndex = 2;
+      _navIndex = _navLibrary;
       _message = initialTracks != null
           ? '${playlist.name} was created with ${_songCount(playlistTracks.length)} from your queue.'
           : firstTrack == null
@@ -5287,17 +6204,26 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
   }
 
-  Future<void> _addToPlaylist(Playlist playlist, Track track) async {
+  Future<int> _addTracksToPlaylist(
+    Playlist playlist,
+    List<Track> tracks,
+  ) async {
+    final alreadySaved = playlist.tracks.map((track) => track.id).toSet();
+    final additions = <Track>[];
+    for (final track in tracks) {
+      if (track.id.isNotEmpty && alreadySaved.add(track.id)) {
+        additions.add(track);
+      }
+    }
+    if (additions.isEmpty) return 0;
     setState(() {
       _playlists = _playlists.map((item) {
-        if (item.id != playlist.id ||
-            item.tracks.any((saved) => saved.id == track.id)) {
-          return item;
-        }
-        return item.copyWith(tracks: [...item.tracks, track]);
+        if (item.id != playlist.id) return item;
+        return item.copyWith(tracks: [...item.tracks, ...additions]);
       }).toList();
     });
     await _saveLibrary();
+    return additions.length;
   }
 
   Future<void> _deletePlaylist(Playlist playlist) async {
@@ -5703,7 +6629,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           margin: const EdgeInsets.fromLTRB(4, 2, 4, 10),
                           padding: const EdgeInsets.all(12),
                           decoration: BoxDecoration(
-                            color: LumaColors.surfaceRaised,
+                            color: LumaTokens.of(context).surfaceRaised,
                             borderRadius: BorderRadius.circular(LumaRadii.card),
                           ),
                           child: Row(
@@ -5750,7 +6676,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           ),
                         ),
                         Material(
-                          color: LumaColors.surfaceRaised,
+                          color: LumaTokens.of(context).surfaceRaised,
                           borderRadius: BorderRadius.circular(LumaRadii.card),
                           clipBehavior: Clip.antiAlias,
                           child: Column(
@@ -5943,7 +6869,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
   }
 
-  Future<void> _showPlaylistPicker(Track track) async {
+  Future<void> _showPlaylistPicker(Track track) =>
+      _showPlaylistPickerForTracks([track]);
+
+  Future<void> _showPlaylistPickerForTracks(List<Track> tracks) async {
+    if (tracks.isEmpty) return;
     const createAction = '__create_playlist__';
     final action = await showModalBottomSheet<String>(
       context: context,
@@ -5978,7 +6908,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '${track.title} · ${track.artist}',
+                      tracks.length == 1
+                          ? '${tracks.first.title} · ${tracks.first.artist}'
+                          : '${_songCount(tracks.length)} selected',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(color: LumaColors.muted),
@@ -6002,8 +6934,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                               itemCount: _playlists.length,
                               itemBuilder: (_, index) {
                                 final playlist = _playlists[index];
-                                final alreadyAdded = playlist.tracks.any(
-                                  (item) => item.id == track.id,
+                                final existingIds = playlist.tracks
+                                    .map((item) => item.id)
+                                    .toSet();
+                                final alreadyAdded = tracks.every(
+                                  (track) => existingIds.contains(track.id),
                                 );
                                 return ListTile(
                                   leading: const Icon(
@@ -6033,14 +6968,21 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     );
     if (!mounted || action == null) return;
     if (action == createAction) {
-      await _createPlaylist(firstTrack: track);
+      await _createPlaylist(initialTracks: tracks);
       return;
     }
     final playlist = _playlists.where((item) => item.id == action).firstOrNull;
     if (playlist == null) return;
-    await _addToPlaylist(playlist, track);
+    final addedCount = await _addTracksToPlaylist(playlist, tracks);
+    if (_selectedLibraryTrackIds.isNotEmpty) {
+      setState(_selectedLibraryTrackIds.clear);
+    }
     if (mounted) {
-      setState(() => _message = 'Added ${track.title} to ${playlist.name}.');
+      setState(() {
+        _message = addedCount == 0
+            ? 'Those songs are already in ${playlist.name}.'
+            : 'Added ${_songCount(addedCount)} to ${playlist.name}.';
+      });
     }
   }
 
@@ -6055,19 +6997,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       entityLimit: 1,
       timeout: const Duration(seconds: 10),
     );
-    String key(String value) =>
-        value.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
-    final titleKey = key(track.title);
-    final artistKey = key(track.artist);
     for (final candidate in bundle.tracks) {
       if (candidate.isLocal || candidate.id.length != 11) continue;
-      if (key(candidate.title) != titleKey) continue;
-      final candidateArtist = key(candidate.artist);
-      final artistMatches =
-          candidateArtist == artistKey ||
-          (artistKey.length >= 4 && candidateArtist.contains(artistKey)) ||
-          (candidateArtist.length >= 4 && artistKey.contains(candidateArtist));
-      if (artistMatches) return candidate;
+      if (LyricCatalogMatcher.matches(track, candidate)) return candidate;
     }
     return null;
   }
@@ -6173,8 +7105,54 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return _device;
   }
 
-  List<Track> get _visibleTracks =>
-      _navIndex == 2 ? _sortLibraryTracks(_libraryCollectionTracks) : _online;
+  bool _libraryTrackCacheMatches(List<Track> source, String query) =>
+      identical(_cachedVisibleCollection, source) &&
+      _cachedVisibleLibraryIndex == _libraryIndex &&
+      _cachedVisiblePlaylistId == _selectedPlaylistId &&
+      _cachedVisibleQuery == query &&
+      _cachedVisibleSearchWithin == _librarySearchWithin &&
+      _cachedVisibleSort == _libraryTrackSort &&
+      _cachedVisibleDeviceSort == _deviceSort &&
+      _cachedVisibleTracks != null;
+
+  void _primeLibraryTrackCaches() {
+    if (!mounted || _primingLibraryTrackCache || _navIndex != _navLibrary) {
+      return;
+    }
+    final source = _libraryCollectionTracks;
+    final query = _libraryTrackQuery.trim().toLowerCase();
+    if (_libraryTrackCacheMatches(source, query)) return;
+
+    _primingLibraryTrackCache = true;
+    try {
+      _prepareLibraryTrackMetadata(source);
+      final tracks = _sortLibraryTracks(source);
+      _cachedVisibleCollection = source;
+      _cachedVisibleLibraryIndex = _libraryIndex;
+      _cachedVisiblePlaylistId = _selectedPlaylistId;
+      _cachedVisibleQuery = query;
+      _cachedVisibleSearchWithin = _librarySearchWithin;
+      _cachedVisibleSort = _libraryTrackSort;
+      _cachedVisibleDeviceSort = _deviceSort;
+      _cachedVisibleTracks = tracks;
+      _cachedLetterIndexSource = tracks;
+      _cachedLetterIndex = LibraryLetterIndex.fromLetters(
+        tracks.map((track) => _metadataForLibraryTrack(track).letter),
+      );
+    } finally {
+      _primingLibraryTrackCache = false;
+    }
+  }
+
+  List<Track> get _visibleTracks {
+    if (_navIndex != _navLibrary) return _online;
+    final source = _libraryCollectionTracks;
+    final query = _libraryTrackQuery.trim().toLowerCase();
+    if (_libraryTrackCacheMatches(source, query)) return _cachedVisibleTracks!;
+    // State changes prime this cache synchronously before Flutter schedules
+    // their frame. This fallback only covers the initial empty state.
+    return source;
+  }
 
   double _bottomScrollClearance(BuildContext context) =>
       kBottomNavigationBarHeight +
@@ -6192,17 +7170,30 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     reverseDuration: LumaMotion.duration(context, LumaMotion.sheetDismiss),
   );
 
-  void _changeNav(int value, {bool fetchBrowseIfEmpty = true}) {
-    if (value != _navIndex && value < 4 && _navIndex < 4) {
-      _navigationTransitionDirection = value > _navIndex ? 1 : -1;
-      if (MediaQuery.disableAnimationsOf(context)) {
-        _navigationTransitionController.value = 1;
-      } else {
-        _navigationTransitionController.forward(from: 0);
-      }
+  void _changeNav(
+    int value, {
+    bool fetchBrowseIfEmpty = true,
+    bool fetchSearchWhenActive = true,
+    bool recordHistory = true,
+  }) {
+    final isPrimaryDestination = value >= _navBrowse && value <= _navMore;
+    final isCurrentPrimaryDestination =
+        _navIndex >= _navBrowse && _navIndex <= _navMore;
+    if (recordHistory &&
+        value != _navIndex &&
+        isPrimaryDestination &&
+        isCurrentPrimaryDestination) {
+      _navigationHistory.add(_navIndex);
+      if (_navigationHistory.length > 12) _navigationHistory.removeAt(0);
+    }
+    if (_navIndex == _navLibrary && value != _navLibrary) {
+      _libraryFilterHistory.clear();
     }
     setState(() {
-      if (value != 2 || _navIndex != 2) _resetLibraryScrubberState();
+      if (value != _navLibrary || _navIndex != _navLibrary) {
+        _resetLibraryScrubberState();
+      }
+      if (value != _navLibrary) _selectedLibraryTrackIds.clear();
       _navIndex = value;
       _message = '';
       _catalogEntity = null;
@@ -6211,133 +7202,62 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _catalogError = null;
       _catalogHistory.clear();
     });
-    if (value == 1 && _search.text.trim().isNotEmpty && _baseUrl.isNotEmpty) {
+    _animatePrimaryPageTo(value);
+    if (fetchSearchWhenActive &&
+        value == _navSearch &&
+        _search.text.trim().isNotEmpty &&
+        _baseUrl.isNotEmpty) {
       _searchOnline(_search.text);
     } else if (fetchBrowseIfEmpty &&
-        value == 0 &&
+        value == _navBrowse &&
         _online.isEmpty &&
         _baseUrl.isNotEmpty) {
       _searchOnline(_lastDiscoverQuery);
     }
-    if (value == 2 && _libraryIndex == 3 && !_deviceLoaded) _loadDevice();
-    if (value == 2) _scheduleLibraryScrubberVisibilityCheck();
+    if (value == _navLibrary && _libraryIndex == 3 && !_deviceLoaded) {
+      _loadDevice();
+    }
+    if (value == _navLibrary) _scheduleLibraryScrubberVisibilityCheck();
+  }
+
+  void _animatePrimaryPageTo(int value) {
+    if (value < _navBrowse ||
+        value > _navMore ||
+        !_pageController.hasClients ||
+        _pageController.page?.round() == value) {
+      return;
+    }
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _pageController.jumpToPage(value);
+      return;
+    }
+    unawaited(
+      _pageController.animateToPage(
+        value,
+        duration: LumaMotion.duration(context, LumaMotion.ui),
+        curve: LumaMotion.enterCurve,
+      ),
+    );
   }
 
   bool get _canSwipePrimaryNavigation =>
       !_playerOpen &&
-      _navIndex >= 0 &&
-      _navIndex <= 3 &&
-      _primaryNavigationIndex >= 0 &&
-      _primaryNavigationIndex <= 3 &&
+      _navIndex >= _navBrowse &&
+      _navIndex <= _navMore &&
+      _primaryNavigationIndex >= _navBrowse &&
+      _primaryNavigationIndex <= _navMore &&
       _catalogEntity == null &&
-      !(_navIndex == 1 && _activeGenre != null) &&
-      !(_navIndex == 2 && _selectedPlaylistId != null) &&
-      !(_navIndex == 1 && _search.isOpen);
-
-  void _onCompactNavigationPointerDown(PointerDownEvent event) {
-    if (_compactNavPointer != null || !_canSwipePrimaryNavigation) return;
-    _compactNavPointer = event.pointer;
-    _compactNavDragStartPosition = event.position;
-    _compactNavDragDistance = 0;
-    _compactNavAxisResolved = false;
-    _compactNavHorizontalGesture = false;
-    _compactNavHorizontalChildScroll = false;
-    _compactNavDragOffset.value = 0;
-    _compactNavVelocityTracker = VelocityTracker.withKind(event.kind)
-      ..addPosition(event.timeStamp, event.position);
-  }
-
-  void _onCompactNavigationPointerMove(PointerMoveEvent event) {
-    if (event.pointer != _compactNavPointer ||
-        _compactNavHorizontalChildScroll) {
-      return;
-    }
-    _compactNavVelocityTracker?.addPosition(event.timeStamp, event.position);
-    final start = _compactNavDragStartPosition;
-    if (start == null) return;
-    final displacement = event.position - start;
-    if (!_compactNavAxisResolved) {
-      if (displacement.distance < 12) return;
-      _compactNavAxisResolved = true;
-      _compactNavHorizontalGesture =
-          displacement.dx.abs() > displacement.dy.abs();
-    }
-    if (!_compactNavHorizontalGesture || !_canSwipePrimaryNavigation) return;
-    final isDraggingOutwardAtEdge =
-        (_primaryNavigationIndex == 0 && displacement.dx > 0) ||
-        (_primaryNavigationIndex == 3 && displacement.dx < 0);
-    _compactNavDragDistance = isDraggingOutwardAtEdge ? 0 : displacement.dx;
-    _compactNavDragOffset.value = (_compactNavDragDistance * .55)
-        .clamp(-88.0, 88.0)
-        .toDouble();
-  }
-
-  bool _onCompactNavigationScroll(ScrollNotification notification) {
-    final isUserHorizontalScroll =
-        notification.metrics.axis == Axis.horizontal &&
-        ((notification is ScrollStartNotification &&
-                notification.dragDetails != null) ||
-            (notification is ScrollUpdateNotification &&
-                notification.dragDetails != null));
-    if (_compactNavPointer != null && isUserHorizontalScroll) {
-      _compactNavHorizontalChildScroll = true;
-      _compactNavHorizontalGesture = false;
-      _compactNavDragDistance = 0;
-      _compactNavDragOffset.value = 0;
-    }
-    return false;
-  }
-
-  void _onCompactNavigationPointerUp(PointerUpEvent event) {
-    if (event.pointer != _compactNavPointer) return;
-    _compactNavVelocityTracker?.addPosition(event.timeStamp, event.position);
-    final start = _compactNavDragStartPosition;
-    final distance = start == null ? 0.0 : event.position.dx - start.dx;
-    final velocity =
-        _compactNavVelocityTracker?.getVelocity().pixelsPerSecond.dx ?? 0;
-    final canNavigate =
-        !_compactNavHorizontalChildScroll &&
-        _compactNavHorizontalGesture &&
-        _canSwipePrimaryNavigation;
-    _resetCompactNavigationPointer();
-    if (canNavigate) _finishCompactNavigationSwipe(distance, velocity);
-  }
-
-  void _onCompactNavigationPointerCancel(PointerCancelEvent event) {
-    if (event.pointer == _compactNavPointer) {
-      _resetCompactNavigationPointer();
-    }
-  }
-
-  void _resetCompactNavigationPointer() {
-    _compactNavPointer = null;
-    _compactNavDragStartPosition = null;
-    _compactNavVelocityTracker = null;
-    _compactNavAxisResolved = false;
-    _compactNavHorizontalGesture = false;
-    _compactNavHorizontalChildScroll = false;
-    _compactNavDragDistance = 0;
-    _compactNavDragOffset.value = 0;
-  }
-
-  void _finishCompactNavigationSwipe(double distance, double velocity) {
-    if (!_canSwipePrimaryNavigation) return;
-
-    final isSwipe = distance.abs() >= 56 || velocity.abs() >= 360;
-    if (!isSwipe) return;
-
-    final direction = distance.abs() >= 12 ? distance.sign : velocity.sign;
-    final destination = _primaryNavigationIndex + (direction < 0 ? 1 : -1);
-    if (destination < 0 || destination > 3) return;
-    unawaited(HapticFeedback.selectionClick());
-    _changeNav(destination);
-  }
+      !(_navIndex == _navSearch && _activeGenre != null) &&
+      !(_navIndex == _navLibrary && _selectedPlaylistId != null) &&
+      !(_navIndex == _navSearch && _search.isAttached && _search.isOpen);
 
   void _goToBrowseHome() {
+    _navigationHistory.clear();
+    _libraryFilterHistory.clear();
     _preserveSearchQueryOnClose = false;
     _activeSuggestionQuery = null;
     _searchSuggestionGeneration++;
-    final searchWasOpen = _search.isOpen;
+    final searchWasOpen = _search.isAttached && _search.isOpen;
     final wasBrowseLanding =
         _navIndex == 0 &&
         !searchWasOpen &&
@@ -6372,12 +7292,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           _loading = false;
           _message = '';
         });
-        _navigationTransitionDirection = -1;
-        if (MediaQuery.disableAnimationsOf(context)) {
-          _navigationTransitionController.value = 1;
-        } else {
-          _navigationTransitionController.forward(from: 0);
-        }
+        _animatePrimaryPageTo(_navBrowse);
         if (_suggestedTracks.isEmpty && _baseUrl.isNotEmpty) {
           unawaited(_loadPersonalizedRecommendations(force: true));
         }
@@ -6391,6 +7306,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
   }
 
+  int _takePreviousNavigation() {
+    while (_navigationHistory.isNotEmpty) {
+      final previous = _navigationHistory.removeLast();
+      if (previous != _navIndex) return previous;
+    }
+    return _navBrowse;
+  }
+
   Future<void> _openListenTogetherSheet() async {
     if (_listenTogetherSheetOpen || !mounted) return;
     _listenTogetherSheetOpen = true;
@@ -6402,7 +7325,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         useSafeArea: true,
         showDragHandle: true,
         sheetAnimationStyle: _sheetAnimation(context),
-        backgroundColor: LumaColors.surface,
+        backgroundColor: LumaTokens.of(context).surface,
         builder: (sheetContext) => ValueListenableBuilder<Color>(
           valueListenable: widget.artworkAccent,
           builder: (context, accent, _) => Theme(
@@ -6535,7 +7458,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   bool _canQueueListeningRoomRequest(Track track) {
     final current = _current;
-    final playable = _resolvePlayableTrack(track);
+    final playable = _resolveTrackForActiveConnection(track);
     if (_queue.any((queued) => queued.id == playable.id) ||
         current?.id == playable.id) {
       return false;
@@ -6558,7 +7481,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     var playbackChanged = false;
     try {
       if (action == ListeningRoomRequestAction.playNow) {
-        final playable = _resolvePlayableTrack(request.track);
+        final playable = _resolveTrackForActiveConnection(request.track);
         if (_maintenanceMode &&
             !playable.isLocal &&
             !_offline.any((item) => item.id == playable.id)) {
@@ -6581,7 +7504,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           return;
         }
         _enqueueTrack(request.track);
-        final playable = _resolvePlayableTrack(request.track);
+        final playable = _resolveTrackForActiveConnection(request.track);
         if (!_queue.any((item) => item.id == playable.id)) return;
       }
 
@@ -6920,7 +7843,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       useSafeArea: true,
       showDragHandle: true,
       sheetAnimationStyle: _sheetAnimation(context),
-      backgroundColor: LumaColors.surface,
+      backgroundColor: LumaTokens.of(context).surface,
       builder: (sheetContext) => ValueListenableBuilder<Color>(
         valueListenable: widget.artworkAccent,
         builder: (context, accent, _) => Theme(
@@ -6975,7 +7898,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                   builder: (editorContext, setEditorState) => Container(
                                     padding: const EdgeInsets.all(14),
                                     decoration: BoxDecoration(
-                                      color: LumaColors.surfaceRaised,
+                                      color: LumaTokens.of(context)
+                                          .surfaceRaised,
                                       borderRadius: BorderRadius.circular(
                                         LumaRadii.card,
                                       ),
@@ -7152,7 +8076,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     Container(
                       padding: const EdgeInsets.all(13),
                       decoration: BoxDecoration(
-                        color: LumaColors.surfaceRaised,
+                        color: LumaTokens.of(context).surfaceRaised,
                         borderRadius: BorderRadius.circular(LumaRadii.card),
                       ),
                       child: Row(
@@ -7304,7 +8228,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                               child: Material(
                                 color: active
                                     ? accent.withValues(alpha: .12)
-                                    : LumaColors.surfaceRaised,
+                                    : LumaTokens.of(context).surfaceRaised,
                                 borderRadius: BorderRadius.circular(
                                   LumaRadii.card,
                                 ),
@@ -7329,7 +8253,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                     decoration: BoxDecoration(
                                       color: active
                                           ? accent.withValues(alpha: .12)
-                                          : LumaColors.surfaceRaised,
+                                          : LumaTokens.of(context)
+                                                .surfaceRaised,
                                       borderRadius: BorderRadius.circular(
                                         LumaRadii.card,
                                       ),
@@ -7523,6 +8448,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         .where((choice) => choice.id == mascotId && choice.emoji.isNotEmpty)
         .firstOrNull;
     final image = _imageProvider(avatar);
+    final usableImage = _failedProfileAvatarUrls.contains(avatar)
+        ? null
+        : image;
     final color = _accentColor(accent);
     return Container(
       padding: const EdgeInsets.all(2),
@@ -7532,11 +8460,18 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       ),
       child: CircleAvatar(
         radius: radius,
-        backgroundColor: image == null
+        backgroundColor: usableImage == null
             ? color.withValues(alpha: .22)
-            : LumaColors.surfaceRaised,
-        backgroundImage: image,
-        child: image != null
+            : LumaTokens.of(context).surfaceRaised,
+        backgroundImage: usableImage,
+        onBackgroundImageError: usableImage == null
+            ? null
+            : (error, stackTrace) {
+                if (mounted && _failedProfileAvatarUrls.add(avatar)) {
+                  setState(() {});
+                }
+              },
+        child: usableImage != null
             ? null
             : mascot != null
             ? Text(mascot.emoji, style: TextStyle(fontSize: radius * 1.12))
@@ -7886,7 +8821,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       useSafeArea: true,
       showDragHandle: true,
       sheetAnimationStyle: _sheetAnimation(context),
-      backgroundColor: LumaColors.surface,
+      backgroundColor: LumaTokens.of(context).surface,
       builder: (sheetContext) => ValueListenableBuilder<Color>(
         valueListenable: widget.artworkAccent,
         builder: (themeContext, accent, _) => Theme(
@@ -7946,7 +8881,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     child: Material(
                       color: selected
                           ? accent.withValues(alpha: .14)
-                          : LumaColors.surfaceRaised,
+                          : LumaTokens.of(context).surfaceRaised,
                       borderRadius: BorderRadius.circular(999),
                       child: InkWell(
                         onTap: () => setSheetState(() => sortOrder = value),
@@ -8017,12 +8952,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                 searchText = value;
                                 visibleCount = 20;
                               }),
-                              decoration: const InputDecoration(
+                              decoration: InputDecoration(
                                 hintText: 'Search playlists or listeners',
                                 prefixIcon: Icon(Icons.search_rounded),
                                 isDense: true,
                                 filled: true,
-                                fillColor: LumaColors.surfaceRaised,
+                                fillColor: LumaTokens.of(context).surfaceRaised,
                                 border: InputBorder.none,
                                 enabledBorder: InputBorder.none,
                                 focusedBorder: InputBorder.none,
@@ -8191,7 +9126,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           width: double.infinity,
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
-            color: LumaColors.surfaceRaised,
+            color: LumaTokens.of(context).surfaceRaised,
             borderRadius: BorderRadius.circular(LumaRadii.card),
           ),
           child: const Text(
@@ -8214,7 +9149,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               return SizedBox(
                 width: 236,
                 child: Material(
-                  color: LumaColors.surfaceRaised,
+                  color: LumaTokens.of(context).surfaceRaised,
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(LumaRadii.card),
                   ),
@@ -8311,7 +9246,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }) => Padding(
     padding: const EdgeInsets.only(bottom: 8),
     child: Material(
-      color: LumaColors.surfaceRaised,
+      color: LumaTokens.of(context).surfaceRaised,
       borderRadius: BorderRadius.circular(14),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
@@ -8483,7 +9418,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                         ThemeData.estimateBrightnessForColor(color) ==
                             Brightness.dark
                         ? LumaColors.ink
-                        : LumaColors.background,
+                        : LumaTokens.of(context).canvas,
                   )
                 : null,
           ),
@@ -8531,7 +9466,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     width: size,
     height: size,
     decoration: BoxDecoration(
-      color: (color ?? LumaColors.surface).withValues(alpha: .22),
+      color: (color ?? LumaTokens.of(context).surface).withValues(alpha: .22),
       borderRadius: BorderRadius.circular(5),
     ),
     alignment: Alignment.center,
@@ -8570,7 +9505,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     );
     return CircleAvatar(
       radius: radius,
-      backgroundColor: LumaColors.surfaceRaised,
+      backgroundColor: LumaTokens.of(context).surfaceRaised,
       child: image == null
           ? fallback()
           : Image(
@@ -8594,7 +9529,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       useSafeArea: true,
       showDragHandle: true,
       sheetAnimationStyle: _sheetAnimation(context),
-      backgroundColor: LumaColors.surface,
+      backgroundColor: LumaTokens.of(context).surface,
       builder: (sheetContext) => SafeArea(
         top: false,
         bottom: false,
@@ -8677,7 +9612,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           width: double.infinity,
                           padding: const EdgeInsets.all(16),
                           decoration: BoxDecoration(
-                            color: LumaColors.surfaceRaised,
+                            color: LumaTokens.of(context).surfaceRaised,
                             borderRadius: BorderRadius.circular(8),
                           ),
                           child: Column(
@@ -8858,7 +9793,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                               Container(
                                 padding: const EdgeInsets.all(14),
                                 decoration: BoxDecoration(
-                                  color: LumaColors.surfaceRaised,
+                                  color: LumaTokens.of(context).surfaceRaised,
                                   borderRadius: BorderRadius.circular(6),
                                 ),
                                 child: const Text(
@@ -8878,7 +9813,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                               ),
                             for (final playlist in playlists)
                               Card(
-                                color: LumaColors.surfaceRaised,
+                                color: LumaTokens.of(context).surfaceRaised,
                                 child: ListTile(
                                   leading: _playlistArtwork(
                                     playlist['coverUrl'],
@@ -8975,7 +9910,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         : (_googleAccount?.avatarUrl ?? '');
     return Container(
       decoration: BoxDecoration(
-        color: LumaColors.surfaceRaised,
+        color: LumaTokens.of(context).surfaceRaised,
         borderRadius: BorderRadius.circular(LumaRadii.card),
         boxShadow: [
           BoxShadow(
@@ -9083,7 +10018,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                         width: double.infinity,
                         padding: const EdgeInsets.all(12),
                         decoration: BoxDecoration(
-                          color: LumaColors.surface,
+                          color: LumaTokens.of(context).surface,
                           borderRadius: BorderRadius.circular(
                             LumaRadii.control,
                           ),
@@ -9189,7 +10124,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                       vertical: 5,
                                     ),
                                     decoration: BoxDecoration(
-                                      color: LumaColors.surface,
+                                      color: LumaTokens.of(context).surface,
                                       borderRadius: BorderRadius.circular(20),
                                     ),
                                     child: Text(
@@ -9263,7 +10198,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
       decoration: BoxDecoration(
-        color: LumaColors.surface,
+        color: LumaTokens.of(context).surface,
         borderRadius: BorderRadius.circular(LumaRadii.control),
       ),
       child: Column(
@@ -9352,7 +10287,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     constraints: const BoxConstraints(minHeight: 58),
     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 9),
     decoration: BoxDecoration(
-      color: LumaColors.surface,
+      color: LumaTokens.of(context).surface,
       borderRadius: BorderRadius.circular(LumaRadii.control),
     ),
     child: Row(
@@ -9420,7 +10355,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         }
       } else {
         setState(() => _navIndex = 0);
-        await _play(tracks.first, tracks);
+        await _play(tracks.first, tracks, useProvidedQueue: true);
       }
       if (sheetContext.mounted) Navigator.pop(sheetContext);
     } catch (error) {
@@ -9446,7 +10381,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       useSafeArea: true,
       showDragHandle: true,
       sheetAnimationStyle: _sheetAnimation(context),
-      backgroundColor: LumaColors.surface,
+      backgroundColor: LumaTokens.of(context).surface,
       builder: (sheetContext) => ValueListenableBuilder<Color>(
         valueListenable: widget.artworkAccent,
         builder: (themeContext, accent, _) => Theme(
@@ -9464,7 +10399,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     child: Material(
                       color: selected
                           ? accent.withValues(alpha: .14)
-                          : LumaColors.surfaceRaised,
+                          : LumaTokens.of(context).surfaceRaised,
                       borderRadius: BorderRadius.circular(999),
                       child: InkWell(
                         onTap: sending
@@ -9534,7 +10469,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           vertical: 10,
                         ),
                         decoration: BoxDecoration(
-                          color: LumaColors.surfaceRaised,
+                          color: LumaTokens.of(context).surfaceRaised,
                           borderRadius: BorderRadius.circular(14),
                         ),
                         child: Row(
@@ -9608,11 +10543,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           required isFocused,
                           maxLength,
                         }) => null,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           labelText: 'Short title',
                           hintText: 'For example: Queue does not keep my order',
                           filled: true,
-                          fillColor: LumaColors.surfaceRaised,
+                          fillColor: LumaTokens.of(context).surfaceRaised,
                           border: InputBorder.none,
                           enabledBorder: InputBorder.none,
                           focusedBorder: InputBorder.none,
@@ -9634,12 +10569,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           required isFocused,
                           maxLength,
                         }) => null,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           labelText: 'What happened?',
                           hintText: 'What did you do, what did you expect, and what happened instead?',
                           alignLabelWithHint: true,
                           filled: true,
-                          fillColor: LumaColors.surfaceRaised,
+                          fillColor: LumaTokens.of(context).surfaceRaised,
                           border: InputBorder.none,
                           enabledBorder: InputBorder.none,
                           focusedBorder: InputBorder.none,
@@ -9651,7 +10586,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       ),
                       const SizedBox(height: 8),
                       Material(
-                        color: LumaColors.surfaceRaised,
+                        color: LumaTokens.of(context).surfaceRaised,
                         borderRadius: BorderRadius.circular(14),
                         child: Padding(
                           padding: const EdgeInsets.symmetric(
@@ -9876,14 +10811,20 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _searchHintTimer?.cancel();
     _listeningRoomTimer?.cancel();
     _appLinkSubscription?.cancel();
+    _connectivitySubscription?.cancel();
     _playerStateSubscription?.cancel();
     _playerErrorSubscription?.cancel();
+    _playbackRecoverySubscription?.cancel();
     _playbackPositionSubscription?.cancel();
     _cloudSaveTimer?.cancel();
     _cloudRefreshTimer?.cancel();
     _recommendationRefreshTimer?.cancel();
     _maintenanceTimer?.cancel();
-    _libraryScrubHintTimer?.cancel();
+    _manualSkipTimer?.cancel();
+    _manualSkipState.clear();
+    _queuedQueueSuggestions.cancel(const <Track>[]);
+    _librarySearchDebounce?.cancel();
+    _pageController.dispose();
     _searchHint.dispose();
     _searchBarFocusNode
       ..removeListener(_handleSearchBarFocusChange)
@@ -9895,8 +10836,6 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _libraryScrollController.dispose();
     _queueSnapshot.dispose();
     _playerUiChanges.dispose();
-    _compactNavDragOffset.dispose();
-    _navigationTransitionController.dispose();
     super.dispose();
   }
 
@@ -9904,10 +10843,15 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   Widget build(BuildContext context) {
     _scheduleArtworkThemeUpdate();
     ref.watch(offlineTracksProvider);
+    ref.listen(offlineTracksProvider, (previous, next) {
+      if (_navIndex == _navLibrary) setState(() {});
+    });
     final downloadProgress = ref.watch(offlineDownloadQueueProvider);
     return PopScope<Object?>(
       canPop:
           _navIndex == 0 &&
+          _navigationHistory.isEmpty &&
+          _libraryFilterHistory.isEmpty &&
           _selectedPlaylistId == null &&
           _catalogEntity == null,
       onPopInvokedWithResult: (didPop, _) {
@@ -9916,17 +10860,29 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           _closeCatalogDetails();
           return;
         }
-        setState(() {
-          if (_navIndex == 2 && _selectedPlaylistId != null) {
+        if (_navIndex == _navLibrary && _selectedPlaylistId != null) {
+          setState(() {
             _selectedPlaylistId = null;
             _clearLibraryTrackSearch();
-          } else {
-            _navIndex = 0;
-            _selectedPlaylistId = null;
-            _clearLibraryTrackSearch();
-          }
-          _message = '';
-        });
+          });
+          return;
+        }
+        if (_navIndex == _navLibrary && _libraryFilterHistory.isNotEmpty) {
+          _selectLibraryFilter(
+            _libraryFilterHistory.removeLast(),
+            recordHistory: false,
+          );
+          return;
+        }
+        final destination = _takePreviousNavigation();
+        if (_navIndex == _navLibrary) _clearLibraryTrackSearch();
+        setState(() => _selectedPlaylistId = null);
+        _changeNav(
+          destination,
+          fetchBrowseIfEmpty: false,
+          fetchSearchWhenActive: false,
+          recordHistory: false,
+        );
       },
       child: LayoutBuilder(
         builder: (context, constraints) {
@@ -9935,162 +10891,124 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           // Each view owns a SearchAnchor connected to the shared controller.
           // Keep only one page subtree mounted so back navigation cannot leave
           // two search routes attached during an AnimatedSwitcher transition.
-          final content = ValueListenableBuilder<Color>(
-            valueListenable: widget.artworkAccent,
-            builder: (context, accent, _) {
-              return Theme(
-                data: _themeWithAccent(context, accent),
-                child: Builder(
-                  builder: (themedContext) {
-                    final activeView = _activeView(themedContext);
-                    return compact
-                        ? activeView
-                        : Row(
-                            children: [
-                              _wideNavigation(constraints.maxWidth),
-                              const VerticalDivider(width: 1, thickness: 1),
-                              Expanded(
-                                child: Center(
-                                  child: ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      maxWidth: 1440,
-                                    ),
-                                    child: activeView,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          );
-                  },
-                ),
+          final content = Builder(
+            builder: (themedContext) {
+              final activeView = _activeView(themedContext);
+              return Row(
+                children: [
+                  Visibility(
+                    visible: !compact,
+                    maintainState: true,
+                    child: _wideNavigation(constraints.maxWidth),
+                  ),
+                  Visibility(
+                    visible: !compact,
+                    maintainState: true,
+                    child: const VerticalDivider(width: 1, thickness: 1),
+                  ),
+                  Expanded(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 1440),
+                        child: activeView,
+                      ),
+                    ),
+                  ),
+                ],
               );
             },
           );
 
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              Scaffold(
-                // Keep the scrollable viewport above the mini-player and nav bar.
-                // Extending behind them hid the last rows and genre actions.
-                extendBody: false,
-                body: DecoratedBox(
-                  decoration: const BoxDecoration(color: LumaColors.background),
-                  child: SafeArea(
-                    bottom: !compact,
-                    child: Column(
-                      children: [
-                        if (_maintenanceMode)
-                          Material(
-                            color: const Color(0xFF3B2A12),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 10,
-                              ),
-                              child: Row(
-                                children: [
-                                  const Icon(
-                                    Icons.build_circle_outlined,
-                                    color: Color(0xFFFFD166),
-                                    size: 18,
-                                  ),
-                                  const SizedBox(width: 9),
-                                  Expanded(
-                                    child: Text(
-                                      _maintenanceMessage,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        color: Color(0xFFFFE8B0),
-                                        fontSize: 12,
-                                      ),
-                                    ),
-                                  ),
-                                  TextButton(
-                                    onPressed: () => setState(() {
-                                      _navIndex = 2;
-                                      _libraryIndex = 2;
-                                    }),
-                                    child: const Text('Downloads'),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        if (downloadProgress != null)
-                          _downloadProgressBanner(downloadProgress),
-                        Expanded(
-                          child: compact
-                              ? Listener(
-                                  behavior: HitTestBehavior.translucent,
-                                  onPointerDown:
-                                      _onCompactNavigationPointerDown,
-                                  onPointerMove:
-                                      _onCompactNavigationPointerMove,
-                                  onPointerUp: _onCompactNavigationPointerUp,
-                                  onPointerCancel:
-                                      _onCompactNavigationPointerCancel,
-                                  child: NotificationListener<ScrollNotification>(
-                                    onNotification: _onCompactNavigationScroll,
-                                    child: ValueListenableBuilder<double>(
-                                      valueListenable: _compactNavDragOffset,
-                                      child: content,
-                                      builder: (context, dragOffset, child) =>
-                                          AnimatedBuilder(
-                                            animation:
-                                                _navigationTransitionController,
-                                            child: child,
-                                            builder: (context, child) {
-                                              final progress = LumaMotion
-                                                  .enterCurve
-                                                  .transform(
-                                                    _navigationTransitionController
-                                                        .value,
-                                                  );
-                                              final transitionOffset =
-                                                  _navigationTransitionDirection *
-                                                  (1 - progress) *
-                                                  18;
-                                              return ClipRect(
-                                                child: Transform.translate(
-                                                  offset: Offset(
-                                                    transitionOffset +
-                                                        dragOffset,
-                                                    0,
-                                                  ),
-                                                  child: child,
-                                                ),
-                                              );
-                                            },
-                                          ),
-                                    ),
-                                  ),
-                                )
-                              : content,
+          return ValueListenableBuilder<Color>(
+            valueListenable: widget.artworkAccent,
+            builder: (context, accent, _) => Theme(
+              data: _themeWithAccent(context, accent),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Scaffold(
+                    // Keep the scrollable viewport above the mini-player and nav bar.
+                    // Extending behind them hid the last rows and genre actions.
+                    extendBody: false,
+                    body: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: _visualTheme.canvasColor(
+                          _visualTheme.resolveAccent(accent),
                         ),
-                      ],
+                      ),
+                      child: SafeArea(
+                        bottom: !compact,
+                        child: Column(
+                          children: [
+                            if (_maintenanceMode)
+                              Material(
+                                color: const Color(0xFF3B2A12),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 10,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      const Icon(
+                                        Icons.build_circle_outlined,
+                                        color: Color(0xFFFFD166),
+                                        size: 18,
+                                      ),
+                                      const SizedBox(width: 9),
+                                      Expanded(
+                                        child: Text(
+                                          _maintenanceMessage,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            color: Color(0xFFFFE8B0),
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                      ),
+                                      TextButton(
+                                        onPressed: () {
+                                          setState(() => _libraryIndex = 2);
+                                          _changeNav(_navLibrary);
+                                        },
+                                        child: const Text('Downloads'),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            if (downloadProgress != null)
+                              _downloadProgressBanner(downloadProgress),
+                            Expanded(child: content),
+                          ],
+                        ),
+                      ),
+                    ),
+                    bottomNavigationBar: compact
+                        ? _bottomArea()
+                        : _widePlayerBar(),
+                  ),
+                  Positioned.fill(
+                    child: AnimatedSwitcher(
+                      duration: LumaMotion.duration(context, LumaMotion.ui),
+                      switchInCurve: LumaMotion.enterCurve,
+                      switchOutCurve: LumaMotion.exitCurve,
+                      transitionBuilder: (child, animation) =>
+                          FadeTransition(opacity: animation, child: child),
+                      child: _profileSwitching
+                          ? KeyedSubtree(
+                              key: ValueKey('switch-$_switchingProfileName'),
+                              child: _listenerSwitchLoadingOverlay(context),
+                            )
+                          : const SizedBox.shrink(
+                              key: ValueKey('profile-ready'),
+                            ),
                     ),
                   ),
-                ),
-                bottomNavigationBar: compact ? _bottomArea() : _widePlayerBar(),
+                ],
               ),
-              Positioned.fill(
-                child: AnimatedSwitcher(
-                  duration: LumaMotion.duration(context, LumaMotion.ui),
-                  switchInCurve: LumaMotion.enterCurve,
-                  switchOutCurve: LumaMotion.exitCurve,
-                  transitionBuilder: (child, animation) =>
-                      FadeTransition(opacity: animation, child: child),
-                  child: _profileSwitching
-                      ? KeyedSubtree(
-                          key: ValueKey('switch-$_switchingProfileName'),
-                          child: _listenerSwitchLoadingOverlay(context),
-                        )
-                      : const SizedBox.shrink(key: ValueKey('profile-ready')),
-                ),
-              ),
-            ],
+            ),
           );
         },
       ),
@@ -10155,6 +11073,15 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     Track track,
   ) async {
     final candidates = <ImageProvider<Object>>[];
+    if (track.usesVideoThumbnailArtwork) {
+      final cachedAlbumArtwork = await ref
+          .read(offlineLibraryProvider)
+          .cachedAlbumArtworkPath(track.id);
+      if (cachedAlbumArtwork != null) {
+        final file = File(cachedAlbumArtwork);
+        if (await file.exists()) candidates.add(FileImage(file));
+      }
+    }
     final cover = track.cover.trim();
     if (cover.startsWith('data:image/')) {
       final comma = cover.indexOf(',');
@@ -10165,7 +11092,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           // Ignore malformed artwork and try the track's other sources.
         }
       }
-    } else if (cover.isNotEmpty) {
+    } else if (cover.isNotEmpty && !track.usesVideoThumbnailArtwork) {
       final uri = Uri.tryParse(cover);
       if (uri?.scheme == 'http' || uri?.scheme == 'https') {
         candidates.add(NetworkImage(cover));
@@ -10192,18 +11119,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         // Embedded artwork extraction must never delay audio or navigation.
       }
     }
-    if (candidates.isEmpty && track.id.length == 11 && !track.isLocal) {
-      candidates.add(
-        NetworkImage('https://i.ytimg.com/vi/${track.id}/hqdefault.jpg'),
-      );
-    }
     return candidates;
   }
 
   Widget _listenerSwitchLoadingOverlay(BuildContext context) {
     final accent = _accentColor(_switchingProfileAccent);
     return Material(
-      color: LumaColors.background.withValues(alpha: .98),
+      color: LumaTokens.of(context).canvas.withValues(alpha: .98),
       child: SafeArea(
         child: Center(
           child: Padding(
@@ -10262,36 +11184,163 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   int get _primaryNavigationIndex => switch (_navIndex) {
-    4 || 5 => 1,
-    final value => min(value, 3),
+    _navAlbums || _navArtists => _navSearch,
+    final value => min(value, _navMore),
   };
 
   ThemeData _themeWithAccent(BuildContext context, Color accent) {
     final theme = Theme.of(context);
+    final resolvedAccent = _visualTheme.resolveAccent(accent);
+    final canvas = _visualTheme.canvasColor(resolvedAccent);
+    final surface = _visualTheme.surfaceColor(resolvedAccent);
+    final surfaceRaised = _visualTheme.surfaceRaisedColor(resolvedAccent);
+    final controlShape = RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(_visualTheme.controlRadius),
+    );
+    final panelShape = _visualTheme.cardShape(resolvedAccent);
     final extensions = theme.extensions.values
-        .where((extension) => extension is! LumaTokens)
+        .where(
+          (extension) =>
+              extension is! LumaTokens && extension is! LumaVisualTheme,
+        )
         .toList();
-    extensions.add(LumaTokens.of(context).copyWith(playbackAccent: accent));
+    extensions.add(
+      LumaTokens.of(context).copyWith(
+        canvas: canvas,
+        surface: surface,
+        surfaceRaised: surfaceRaised,
+        playbackAccent: resolvedAccent,
+        playerGlowOpacity: _visualTheme.glowOpacity,
+        controlRadius: _visualTheme.controlRadius,
+        panelRadius: _visualTheme.cardRadius,
+      ),
+    );
+    extensions.add(_visualTheme);
     return theme.copyWith(
+      scaffoldBackgroundColor: canvas,
+      cardTheme: theme.cardTheme.copyWith(
+        color: _visualTheme.cardSurfaceColor(resolvedAccent),
+        surfaceTintColor: Colors.transparent,
+        shape: panelShape,
+        clipBehavior: Clip.antiAlias,
+      ),
       colorScheme: theme.colorScheme.copyWith(
-        primary: accent,
-        onPrimary: LumaColors.onAccent(accent),
+        surface: surface,
+        surfaceContainerLowest: canvas,
+        surfaceContainerLow: surface,
+        surfaceContainer: surface,
+        surfaceContainerHigh: surfaceRaised,
+        surfaceContainerHighest: surfaceRaised,
+        primary: resolvedAccent,
+        onPrimary: LumaColors.onAccent(resolvedAccent),
+      ),
+      dividerTheme: theme.dividerTheme.copyWith(color: LumaColors.border),
+      inputDecorationTheme: theme.inputDecorationTheme.copyWith(
+        fillColor: surface,
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(_visualTheme.controlRadius),
+          borderSide: const BorderSide(color: LumaColors.border),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(_visualTheme.controlRadius),
+          borderSide: BorderSide(color: resolvedAccent),
+        ),
+      ),
+      chipTheme: theme.chipTheme.copyWith(shape: controlShape),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: theme.outlinedButtonTheme.style?.copyWith(
+          shape: WidgetStatePropertyAll<OutlinedBorder>(controlShape),
+        ),
+      ),
+      elevatedButtonTheme: ElevatedButtonThemeData(
+        style: theme.elevatedButtonTheme.style?.copyWith(
+          shape: WidgetStatePropertyAll<OutlinedBorder>(controlShape),
+        ),
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: theme.filledButtonTheme.style?.copyWith(
+          shape: WidgetStatePropertyAll<OutlinedBorder>(controlShape),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: theme.textButtonTheme.style?.copyWith(
+          shape: WidgetStatePropertyAll<OutlinedBorder>(controlShape),
+        ),
+      ),
+      bottomSheetTheme: theme.bottomSheetTheme.copyWith(
+        backgroundColor: surface,
+        modalBackgroundColor: surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(_visualTheme.cardRadius),
+          ),
+        ),
+      ),
+      dialogTheme: theme.dialogTheme.copyWith(
+        backgroundColor: surface,
+        shape: panelShape,
       ),
       extensions: extensions,
     );
   }
 
+  Widget _studioView(Color accent) => StudioView(
+    topBar: _topBar(),
+    bottomPadding: _bottomScrollClearance(context),
+    visualTheme: _visualTheme,
+    artworkAccent: accent,
+    currentTrack: _current,
+    sampleTracks: _suggestedTracks.isNotEmpty ? _suggestedTracks : _recent,
+    isPlaying: _playback.isPlaying,
+    onThemeChanged: (next) => unawaited(_setVisualTheme(next)),
+    onResetDefaults: () => unawaited(_setVisualTheme(LumaVisualTheme.defaults)),
+  );
+
   Widget _activeView(BuildContext themedContext) {
     final accent = LumaTokens.of(themedContext).playbackAccent;
-    return switch (_navIndex) {
-      0 => _homeView(accent),
-      1 => _exploreView(accent),
-      2 => _libraryView(accent),
-      3 => _moreView(),
-      4 => _catalogEntity == null ? _albumsView() : _catalogDetailView(),
-      5 => _catalogEntity == null ? _artistsView() : _catalogDetailView(),
-      _ => _homeView(accent),
-    };
+    if (_navIndex == _navAlbums) {
+      return _catalogEntity == null ? _albumsView() : _catalogDetailView();
+    }
+    if (_navIndex == _navArtists) {
+      return _catalogEntity == null ? _artistsView() : _catalogDetailView();
+    }
+    return PageView(
+      key: const PageStorageKey('luma-primary-navigation-pages'),
+      controller: _pageController,
+      physics: _canSwipePrimaryNavigation
+          ? const PageScrollPhysics()
+          : const NeverScrollableScrollPhysics(),
+      onPageChanged: (index) {
+        if (index != _navIndex) {
+          _changeNav(index);
+        }
+      },
+      children: [
+        KeyedSubtree(
+          key: const PageStorageKey('tab-browse'),
+          // Defer assembling each full screen until PageView lays it out.
+          // Otherwise every parent setState constructs all five page trees,
+          // including library filtering and search recommendation work.
+          child: Builder(builder: (_) => _homeView(accent)),
+        ),
+        KeyedSubtree(
+          key: const PageStorageKey('tab-search'),
+          child: Builder(builder: (_) => _exploreView(accent)),
+        ),
+        KeyedSubtree(
+          key: const PageStorageKey('tab-studio'),
+          child: Builder(builder: (_) => _studioView(accent)),
+        ),
+        KeyedSubtree(
+          key: const PageStorageKey('tab-library'),
+          child: Builder(builder: (_) => _libraryView(accent)),
+        ),
+        KeyedSubtree(
+          key: const PageStorageKey('tab-more'),
+          child: Builder(builder: (_) => _moreView()),
+        ),
+      ],
+    );
   }
 
   Widget _moreView() => MoreScreen(
@@ -10323,8 +11372,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     onOpenCommunity: () => unawaited(_openCommunityPlaylists()),
     onOpenFeedback: () => unawaited(_openReportComposer()),
     onOpenListenTogether: () => unawaited(_openListenTogetherSheet()),
-    onOpenAlbums: () => _changeNav(4),
-    onOpenArtists: () => _changeNav(5),
+    onOpenAlbums: () => _changeNav(_navAlbums),
+    onOpenArtists: () => _changeNav(_navArtists),
   );
 
   Widget _wideNavigation(double availableWidth) {
@@ -10356,6 +11405,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               icon: Icon(Icons.search_rounded),
               selectedIcon: Icon(Icons.search_rounded),
               label: Text('Search'),
+            ),
+            NavigationDrawerDestination(
+              icon: Icon(Icons.palette_outlined),
+              selectedIcon: Icon(Icons.palette_rounded),
+              label: Text('Studio'),
             ),
             NavigationDrawerDestination(
               icon: Icon(Icons.library_music_outlined),
@@ -10390,6 +11444,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           label: Text('Search'),
         ),
         NavigationRailDestination(
+          icon: Icon(Icons.palette_outlined),
+          selectedIcon: Icon(Icons.palette_rounded),
+          label: Text('Studio'),
+        ),
+        NavigationRailDestination(
           icon: Icon(Icons.library_music_outlined),
           selectedIcon: Icon(Icons.library_music_rounded),
           label: Text('Library'),
@@ -10406,7 +11465,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   Widget _widePlayerBar() => _current == null
       ? const SizedBox.shrink()
       : Material(
-          color: LumaColors.background,
+          color: LumaTokens.of(context).canvas,
           child: SafeArea(top: false, child: _miniPlayer()),
         );
 
@@ -10466,9 +11525,12 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     if (generation != _searchSuggestionGeneration) {
       return const SearchBundle(tracks: [], artists: [], albums: []);
     }
-    final result = await LumaApi(_client, _baseUrl).suggest(query);
+    final suggestion = _baseUrl.isEmpty || _hasNetworkConnectivity == false
+        ? (bundle: _offlineSearchSuggestionBundle(query), cacheable: false)
+        : await _fetchSearchSuggestionWithFallback(query);
+    final result = suggestion.bundle;
     if (generation == _searchSuggestionGeneration) {
-      _searchSuggestionCache[key] = result;
+      if (suggestion.cacheable) _searchSuggestionCache[key] = result;
       if (result.tracks.isNotEmpty) {
         _queueAudioWarmup(result.tracks.first);
       }
@@ -10477,6 +11539,39 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       }
     }
     return result;
+  }
+
+  Future<({SearchBundle bundle, bool cacheable})>
+  _fetchSearchSuggestionWithFallback(String query) async {
+    try {
+      return (
+        bundle: await LumaApi(_client, _baseUrl).suggest(query),
+        cacheable: true,
+      );
+    } catch (_) {
+      // Suggestions should remain useful when the API is restarting or the
+      // current network cannot reach it. Use only tracks already on-device,
+      // but don't cache this temporary fallback over a later online response.
+      return (bundle: _offlineSearchSuggestionBundle(query), cacheable: false);
+    }
+  }
+
+  SearchBundle _offlineSearchSuggestionBundle(String query) {
+    final candidates = <Track>[
+      ..._offline,
+      if (_deviceLoaded) ..._device,
+      ..._liked.where((track) => track.isLocal),
+      if (_current?.isLocal == true) _current!,
+    ];
+    return SearchBundle(
+      tracks: OfflineTrackSearch.search(
+        query: query,
+        candidates: candidates,
+        limit: 6,
+      ),
+      artists: const [],
+      albums: const [],
+    );
   }
 
   void _queueAudioWarmup(Track track) {
@@ -10581,7 +11676,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   onDeleted: () => _removeRecentSearch(item),
                   deleteButtonTooltipMessage:
                       'Remove $item from recent searches',
-                  backgroundColor: LumaColors.surfaceRaised,
+                  backgroundColor: LumaTokens.of(context).surfaceRaised,
                   side: BorderSide.none,
                   shape: const StadiumBorder(),
                 );
@@ -10733,7 +11828,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           return SizedBox(
             width: 154,
             child: Material(
-              color: LumaColors.surface,
+              color: LumaTokens.of(context).surface,
               borderRadius: BorderRadius.circular(LumaRadii.card),
               clipBehavior: Clip.antiAlias,
               child: InkWell(
@@ -10751,7 +11846,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           begin: Alignment.bottomLeft,
                           end: Alignment.topRight,
                           colors: [
-                            LumaColors.background,
+                            LumaTokens.of(context).canvas,
                             accent.withValues(alpha: .24),
                           ],
                         ),
@@ -10829,9 +11924,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 right: 0,
                 bottom: bottomInset,
                 child: DecoratedBox(
-                  decoration: const BoxDecoration(
-                    color: LumaColors.background,
-                    border: Border(top: BorderSide(color: LumaColors.border)),
+                  decoration: BoxDecoration(
+                    color: LumaTokens.of(context).canvas,
+                    border: const Border(
+                      top: BorderSide(color: LumaColors.border),
+                    ),
                   ),
                   child: _viewAllSearchResults(_search, query),
                 ),
@@ -10867,17 +11964,28 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         return SizedBox(
           width: 112,
           child: Material(
-            color: LumaColors.surface,
+            color: LumaTokens.of(context).surface,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(LumaRadii.control),
             ),
             child: InkWell(
               borderRadius: BorderRadius.circular(6),
               onTap: () {
-                _rememberSearchQuery(controller.text);
-                controller.closeView(track.title);
-                setState(() => _navIndex = 0);
-                unawaited(_play(track, queue.toList(growable: false)));
+                final query = controller.text.trim();
+                _rememberSearchQuery(query);
+                if (query.isNotEmpty) {
+                  _activeSearchQueueQuery = query;
+                  _lastDiscoverQuery = query;
+                  _preserveSearchQueryOnClose = true;
+                }
+                // Keep the text tied to the result set already on screen.
+                // Changing it to the selected title here made Browse show a
+                // new query above stale artists, albums, and tracks.
+                controller.closeView(query.isEmpty ? track.title : query);
+                _changeNav(_navBrowse, fetchBrowseIfEmpty: false);
+                unawaited(
+                  _play(track, queue.toList(growable: false), fromSearch: true),
+                );
               },
               child: Padding(
                 padding: const EdgeInsets.all(8),
@@ -10930,7 +12038,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         return SizedBox(
           width: 176,
           child: Material(
-            color: LumaColors.surface,
+            color: LumaTokens.of(context).surface,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(LumaRadii.control),
             ),
@@ -10940,7 +12048,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 _rememberSearchQuery(controller.text);
                 controller.closeView(entity.title);
                 _search.text = entity.title;
-                setState(() => _navIndex = 1);
+                _changeNav(
+                  _navSearch,
+                  fetchBrowseIfEmpty: false,
+                  fetchSearchWhenActive: false,
+                );
                 unawaited(_openCatalogEntity(entity, parentIndex: 1));
               },
               child: Padding(
@@ -11005,17 +12117,23 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
     child: Material(
-      color: LumaColors.surface,
+      color: LumaTokens.of(context).surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(LumaRadii.control),
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(LumaRadii.control),
         onTap: () {
-          _rememberSearchQuery(controller.text);
-          controller.closeView(track.title);
-          setState(() => _navIndex = 0);
-          unawaited(_play(track, queue.toList(growable: false)));
+          final query = controller.text.trim();
+          _rememberSearchQuery(query);
+          _activeSearchQueueQuery = query.isNotEmpty ? query : track.artist;
+          _lastDiscoverQuery = query.isNotEmpty ? query : track.artist;
+          _preserveSearchQueryOnClose = true;
+          controller.closeView(query.isEmpty ? track.title : query);
+          _changeNav(_navBrowse, fetchBrowseIfEmpty: false);
+          unawaited(
+            _play(track, queue.toList(growable: false), fromSearch: true),
+          );
         },
         child: Padding(
           padding: const EdgeInsets.all(12),
@@ -11064,11 +12182,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 ),
               ),
               const SizedBox(width: 8),
-              const SizedBox.square(
+              SizedBox.square(
                 dimension: 44,
                 child: DecoratedBox(
                   decoration: BoxDecoration(
-                    color: LumaColors.surfaceRaised,
+                    color: LumaTokens.of(context).surfaceRaised,
                     borderRadius: BorderRadius.all(
                       Radius.circular(LumaRadii.control),
                     ),
@@ -11091,21 +12209,25 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
     child: Material(
-      color: LumaColors.surface,
+      color: LumaTokens.of(context).surface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(LumaRadii.control),
       ),
       child: InkWell(
         borderRadius: BorderRadius.circular(LumaRadii.control),
         onTap: () {
-          _rememberSearchQuery(controller.text);
-          controller.closeView(track.title);
-          setState(() => _navIndex = 0);
+          final query = controller.text.trim();
+          _rememberSearchQuery(query);
+          _activeSearchQueueQuery = query.isNotEmpty ? query : track.artist;
+          _lastDiscoverQuery = query.isNotEmpty ? query : track.artist;
+          _preserveSearchQueryOnClose = true;
+          controller.closeView(query.isEmpty ? track.title : query);
+          _changeNav(_navBrowse, fetchBrowseIfEmpty: false);
           final nextQueue = <Track>[
             track,
             ...queue.where((item) => item.id != track.id),
           ];
-          unawaited(_play(track, nextQueue));
+          unawaited(_play(track, nextQueue, fromSearch: true));
         },
         child: Padding(
           padding: const EdgeInsets.all(9),
@@ -11161,7 +12283,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
       child: Material(
-        color: LumaColors.surface,
+        color: LumaTokens.of(context).surface,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(LumaRadii.control),
         ),
@@ -11171,7 +12293,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             _rememberSearchQuery(controller.text);
             controller.closeView(entity.title);
             _search.text = entity.title;
-            setState(() => _navIndex = 1);
+            _changeNav(
+              _navSearch,
+              fetchBrowseIfEmpty: false,
+              fetchSearchWhenActive: false,
+            );
             unawaited(_openCatalogEntity(entity, parentIndex: 1));
           },
           child: Padding(
@@ -11250,7 +12376,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               _rememberSearchQuery(query);
               _preserveSearchQueryOnClose = true;
               controller.closeView(query);
-              setState(() => _navIndex = 1);
+              _changeNav(
+                _navSearch,
+                fetchBrowseIfEmpty: false,
+                fetchSearchWhenActive: false,
+              );
               unawaited(_searchOnline(query));
             },
             icon: const Icon(Icons.search_rounded, size: 18),
@@ -11273,7 +12403,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     _rememberSearchQuery(term);
     _preserveSearchQueryOnClose = true;
     _search.closeView(term);
-    setState(() => _navIndex = 1);
+    _changeNav(
+      _navSearch,
+      fetchBrowseIfEmpty: false,
+      fetchSearchWhenActive: false,
+    );
     unawaited(_searchOnline(term));
   }
 
@@ -11374,7 +12508,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     _preserveSearchQueryOnClose = false;
                   },
                   suggestionsBuilder: _buildSearchSuggestions,
-                  viewBackgroundColor: LumaColors.background,
+                  viewBackgroundColor: LumaTokens.of(context).canvas,
                   viewElevation: 0,
                   viewSide: BorderSide.none,
                   viewShape: const RoundedRectangleBorder(
@@ -11430,8 +12564,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                             padding: const WidgetStatePropertyAll(
                               EdgeInsets.symmetric(horizontal: 16),
                             ),
-                            backgroundColor: const WidgetStatePropertyAll(
-                              LumaColors.surfaceRaised,
+                            backgroundColor: WidgetStatePropertyAll(
+                              LumaTokens.of(context).surfaceRaised,
                             ),
                             overlayColor: const WidgetStatePropertyAll(
                               Colors.transparent,
@@ -11533,10 +12667,122 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ]);
   }
 
+  String _greetingText() {
+    final hour = DateTime.now().hour;
+    if (hour >= 5 && hour < 12) return 'Good morning';
+    if (hour >= 12 && hour < 18) return 'Good afternoon';
+    if (hour >= 18 && hour < 23) return 'Good evening';
+    return 'Late night';
+  }
+
+  Widget _quickPicksGrid(Color accent) {
+    final seen = <String>{};
+    final picks = <Track>[
+      for (final track in [
+        ..._suggestedTracks,
+        ..._online,
+        ..._recent,
+        ..._liked,
+      ])
+        if (!track.isLocal && seen.add(_queueTrackKey(track))) track,
+    ].take(6).toList(growable: false);
+    if (picks.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _sectionTitle(
+          'Quick picks',
+          subtitle: 'One-tap playback from your rotation',
+        ),
+        const SizedBox(height: 12),
+        GridView.builder(
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          itemCount: picks.length,
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 2,
+            mainAxisExtent: 64,
+            crossAxisSpacing: 8,
+            mainAxisSpacing: 8,
+          ),
+          itemBuilder: (context, index) {
+            final track = picks[index];
+            final active = _current?.id == track.id;
+            final visualTheme = LumaVisualTheme.of(context);
+            return AnimatedScale(
+              scale: active && !MediaQuery.disableAnimationsOf(context)
+                  ? 1.015
+                  : 1.0,
+              duration: LumaMotion.duration(context, LumaMotion.ui),
+              child: Material(
+                color: active
+                    ? LumaTokens.of(context).surfaceRaised
+                    : visualTheme.cardSurfaceColor(widget.artworkAccent.value),
+                shape: visualTheme.cardShape(accent, selected: active),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  splashFactory: InkSparkle.splashFactory,
+                  onTap: () => unawaited(_play(track, picks)),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Row(
+                      children: [
+                        Stack(
+                          children: [
+                            TrackCover(
+                              track: track,
+                              size: 46,
+                              radius: 6,
+                              offlineUnavailable:
+                                  _hasNetworkConnectivity == false,
+                            ),
+                            if (active)
+                              Positioned.fill(
+                                child: CoverEqualizerOverlay(
+                                  isPlaying: _playback.isPlaying,
+                                  accent: accent,
+                                  radius: 6,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                track.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.labelLarge,
+                              ),
+                              Text(
+                                track.artist,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      ],
+    );
+  }
+
   Widget _homeView(Color accent) => RefreshIndicator(
     onRefresh: _refreshBrowse,
     color: LumaColors.ink,
-    backgroundColor: LumaColors.surface,
+    backgroundColor: LumaTokens.of(context).surface,
     child: CustomScrollView(
       key: const ValueKey('browse'),
       physics: const AlwaysScrollableScrollPhysics(),
@@ -11559,7 +12805,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Browse',
+                          _greetingText(),
                           style: Theme.of(context).textTheme.displayMedium,
                         ),
                         const SizedBox(height: 5),
@@ -11584,20 +12830,59 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   ),
                 ],
               ),
-              const SizedBox(height: 22),
+              const SizedBox(height: 14),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    ActionChip(
+                      avatar: Icon(
+                        Icons.play_arrow_rounded,
+                        size: 17,
+                        color: accent,
+                      ),
+                      label: const Text('Play Daily Mix'),
+                      onPressed: _startSuggestedMix,
+                    ),
+                    const SizedBox(width: 8),
+                    ActionChip(
+                      avatar: const Icon(Icons.offline_pin_outlined, size: 16),
+                      label: Text('Offline (${_offline.length})'),
+                      onPressed: () {
+                        setState(() {
+                          _libraryIndex = 2;
+                          _selectedPlaylistId = null;
+                        });
+                        _changeNav(_navLibrary);
+                      },
+                    ),
+                    const SizedBox(width: 8),
+                    ActionChip(
+                      avatar: const Icon(Icons.group_outlined, size: 16),
+                      label: const Text('Listen Together'),
+                      onPressed: () => unawaited(_openListenTogetherSheet()),
+                    ),
+                    const SizedBox(width: 8),
+                    ActionChip(
+                      avatar: const Icon(Icons.palette_outlined, size: 16),
+                      label: const Text('Studio'),
+                      onPressed: () => _changeNav(_navStudio),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
               if (_current != null) ...[
                 _hero(_current!, accent),
-                const SizedBox(height: 28),
+                const SizedBox(height: 26),
               ],
+              _quickPicksGrid(accent),
+              const SizedBox(height: 26),
               _recentTracksSection(limit: 6, browse: true),
               const SizedBox(height: 28),
               _sectionTitle(
                 'Suggested songs',
-                subtitle: _baseUrl.isEmpty && _suggestedTracks.isNotEmpty
-                    ? 'Offline picks from your downloads and this device'
-                    : _tasteSeedTracks.isEmpty
-                    ? 'A few popular picks to get started'
-                    : 'Based on your listening, likes, and playlists',
+                subtitle: _suggestedSongsSubtitle,
               ),
               const SizedBox(height: 12),
               if (_loadingRecommendations && _suggestedTracks.isEmpty)
@@ -11626,7 +12911,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   ),
                   style: OutlinedButton.styleFrom(
                     foregroundColor: LumaColors.ink,
-                    backgroundColor: LumaColors.surface,
+                    backgroundColor: LumaTokens.of(context).surface,
                     side: const BorderSide(color: LumaColors.border),
                     minimumSize: const Size(0, 42),
                     padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -11692,6 +12977,50 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return [...familiar, ...discovery.skip(offset), ...discovery.take(offset)];
   }
 
+  Track? _mostPlayedTrack() {
+    Track? bestTrack;
+    var bestPlayCount = -1;
+    for (final record in _listeningHistory) {
+      final rawTrack = record['track'];
+      if (rawTrack is! Map) continue;
+      final playCount = _profilePlayCount(record);
+      if (playCount <= bestPlayCount) continue;
+      final parsedTrack = Track.fromJson(Map<String, dynamic>.from(rawTrack));
+      if (parsedTrack.id.isEmpty && parsedTrack.title.isEmpty) continue;
+      bestTrack = parsedTrack;
+      bestPlayCount = playCount;
+    }
+    if (bestTrack == null) {
+      return _recent.firstOrNull ??
+          _liked.firstOrNull ??
+          _suggestedTracks.firstOrNull;
+    }
+
+    Track? findKnownTrack(Iterable<Track> tracks) {
+      for (final track in tracks) {
+        if (track.id == bestTrack!.id) return track;
+      }
+      return null;
+    }
+
+    for (final tracks in [
+      _recent,
+      _liked,
+      _offline,
+      _device,
+      _suggestedTracks,
+      _online,
+    ]) {
+      final knownTrack = findKnownTrack(tracks);
+      if (knownTrack != null) return knownTrack;
+    }
+    for (final playlist in _playlists) {
+      final knownTrack = findKnownTrack(playlist.tracks);
+      if (knownTrack != null) return knownTrack;
+    }
+    return _current?.id == bestTrack.id ? _current : bestTrack;
+  }
+
   List<Track> get _albumPicks {
     final seen = <String>{};
     return [
@@ -11721,7 +13050,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       _clearLibraryTrackSearch();
       _libraryTrackSort = _LibraryTrackSort.collection;
     });
-    _changeNav(2);
+    _changeNav(_navLibrary);
   }
 
   Widget _recentTracksSection({int limit = 10, bool browse = false}) {
@@ -11839,13 +13168,15 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _sectionTitle('Moods & genres'),
+        _sectionTitle('Mood mixes'),
         const SizedBox(height: 12),
         MoodGenreCarousel(
           artworkByGenre: _genreArtworkSelections(
             genres.map((genre) => genre.name),
           ),
+          activeGenre: _activeGenre,
           onSelected: _openGenre,
+          onPlayMix: _playGenreMix,
         ),
       ],
     );
@@ -11855,11 +13186,17 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     builder: (context, constraints) {
       final narrow = constraints.maxWidth < 480;
       final coverSize = narrow ? 104.0 : 136.0;
+      final visualTheme = LumaVisualTheme.of(context);
+      final nextIndex = _queueIndex + 1;
+      final upNext = nextIndex >= 0 && nextIndex < _queue.length
+          ? _queue[nextIndex]
+          : null;
       return Material(
-        color: LumaColors.surfaceRaised,
-        borderRadius: BorderRadius.circular(LumaRadii.card),
+        color: visualTheme.cardSurfaceColor(widget.artworkAccent.value),
+        shape: visualTheme.cardShape(accent, selected: true),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
+          splashFactory: InkSparkle.splashFactory,
           onTap: _openPlayer,
           child: Padding(
             padding: EdgeInsets.all(narrow ? 12 : 16),
@@ -11868,12 +13205,27 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               children: [
                 Row(
                   children: [
-                    Hero(
-                      tag: 'cover-${track.id}',
-                      child: TrackCover(
-                        track: track,
-                        size: coverSize,
-                        radius: 6,
+                    SizedBox.square(
+                      dimension: coverSize,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          Hero(
+                            tag: 'cover-${track.id}',
+                            child: TrackCover(
+                              track: track,
+                              size: coverSize,
+                              radius: 6,
+                            ),
+                          ),
+                          Positioned.fill(
+                            child: CoverEqualizerOverlay(
+                              isPlaying: _player.playing,
+                              accent: accent,
+                              radius: 6,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                     SizedBox(width: narrow ? 12 : 18),
@@ -11945,8 +13297,23 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                       : Icons.favorite_border_rounded,
                                 ),
                               ),
+                              IconButton(
+                                tooltip: 'Next track',
+                                onPressed: () => _step(1),
+                                icon: const Icon(Icons.skip_next_rounded),
+                              ),
                             ],
                           ),
+                          if (upNext != null) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              'Up next: ${upNext.title}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.bodySmall
+                                  ?.copyWith(color: accent),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -12002,35 +13369,56 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               separatorBuilder: (_, _) => const SizedBox(width: 13),
               itemBuilder: (_, index) {
                 final track = tracks[index];
+                final visualTheme = LumaVisualTheme.of(context);
                 return StaggerReveal(
                   index: index,
                   child: SizedBox(
                     width: 148,
-                    child: PressScale(
-                      onTap: useAlbumTitle
-                          ? () => _openAlbumFromTrack(track)
-                          : () => _play(track, tracks),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          TrackCover(track: track, size: 144, radius: 6),
-                          const SizedBox(height: 10),
-                          Text(
-                            useAlbumTitle && _albumLabel(track) != track.title
-                                ? _albumLabel(track)
-                                : track.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                          const SizedBox(height: 3),
-                          Text(
-                            track.artist,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ],
+                    child: Material(
+                      color: visualTheme.cardSurfaceColor(
+                        widget.artworkAccent.value,
+                      ),
+                      shape: visualTheme.cardShape(
+                        LumaTokens.of(context).playbackAccent,
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: PressScale(
+                        onTap: useAlbumTitle
+                            ? () => _openAlbumFromTrack(track)
+                            : () => _play(track, tracks),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            TrackCover(track: track, size: 144, radius: 6),
+                            const SizedBox(height: 10),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                              ),
+                              child: Text(
+                                useAlbumTitle &&
+                                        _albumLabel(track) != track.title
+                                    ? _albumLabel(track)
+                                    : track.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                              ),
+                              child: Text(
+                                track.artist,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -12045,7 +13433,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     String? actionLabel,
     VoidCallback? onAction,
   }) => Card(
-    color: LumaColors.surface,
+    color: LumaTokens.of(context).surface,
     clipBehavior: Clip.antiAlias,
     child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -12055,7 +13443,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             width: 40,
             height: 40,
             decoration: BoxDecoration(
-              color: LumaColors.surfaceRaised,
+              color: LumaTokens.of(context).surfaceRaised,
               borderRadius: BorderRadius.circular(LumaRadii.control),
             ),
             child: const Icon(
@@ -12262,7 +13650,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         Text(message, style: const TextStyle(color: LumaColors.muted)),
         const SizedBox(height: 12),
         OutlinedButton.icon(
-          onPressed: () => setState(() => _navIndex = 1),
+          onPressed: () => _changeNav(_navSearch, fetchBrowseIfEmpty: false),
           icon: const Icon(Icons.search_rounded),
           label: const Text('Search the catalog'),
         ),
@@ -12489,7 +13877,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   child: OutlinedButton.icon(
                     onPressed: album.tracks.isEmpty
                         ? null
-                        : () => _play(album.tracks.first, album.tracks),
+                        : () => _play(
+                            album.tracks.first,
+                            album.tracks,
+                            useProvidedQueue: true,
+                          ),
                     icon: const Icon(Icons.play_arrow_rounded),
                     label: Text(
                       album.tracks.isEmpty
@@ -12577,8 +13969,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   Align(
                     alignment: Alignment.centerLeft,
                     child: OutlinedButton.icon(
-                      onPressed: () =>
-                          _play(artist.topTracks.first, artist.topTracks),
+                      onPressed: () => _play(
+                        artist.topTracks.first,
+                        artist.topTracks,
+                        useProvidedQueue: true,
+                      ),
                       icon: const Icon(Icons.play_arrow_rounded),
                       label: const Text('Play top songs'),
                     ),
@@ -12653,7 +14048,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     if (_savedAlbumPlaylist(album) != null) {
       _libraryIndex = 4;
       _selectedPlaylistId = null;
-      _changeNav(2);
+      _changeNav(_navLibrary);
       return;
     }
     final playlist = Playlist(
@@ -12707,8 +14102,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
-              backgroundColor: LumaColors.surface,
-              surfaceTintColor: LumaColors.surface,
+              backgroundColor: LumaTokens.of(context).surface,
+              surfaceTintColor: LumaTokens.of(context).surface,
               flexibleSpace: FlexibleSpaceBar(
                 background: Stack(
                   fit: StackFit.expand,
@@ -12718,7 +14113,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                         image: ResizeImage.resizeIfNeeded(900, 900, image),
                         fit: BoxFit.cover,
                         errorBuilder: (_, _, _) => ColoredBox(
-                          color: LumaColors.surfaceRaised,
+                          color: LumaTokens.of(context).surfaceRaised,
                           child: Icon(
                             Icons.album_rounded,
                             size: 72,
@@ -12728,7 +14123,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       )
                     else
                       ColoredBox(
-                        color: LumaColors.surfaceRaised,
+                        color: LumaTokens.of(context).surfaceRaised,
                         child: Icon(
                           Icons.album_rounded,
                           size: 72,
@@ -12757,7 +14152,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           colors: [
                             secondary.withValues(alpha: .12),
                             accent.withValues(alpha: .42),
-                            LumaColors.background.withValues(alpha: .96),
+                            LumaTokens.of(context).canvas
+                                .withValues(alpha: .96),
                           ],
                           stops: const [0, .56, 1],
                         ),
@@ -12772,7 +14168,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           vertical: 6,
                         ),
                         decoration: BoxDecoration(
-                          color: LumaColors.background.withValues(alpha: .58),
+                          color: LumaTokens.of(context).canvas
+                              .withValues(alpha: .58),
                           borderRadius: BorderRadius.circular(
                             LumaRadii.control,
                           ),
@@ -12869,7 +14266,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                               ? () {
                                                   _libraryIndex = 4;
                                                   _selectedPlaylistId = null;
-                                                  _changeNav(2);
+                                                  _changeNav(_navLibrary);
                                                 }
                                               : () =>
                                                     _saveAlbumToLibrary(album),
@@ -13030,8 +14427,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
-          backgroundColor: LumaColors.surface,
-          surfaceTintColor: LumaColors.surface,
+          backgroundColor: LumaTokens.of(context).surface,
+          surfaceTintColor: LumaTokens.of(context).surface,
           flexibleSpace: FlexibleSpaceBar(
             background: Stack(
               fit: StackFit.expand,
@@ -13041,10 +14438,10 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     image: ResizeImage.resizeIfNeeded(640, 640, image),
                     fit: BoxFit.cover,
                     errorBuilder: (_, _, _) =>
-                        const ColoredBox(color: LumaColors.surfaceRaised),
+                        ColoredBox(color: LumaTokens.of(context).surfaceRaised),
                   )
                 else
-                  const ColoredBox(color: LumaColors.surfaceRaised),
+                  ColoredBox(color: LumaTokens.of(context).surfaceRaised),
                 DecoratedBox(
                   decoration: BoxDecoration(
                     gradient: RadialGradient(
@@ -13064,7 +14461,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       end: Alignment.bottomCenter,
                       colors: [
                         accent.withValues(alpha: .1),
-                        LumaColors.background.withValues(alpha: .96),
+                        LumaTokens.of(context).canvas.withValues(alpha: .96),
                       ],
                     ),
                   ),
@@ -13163,7 +14560,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                           FilledButton.icon(
                             onPressed: mix.isEmpty
                                 ? null
-                                : () => _play(mix.first, mix),
+                                : () => _play(
+                                    mix.first,
+                                    mix,
+                                    useProvidedQueue: true,
+                                  ),
                             icon: const Icon(Icons.play_arrow_rounded),
                             label: const Text('Play mix'),
                           ),
@@ -13245,7 +14646,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           borderRadius: BorderRadius.circular(LumaRadii.control),
           child: InkWell(
             borderRadius: BorderRadius.circular(LumaRadii.control),
-            onTap: () => _play(track, mix),
+            onTap: () => _play(track, mix, useProvidedQueue: true),
             child: SizedBox(
               height: 64,
               child: Row(
@@ -13303,6 +14704,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
   Widget _catalogEntityTile(SearchEntity entity) {
     final isArtist = entity.type == 'artist';
+    final visualTheme = LumaVisualTheme.of(context);
+    final accent = LumaTokens.of(context).playbackAccent;
     final detail = isArtist
         ? entity.subtitle
         : [
@@ -13312,17 +14715,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
-        color: LumaColors.surface,
-        borderRadius: BorderRadius.circular(6),
+        color: visualTheme.cardSurfaceColor(widget.artworkAccent.value),
+        shape: visualTheme.cardShape(accent),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: () => _openCatalogEntity(entity),
-          borderRadius: BorderRadius.circular(6),
           child: Container(
             padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              color: LumaColors.surfaceRaised,
-              borderRadius: BorderRadius.circular(LumaRadii.control),
-            ),
             child: Row(
               children: [
                 SearchEntityCover(entity: entity, circular: isArtist),
@@ -13391,81 +14790,75 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   }
 
   Widget _genreStationPreview(String genre, List<Track> covers, Color accent) =>
-      Container(
-        margin: const EdgeInsets.only(bottom: 12),
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: LumaColors.border),
-          gradient: LinearGradient(
-            begin: Alignment.centerLeft,
-            end: Alignment.centerRight,
-            colors: [
-              accent.withValues(alpha: LumaEffects.genrePreviewAccentOpacity),
-              LumaColors.surfaceRaised.withValues(
-                alpha: LumaEffects.genrePreviewSurfaceOpacity,
-              ),
-            ],
-          ),
-        ),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 88,
-              height: 78,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  if (covers.length > 1)
-                    Positioned(
-                      left: 0,
-                      top: 12,
-                      child: _genreCoverWithShadow(covers[1], 54, -.12),
-                    ),
-                  if (covers.isNotEmpty)
-                    Positioned(
-                      right: 0,
-                      top: 0,
-                      child: _genreCoverWithShadow(covers.first, 72, .08),
-                    )
-                  else
-                    Positioned(
-                      right: 5,
-                      top: 10,
-                      child: Icon(
-                        Icons.graphic_eq_rounded,
-                        size: 50,
-                        color: accent,
+      Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: Material(
+          color: LumaVisualTheme.of(context)
+              .cardSurfaceColor(widget.artworkAccent.value),
+          shape: LumaVisualTheme.of(context).cardShape(accent),
+          clipBehavior: Clip.antiAlias,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: 88,
+                  height: 78,
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      if (covers.length > 1)
+                        Positioned(
+                          left: 0,
+                          top: 12,
+                          child: _genreCoverWithShadow(covers[1], 54, -.12),
+                        ),
+                      if (covers.isNotEmpty)
+                        Positioned(
+                          right: 0,
+                          top: 0,
+                          child: _genreCoverWithShadow(covers.first, 72, .08),
+                        )
+                      else
+                        Positioned(
+                          right: 5,
+                          top: 10,
+                          child: Icon(
+                            Icons.graphic_eq_rounded,
+                            size: 50,
+                            color: accent,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'GENRE STATION',
+                        style: TextStyle(
+                          color: LumaColors.muted,
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: .8,
+                        ),
                       ),
-                    ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    'GENRE STATION',
-                    style: TextStyle(
-                      color: LumaColors.muted,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: .8,
-                    ),
+                      const SizedBox(height: 5),
+                      Text(
+                        'A fresh mix of $genre',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                    ],
                   ),
-                  const SizedBox(height: 5),
-                  Text(
-                    'A fresh mix of $genre',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium,
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       );
 
@@ -13479,9 +14872,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             borderRadius: BorderRadius.circular(LumaRadii.artwork),
             boxShadow: [
               BoxShadow(
-                color: LumaColors.background.withValues(
-                  alpha: LumaEffects.artworkShadowOpacity,
-                ),
+                color: LumaTokens.of(context).canvas
+                    .withValues(alpha: LumaEffects.artworkShadowOpacity),
                 blurRadius: LumaEffects.artworkShadowBlur,
               ),
             ],
@@ -13494,14 +14886,332 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         ),
       );
 
+  String _searchQuickFilter = 'Explore all';
+
+  Future<void> _surpriseMeRadio() async {
+    if (_surpriseMeLoading) return;
+    setState(() {
+      _surpriseMeTurns++;
+      _surpriseMeLoading = true;
+    });
+    unawaited(HapticFeedback.selectionClick());
+    try {
+      // Never block this action on a network response. Start a refresh in the
+      // background and use the recommendations already available now.
+      if (_suggestedTracks.isEmpty && !_loadingRecommendations) {
+        unawaited(_loadPersonalizedRecommendations(force: true));
+      }
+      if (!mounted) return;
+      final pool = <Track>[
+        ..._suggestedTracks.where((track) => !track.isLocal),
+        if (_navIndex == _navBrowse &&
+            _activeGenre == null &&
+            _search.text.trim().isEmpty)
+          ..._online.where((track) => !track.isLocal),
+        ..._localTasteSuggestions(),
+      ];
+      final seen = <String>{};
+      final uniquePool = pool
+          .where(
+            (track) =>
+                track.id != _current?.id && seen.add(_queueTrackKey(track)),
+          )
+          .toList(growable: false);
+      if (uniquePool.isEmpty) {
+        setState(() => _message = 'Connect to Luma to build a fresh mix.');
+        await Future<void>.delayed(
+          LumaMotion.duration(context, LumaMotion.interactionAck),
+        );
+        return;
+      }
+      final pick = uniquePool[_random.nextInt(uniquePool.length)];
+      final queue = <Track>[
+        pick,
+        ...uniquePool.where(
+          (track) => _queueTrackKey(track) != _queueTrackKey(pick),
+        ),
+      ].take(_maxOnlineQueueTracks).toList(growable: false);
+      unawaited(_play(pick, queue, useProvidedQueue: true));
+      await Future<void>.delayed(
+        LumaMotion.duration(context, LumaMotion.interactionAck),
+      );
+    } finally {
+      if (mounted) setState(() => _surpriseMeLoading = false);
+    }
+  }
+
+  List<Track> _filteredQuickSearchTracks() {
+    switch (_searchQuickFilter) {
+      case 'Offline':
+        return _offline;
+      case 'Liked':
+        return _liked;
+      case 'High rotation':
+        return _recent.take(15).toList(growable: false);
+      case 'Explore all':
+        return const <Track>[];
+    }
+
+    final all = <Track>[
+      ..._suggestedTracks,
+      ..._recent,
+      ..._liked,
+      ..._offline,
+    ];
+    final seen = <String>{};
+    final unique = <Track>[
+      for (final t in all)
+        if (seen.add(t.id)) t,
+    ];
+    if (_searchQuickFilter == '2024–2025') {
+      return unique
+          .where((t) => t.year.contains('2024') || t.year.contains('2025'))
+          .toList(growable: false);
+    }
+    if (_searchQuickFilter == 'Long cuts 3m+') {
+      return unique
+          .where((t) => t.durationSeconds >= 180)
+          .toList(growable: false);
+    }
+    return const <Track>[];
+  }
+
+  int? get _quickFilterLibraryIndex => switch (_searchQuickFilter) {
+    'Liked' => 0,
+    'High rotation' => 1,
+    'Offline' => 2,
+    _ => null,
+  };
+
+  void _openQuickFilterCollection() {
+    final libraryIndex = _quickFilterLibraryIndex;
+    if (libraryIndex == null) return;
+    _changeNav(_navLibrary);
+    _selectLibraryFilter(libraryIndex);
+  }
+
+  Widget _quickFilterShelf(List<Track> tracks) {
+    final libraryIndex = _quickFilterLibraryIndex;
+    final visualTheme = LumaVisualTheme.of(context);
+    final accent = LumaTokens.of(context).playbackAccent;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _searchQuickFilter,
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    '${_songCount(tracks.length)} · swipe to browse',
+                    style: const TextStyle(
+                      color: LumaColors.muted,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (libraryIndex != null)
+              TextButton(
+                onPressed: _openQuickFilterCollection,
+                child: const Text('View all'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        if (tracks.isEmpty)
+          _emptyMusicShelf('No tracks match $_searchQuickFilter yet.')
+        else
+          SizedBox(
+            height: 82,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              itemCount: tracks.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (context, index) {
+                final track = tracks[index];
+                final active = _current?.id == track.id;
+                return SizedBox(
+                  width: 218,
+                  child: Material(
+                    color: visualTheme.cardSurfaceColor(
+                      widget.artworkAccent.value,
+                    ),
+                    shape: visualTheme.cardShape(accent),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      splashFactory: InkSparkle.splashFactory,
+                      onTap: () => unawaited(_play(track, tracks)),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Row(
+                          children: [
+                            TrackCover(track: track, size: 56, radius: 6),
+                            const SizedBox(width: 9),
+                            Expanded(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    track.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .labelLarge,
+                                  ),
+                                  Text(
+                                    track.artist,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Icon(
+                              active && _playback.isPlaying
+                                  ? Icons.graphic_eq_rounded
+                                  : Icons.play_arrow_rounded,
+                              size: 20,
+                              color: active
+                                  ? LumaTokens.of(context).playbackAccent
+                                  : LumaColors.muted,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _sonicSpotlightBanner(Track track, Color accent) => Material(
+    color: LumaVisualTheme.of(context)
+        .cardSurfaceColor(widget.artworkAccent.value),
+    shape: LumaVisualTheme.of(context).cardShape(accent),
+    clipBehavior: Clip.antiAlias,
+    child: Padding(
+      padding: const EdgeInsets.all(14),
+      child: Row(
+        children: [
+          TrackCover(track: track, size: 68, radius: 8),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'SONIC SPOTLIGHT · #1 MOST PLAYED',
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: .9,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                Text(
+                  track.artist,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () =>
+                          unawaited(_play(track, [track, ..._suggestedTracks])),
+                      icon: const Icon(Icons.radio_rounded, size: 16),
+                      label: const Text('Play radio'),
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                    ),
+                    if (track.artist.trim().isNotEmpty)
+                      OutlinedButton(
+                        onPressed: () => unawaited(
+                          _openCatalogEntity(
+                            SearchEntity(
+                              type: 'artist',
+                              id: '',
+                              title: track.artist,
+                              artist: '',
+                              cover: track.cover,
+                            ),
+                            parentIndex: _navSearch,
+                          ),
+                        ),
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        child: const Text('Open artist'),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+
   Widget _exploreView(Color accent) {
     final activeGenre = _activeGenre;
+    final isDiscoverHome = activeGenre == null && _search.text.trim().isEmpty;
     final loadedGenreCovers = _firstGenreCovers(_genreTracks);
     final genrePreviewCovers = loadedGenreCovers.isNotEmpty
         ? loadedGenreCovers
         : activeGenre == null
         ? const <Track>[]
         : _genrePreviewCache[activeGenre] ?? const <Track>[];
+    final spotlightTrack = isDiscoverHome ? _mostPlayedTrack() : null;
+    final quickChipTracks = _searchQuickFilter == 'Explore all'
+        ? const <Track>[]
+        : _filteredQuickSearchTracks();
+    final artistPicks = isDiscoverHome ? _artistPicks : const <Track>[];
+    final albumPicks = isDiscoverHome ? _albumPicks : const <Track>[];
+    const quickChips = <String>[
+      'Explore all',
+      'Offline',
+      'Liked',
+      'High rotation',
+      '2024–2025',
+      'Long cuts 3m+',
+    ];
+    final List<Track>? lazyTrackResults =
+        activeGenre != null && _genreTracks.isNotEmpty
+        ? _genreTracks
+        : activeGenre == null &&
+              _search.text.trim().isNotEmpty &&
+              _online.isNotEmpty
+        ? _online
+        : null;
     return CustomScrollView(
       key: const ValueKey('songs'),
       controller: _exploreScrollController,
@@ -13512,7 +15222,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
             18,
             14,
             18,
-            _bottomScrollClearance(context),
+            lazyTrackResults == null ? _bottomScrollClearance(context) : 0,
           ),
           sliver: SliverList(
             delegate: SliverChildListDelegate([
@@ -13534,7 +15244,30 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               ),
               if (_activeGenre == null) ...[
                 const SizedBox(height: 14),
-                _catalogTabs(),
+                Row(
+                  children: [
+                    Expanded(child: _catalogTabs()),
+                    const SizedBox(width: 8),
+                    FilledButton.tonalIcon(
+                      onPressed: _surpriseMeLoading ? null : _surpriseMeRadio,
+                      icon: AnimatedRotation(
+                        turns: _surpriseMeTurns.toDouble(),
+                        duration: LumaMotion.duration(
+                          context,
+                          LumaMotion.studioRoll,
+                        ),
+                        curve: Curves.easeOutCubic,
+                        child: AnimatedScale(
+                          scale: _surpriseMeLoading ? .88 : 1,
+                          duration: LumaMotion.duration(context, LumaMotion.ui),
+                          curve: LumaMotion.enterCurve,
+                          child: const Icon(Icons.shuffle_rounded, size: 17),
+                        ),
+                      ),
+                      label: const Text('Surprise me'),
+                    ),
+                  ],
+                ),
               ],
               const SizedBox(height: 22),
               if (_activeGenre != null) ...[
@@ -13571,45 +15304,52 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                         : 'A curated genre station, followed by related discoveries.',
                   ),
                   const SizedBox(height: 8),
-                  ..._animatedTrackTiles(_genreTracks),
-                  const SizedBox(height: 10),
-                  if (_loadingMoreDiscover)
-                    const GenreLoadingFooter()
-                  else
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        OutlinedButton.icon(
-                          onPressed: () =>
-                              _fetchMoreGenreDiscover(maxAppends: 12),
-                          icon: const Icon(Icons.add_rounded, size: 18),
-                          label: Text(
-                            _genreCanLoadMore
-                                ? 'More like $_activeGenre'
-                                : 'Another $_activeGenre mix',
-                          ),
-                        ),
-                        IconButton.outlined(
-                          tooltip: 'Show another $_activeGenre mix',
-                          onPressed: () => _fetchMoreGenreDiscover(
-                            maxAppends: 12,
-                            replaceVisible: true,
-                          ),
-                          icon: const Icon(Icons.refresh_rounded, size: 18),
-                        ),
-                      ],
-                    ),
                 ],
               ] else if (_search.text.trim().isEmpty) ...[
+                if (spotlightTrack != null) ...[
+                  _sonicSpotlightBanner(spotlightTrack, accent),
+                  const SizedBox(height: 18),
+                ],
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final chip in quickChips) ...[
+                        if (chip != quickChips.first) const SizedBox(width: 8),
+                        FilterChip(
+                          label: Text(chip),
+                          selected: _searchQuickFilter == chip,
+                          showCheckmark: false,
+                          selectedColor: accent.withValues(alpha: .18),
+                          labelStyle: TextStyle(
+                            color: _searchQuickFilter == chip
+                                ? accent
+                                : LumaColors.ink,
+                            fontWeight: _searchQuickFilter == chip
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                          ),
+                          onSelected: (_) =>
+                              setState(() => _searchQuickFilter = chip),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 18),
+                if (_searchQuickFilter != 'Explore all') ...[
+                  _quickFilterShelf(quickChipTracks),
+                  const SizedBox(height: 20),
+                ],
                 _sectionTitle('Moods & genres'),
                 const SizedBox(height: 14),
                 MoodGenreCarousel(
                   artworkByGenre: _genreArtworkSelections(
                     MoodGenreCarousel.genres.map((genre) => genre.name),
                   ),
+                  activeGenre: _activeGenre,
                   onSelected: _openGenre,
+                  onPlayMix: _playGenreMix,
                 ),
                 const SizedBox(height: 24),
                 _sectionTitle('Suggested songs'),
@@ -13624,17 +15364,17 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   const SizedBox(height: 24),
                   _recentTracksSection(),
                 ],
-                if (_artistPicks.isNotEmpty) ...[
+                if (artistPicks.isNotEmpty) ...[
                   const SizedBox(height: 24),
                   _sectionTitle('Artists in your rotation'),
                   const SizedBox(height: 12),
-                  _artistRail(_artistPicks),
+                  _artistRail(artistPicks),
                 ],
-                if (_albumPicks.isNotEmpty) ...[
+                if (albumPicks.isNotEmpty) ...[
                   const SizedBox(height: 24),
                   _sectionTitle('Albums for you'),
                   const SizedBox(height: 12),
-                  _horizontalCards(_albumPicks, useAlbumTitle: true),
+                  _horizontalCards(albumPicks, useAlbumTitle: true),
                 ],
               ] else if (_loading && _online.isEmpty)
                 const LoadingRows()
@@ -13642,7 +15382,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   _searchAlbums.isEmpty &&
                   _searchArtists.isEmpty)
                 _emptyLibrary(
-                  message: 'Try another spelling or search for an artist.',
+                  message: _message.isNotEmpty
+                      ? _message
+                      : 'Try another spelling or search for an artist.',
                 )
               else ...[
                 if (_searchArtists.isNotEmpty) ...[
@@ -13662,9 +15404,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   const SizedBox(height: 18),
                   _sectionTitle('Songs', subtitle: _songCount(_online.length)),
                   const SizedBox(height: 8),
-                  ..._animatedTrackTiles(_online),
                 ],
-                if (_current != null)
+                if (_current != null && lazyTrackResults == null)
                   Align(
                     alignment: Alignment.centerLeft,
                     child: TextButton.icon(
@@ -13681,11 +15422,94 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     ),
                   ),
               ],
-              if (_message.isNotEmpty && _message != 'Finding more music…')
+              if (lazyTrackResults == null &&
+                  _message.isNotEmpty &&
+                  _message != 'Finding more music…' &&
+                  (_activeGenre != null ||
+                      _online.isNotEmpty ||
+                      _searchAlbums.isNotEmpty ||
+                      _searchArtists.isNotEmpty))
                 _messageBox(),
             ]),
           ),
         ),
+        if (lazyTrackResults != null) ...[
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 18),
+            sliver: SliverFixedExtentList.builder(
+              itemExtent: _visualTheme.rowHeight,
+              itemCount: lazyTrackResults.length,
+              itemBuilder: (context, index) =>
+                  _trackTile(lazyTrackResults[index], lazyTrackResults),
+            ),
+          ),
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(
+              18,
+              10,
+              18,
+              _bottomScrollClearance(context),
+            ),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (activeGenre != null) ...[
+                    if (_loadingMoreDiscover)
+                      const GenreLoadingFooter()
+                    else
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          OutlinedButton.icon(
+                            onPressed: () => _fetchMoreGenreDiscover(
+                              maxAppends: 12,
+                              queueRevision: _queueRevision,
+                              explicitQueueRequest: true,
+                            ),
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            label: Text(
+                              _genreCanLoadMore
+                                  ? 'More like $activeGenre'
+                                  : 'Another $activeGenre mix',
+                            ),
+                          ),
+                          IconButton.outlined(
+                            tooltip: 'Show another $activeGenre mix',
+                            onPressed: () => _fetchMoreGenreDiscover(
+                              maxAppends: 12,
+                              replaceVisible: true,
+                              queueRevision: _queueRevision,
+                            ),
+                            icon: const Icon(Icons.refresh_rounded, size: 18),
+                          ),
+                        ],
+                      ),
+                  ] else if (_current != null)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        onPressed: _loadingMoreDiscover
+                            ? null
+                            : () => _fetchMoreDiscover(),
+                        icon: const Icon(Icons.auto_awesome_outlined, size: 17),
+                        label: Text(
+                          _loadingMoreDiscover
+                              ? 'Finding related songs…'
+                              : 'Find related songs',
+                        ),
+                        style: TextButton.styleFrom(foregroundColor: accent),
+                      ),
+                    ),
+                  if (_message.isNotEmpty && _message != 'Finding more music…')
+                    _messageBox(),
+                ],
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -13694,9 +15518,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     width: double.infinity,
     child: SegmentedButton<int>(
       segments: const [
-        ButtonSegment<int>(value: 1, label: Text('Songs')),
-        ButtonSegment<int>(value: 4, label: Text('Albums')),
-        ButtonSegment<int>(value: 5, label: Text('Artists')),
+        ButtonSegment<int>(value: _navSearch, label: Text('Songs')),
+        ButtonSegment<int>(value: _navAlbums, label: Text('Albums')),
+        ButtonSegment<int>(value: _navArtists, label: Text('Artists')),
       ],
       selected: {_navIndex},
       showSelectedIcon: false,
@@ -13706,10 +15530,74 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ),
   );
 
+  Widget _offlineVaultCard(Color accent) {
+    final estimatedMb = (_offline.length * 3.8).toStringAsFixed(1);
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: LumaTokens.of(context).surfaceRaised,
+        borderRadius: BorderRadius.circular(LumaRadii.card),
+        border: Border.all(color: LumaColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.offline_pin_rounded, color: accent, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Offline Vault',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              Text(
+                '${_offline.length} songs · ~$estimatedMb MB',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              FilledButton.tonalIcon(
+                onPressed: _offline.isEmpty
+                    ? null
+                    : () {
+                        final shuffled = List<Track>.from(_offline)
+                          ..shuffle(_random);
+                        unawaited(_play(shuffled.first, shuffled));
+                      },
+                icon: const Icon(Icons.radio_rounded, size: 17),
+                label: const Text('Offline radio'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _importYouTubeLikes,
+                icon: const Icon(Icons.favorite_outline_rounded, size: 17),
+                label: const Text('Import YouTube likes'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _importPlaylist,
+                icon: const Icon(Icons.playlist_add_rounded, size: 17),
+                label: const Text('Bring music'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _libraryView(Color accent) {
     _scheduleLibraryScrubberVisibilityCheck();
     final tracks = _visibleTracks;
     final collectionTracks = _libraryCollectionTracks;
+    final selectedTracks = collectionTracks
+        .where((track) => _selectedLibraryTrackIds.contains(track.id))
+        .toList(growable: false);
     final isDeviceLibrary = _selectedPlaylistId == null && _libraryIndex == 3;
     final isPlaylistOverview =
         _selectedPlaylistId == null && _libraryIndex == 4;
@@ -13721,11 +15609,16 @@ class _LumaHomeState extends ConsumerState<LumaHome>
         : isDeviceLibrary
         ? _deviceSort == _DeviceTrackSort.title
         : _libraryTrackSort == _LibraryTrackSort.title;
-    final showLetterRail =
-        _showLibraryLetterRail && showLetterSections && tracks.length >= 16;
-    final letterRailLetters = showLetterRail
-        ? _libraryLetters(tracks)
-        : const <String>[];
+    final showLetterRail = showLetterSections && tracks.length >= 16;
+    final showFastScrollbar =
+        !isPlaylistOverview &&
+        !isLoadingDevice &&
+        tracks.length >= 24 &&
+        !showLetterRail;
+    final letterIndex = showLetterRail
+        ? _letterIndexFor(tracks)
+        : LibraryLetterIndex.empty;
+    final letterRailLetters = letterIndex.letters;
     final letterRailHeight = letterRailLetters.isEmpty
         ? 0.0
         : min(390.0, max(84.0, letterRailLetters.length * 12.0 + 8));
@@ -13746,234 +15639,249 @@ class _LumaHomeState extends ConsumerState<LumaHome>
 
     return Stack(
       children: [
-        CustomScrollView(
-          key: const ValueKey('library'),
+        Scrollbar(
           controller: _libraryScrollController,
-          slivers: [
-            SliverToBoxAdapter(child: _topBar()),
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
-              sliver: SliverList(
-                delegate: SliverChildListDelegate([
-                  Text(
-                    'Library',
-                    style: Theme.of(context).textTheme.displayMedium,
-                  ),
-                  const SizedBox(height: 5),
-                  Text(
-                    'Music you keep, ready when you are.',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 16),
-                  _libraryFilters(accent),
-                  if (isPlaylistOverview) ...[
-                    const SizedBox(height: 16),
-                    _libraryQuickAccess(),
-                    const SizedBox(height: 22),
-                    _playlistShelf(),
-                  ],
-                  if (isDeviceLibrary) ...[
-                    const SizedBox(height: 14),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        OutlinedButton.icon(
-                          onPressed: _loading ? null : _loadDevice,
-                          icon: const Icon(Icons.refresh_rounded, size: 17),
-                          label: const Text('Refresh library'),
-                        ),
-                        OutlinedButton.icon(
-                          onPressed: _loading ? null : _pickDeviceAudio,
-                          icon: const Icon(Icons.add_rounded, size: 18),
-                          label: const Text('Choose audio files'),
-                        ),
-                      ],
-                    ),
-                  ],
-                  if (!isPlaylistOverview) ...[
-                    const SizedBox(height: 20),
-                    AnimatedSwitcher(
-                      duration: LumaMotion.duration(
-                        context,
-                        const Duration(milliseconds: 180),
-                      ),
-                      switchInCurve: LumaMotion.enterCurve,
-                      switchOutCurve: Curves.easeInCubic,
-                      transitionBuilder: (child, animation) => FadeTransition(
-                        opacity: animation,
-                        child: SlideTransition(
-                          position: Tween<Offset>(
-                            begin: const Offset(0, .035),
-                            end: Offset.zero,
-                          ).animate(animation),
-                          child: child,
-                        ),
-                      ),
-                      child: KeyedSubtree(
-                        key: ValueKey(collectionTitle),
-                        child: _sectionTitle(
-                          collectionTitle,
-                          subtitle: _songCount(tracks.length),
-                        ),
-                      ),
-                    ),
-                    if (showNowPlaying) _nowPlayingLibraryCard(currentTrack),
-                    _libraryTrackControls(
-                      totalTracks: collectionTracks.length,
-                      visibleTracks: tracks.length,
-                      showSort: !isDeviceLibrary,
-                      metadataTracks: collectionTracks,
-                      accent: accent,
-                    ),
-                    if (isDeviceLibrary) _deviceSortControls(),
-                    if (selectedPlaylist != null || _libraryIndex == 0)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 12),
-                        child: OutlinedButton.icon(
-                          onPressed: () => _saveCollectionOffline(
-                            selectedPlaylist?.tracks ?? _liked,
-                            selectedPlaylist?.name ?? 'Liked songs',
-                          ),
-                          icon: const Icon(Icons.download_for_offline_rounded),
-                          label: Text(
-                            selectedPlaylist == null
-                                ? 'Download liked songs'
-                                : 'Download playlist',
-                          ),
-                          style: OutlinedButton.styleFrom(
-                            foregroundColor: LumaColors.ink,
-                            side: const BorderSide(color: LumaColors.border),
-                          ),
-                        ),
-                      ),
-                    if (selectedPlaylist case final playlist?)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 8),
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            OutlinedButton.icon(
-                              onPressed: () => _editPlaylist(playlist),
-                              icon: const Icon(Icons.edit_outlined, size: 17),
-                              label: const Text('Edit details'),
-                            ),
-                            OutlinedButton.icon(
-                              onPressed: () =>
-                                  _togglePlaylistPublishing(playlist),
-                              icon: Icon(
-                                playlist.published
-                                    ? Icons.public_off_rounded
-                                    : Icons.public_rounded,
-                                size: 17,
-                              ),
-                              label: Text(
-                                playlist.published
-                                    ? 'Remove from community'
-                                    : 'Publish to community',
-                              ),
-                            ),
-                            if (playlist.published)
-                              OutlinedButton.icon(
-                                onPressed: () => _copyPlaylistLink(playlist),
-                                icon: const Icon(Icons.link_rounded, size: 17),
-                                label: const Text('Copy public link'),
-                              ),
-                            OutlinedButton.icon(
-                              onPressed: () => _deletePlaylist(playlist),
-                              icon: const Icon(
-                                Icons.delete_outline_rounded,
-                                size: 17,
-                              ),
-                              label: const Text('Delete playlist'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    const SizedBox(height: 8),
-                    if (isLoadingDevice) const LoadingRows(),
-                    if (!isLoadingDevice && tracks.isEmpty)
-                      _emptyLibrary(
-                        message: _libraryTrackQuery.trim().isNotEmpty
-                            ? _librarySearchEmptyMessage(collectionTracks)
-                            : selectedPlaylist != null
-                            ? 'Add songs to this playlist from a song menu or from search.'
-                            : null,
-                      ),
-                    const SizedBox(height: 6),
-                  ],
-                ]),
-              ),
-            ),
-            if (!isPlaylistOverview && !isLoadingDevice && tracks.isNotEmpty)
-              SliverToBoxAdapter(
-                child: SizedBox(key: _libraryRowsStartKey, height: 1),
-              ),
-            if (!isPlaylistOverview &&
-                !isLoadingDevice &&
-                tracks.isNotEmpty &&
-                isDeviceLibrary &&
-                _libraryTrackQuery.isEmpty)
+          thumbVisibility: showFastScrollbar,
+          interactive: true,
+          child: CustomScrollView(
+            key: const ValueKey('library'),
+            controller: _libraryScrollController,
+            slivers: [
+              SliverToBoxAdapter(child: _topBar()),
               SliverPadding(
-                padding: EdgeInsets.fromLTRB(
-                  18,
-                  0,
-                  showLetterRail ? 64 : 18,
-                  0,
-                ),
-                sliver: SliverReorderableList(
-                  itemCount: tracks.length,
-                  onReorderItem: _reorderDeviceTracks,
-                  itemBuilder: (context, index) {
-                    final track = tracks[index];
-                    final letter = _libraryLetter(track);
-                    final startsSection =
-                        showLetterSections &&
-                        (index == 0 ||
-                            _libraryLetter(tracks[index - 1]) != letter);
-                    return KeyedSubtree(
-                      key: _libraryTrackKey(track.id),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                padding: const EdgeInsets.fromLTRB(18, 8, 18, 0),
+                sliver: SliverList(
+                  delegate: SliverChildListDelegate([
+                    Text(
+                      'Library',
+                      style: Theme.of(context).textTheme.displayMedium,
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      'Music you keep, ready when you are.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 16),
+                    _libraryFilters(accent),
+                    if (isPlaylistOverview) ...[
+                      const SizedBox(height: 16),
+                      _offlineVaultCard(accent),
+                      const SizedBox(height: 16),
+                      _libraryQuickAccess(),
+                      const SizedBox(height: 22),
+                      _playlistShelf(),
+                    ],
+                    if (isDeviceLibrary) ...[
+                      const SizedBox(height: 14),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
                         children: [
-                          if (startsSection) _libraryLetterHeading(letter),
-                          _deviceTrackTile(track, tracks, index),
+                          OutlinedButton.icon(
+                            onPressed: _loading ? null : _loadDevice,
+                            icon: const Icon(Icons.refresh_rounded, size: 17),
+                            label: const Text('Refresh library'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _loading ? null : _pickDeviceAudio,
+                            icon: const Icon(Icons.add_rounded, size: 18),
+                            label: const Text('Choose audio files'),
+                          ),
                         ],
                       ),
-                    );
-                  },
+                    ],
+                    if (!isPlaylistOverview) ...[
+                      const SizedBox(height: 20),
+                      AnimatedSwitcher(
+                        duration: LumaMotion.duration(
+                          context,
+                          const Duration(milliseconds: 180),
+                        ),
+                        switchInCurve: LumaMotion.enterCurve,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (child, animation) => FadeTransition(
+                          opacity: animation,
+                          child: SlideTransition(
+                            position: Tween<Offset>(
+                              begin: const Offset(0, .035),
+                              end: Offset.zero,
+                            ).animate(animation),
+                            child: child,
+                          ),
+                        ),
+                        child: KeyedSubtree(
+                          key: ValueKey(collectionTitle),
+                          child: _sectionTitle(
+                            collectionTitle,
+                            subtitle: _songCount(tracks.length),
+                          ),
+                        ),
+                      ),
+                      if (showNowPlaying) _nowPlayingLibraryCard(currentTrack),
+                      _libraryTrackControls(
+                        totalTracks: collectionTracks.length,
+                        visibleTracks: tracks.length,
+                        showSort: !isDeviceLibrary,
+                        metadataTracks: collectionTracks,
+                        accent: accent,
+                      ),
+                      if (selectedTracks.isNotEmpty)
+                        _librarySelectionActions(selectedTracks, accent),
+                      if (isDeviceLibrary) _deviceSortControls(),
+                      if (selectedPlaylist != null || _libraryIndex == 0)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 12),
+                          child: OutlinedButton.icon(
+                            onPressed: () => _saveCollectionOffline(
+                              selectedPlaylist?.tracks ?? _liked,
+                              selectedPlaylist?.name ?? 'Liked songs',
+                            ),
+                            icon: const Icon(
+                              Icons.download_for_offline_rounded,
+                            ),
+                            label: Text(
+                              selectedPlaylist == null
+                                  ? 'Download liked songs'
+                                  : 'Download playlist',
+                            ),
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: LumaColors.ink,
+                              side: const BorderSide(color: LumaColors.border),
+                            ),
+                          ),
+                        ),
+                      if (selectedPlaylist case final playlist?)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              OutlinedButton.icon(
+                                onPressed: () => _editPlaylist(playlist),
+                                icon: const Icon(Icons.edit_outlined, size: 17),
+                                label: const Text('Edit details'),
+                              ),
+                              OutlinedButton.icon(
+                                onPressed: () =>
+                                    _togglePlaylistPublishing(playlist),
+                                icon: Icon(
+                                  playlist.published
+                                      ? Icons.public_off_rounded
+                                      : Icons.public_rounded,
+                                  size: 17,
+                                ),
+                                label: Text(
+                                  playlist.published
+                                      ? 'Remove from community'
+                                      : 'Publish to community',
+                                ),
+                              ),
+                              if (playlist.published)
+                                OutlinedButton.icon(
+                                  onPressed: () => _copyPlaylistLink(playlist),
+                                  icon: const Icon(
+                                    Icons.link_rounded,
+                                    size: 17,
+                                  ),
+                                  label: const Text('Copy public link'),
+                                ),
+                              OutlinedButton.icon(
+                                onPressed: () => _deletePlaylist(playlist),
+                                icon: const Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 17,
+                                ),
+                                label: const Text('Delete playlist'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      const SizedBox(height: 8),
+                      if (isLoadingDevice) const LoadingRows(),
+                      if (!isLoadingDevice && tracks.isEmpty)
+                        _emptyLibrary(
+                          message: _libraryTrackQuery.trim().isNotEmpty
+                              ? _librarySearchEmptyMessage(collectionTracks)
+                              : selectedPlaylist != null
+                              ? 'Add songs to this playlist from a song menu or from search.'
+                              : null,
+                        ),
+                      const SizedBox(height: 6),
+                    ],
+                  ]),
                 ),
               ),
-            if (!isPlaylistOverview &&
-                !isLoadingDevice &&
-                tracks.isNotEmpty &&
-                (!isDeviceLibrary || _libraryTrackQuery.isNotEmpty))
-              SliverPadding(
-                padding: EdgeInsets.fromLTRB(
-                  18,
-                  0,
-                  showLetterRail ? 64 : 18,
-                  0,
+              if (!isPlaylistOverview && !isLoadingDevice && tracks.isNotEmpty)
+                SliverToBoxAdapter(
+                  child: SizedBox(key: _libraryRowsStartKey, height: 1),
                 ),
-                sliver: SliverList.builder(
-                  itemCount: tracks.length,
-                  itemBuilder: (context, index) => _libraryTrackItem(
-                    tracks[index],
-                    tracks,
-                    index,
-                    showLetterHeader: showLetterSections,
+              if (!isPlaylistOverview &&
+                  !isLoadingDevice &&
+                  tracks.isNotEmpty &&
+                  isDeviceLibrary &&
+                  _libraryTrackQuery.isEmpty)
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    18,
+                    0,
+                    showLetterRail
+                        ? 64
+                        : showFastScrollbar
+                        ? 32
+                        : 18,
+                    0,
+                  ),
+                  sliver: SliverReorderableList(
+                    itemCount: tracks.length,
+                    onReorderItem: _reorderDeviceTracks,
+                    itemBuilder: (context, index) {
+                      final track = tracks[index];
+                      return KeyedSubtree(
+                        key: _libraryTrackKey(track.id),
+                        child: SizedBox(
+                          height: _visualTheme.rowHeight,
+                          child: _deviceTrackTile(
+                            track,
+                            tracks,
+                            index,
+                            compactTrailing: showLetterSections,
+                          ),
+                        ),
+                      );
+                    },
                   ),
                 ),
-              ),
-            if (!isPlaylistOverview && !isLoadingDevice && tracks.isNotEmpty)
+              if (!isPlaylistOverview &&
+                  !isLoadingDevice &&
+                  tracks.isNotEmpty &&
+                  (!isDeviceLibrary || _libraryTrackQuery.isNotEmpty))
+                SliverPadding(
+                  padding: EdgeInsets.fromLTRB(
+                    18,
+                    0,
+                    showLetterRail
+                        ? 56
+                        : showFastScrollbar
+                        ? 32
+                        : 18,
+                    0,
+                  ),
+                  sliver: SliverFixedExtentList.builder(
+                    itemExtent: _visualTheme.rowHeight,
+                    itemCount: tracks.length,
+                    itemBuilder: (context, index) => _trackTile(
+                      tracks[index],
+                      tracks,
+                      compactTrailing: showLetterSections,
+                    ),
+                  ),
+                ),
               SliverToBoxAdapter(
-                child: SizedBox(key: _libraryRowsEndKey, height: 1),
+                child: SizedBox(height: _bottomScrollClearance(context)),
               ),
-            SliverToBoxAdapter(
-              child: SizedBox(height: _bottomScrollClearance(context)),
-            ),
-          ],
+            ],
+          ),
         ),
         if (!isPlaylistOverview &&
             !isLoadingDevice &&
@@ -13987,24 +15895,36 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 final scrollOffset = _libraryScrollController.hasClients
                     ? _libraryScrollController.position.pixels
                     : 0.0;
-                final desiredTop =
-                    (_libraryRowsStartOffset ?? 0) - scrollOffset;
+                final listStart = _libraryRowsStartOffset;
+                if (listStart == null) return const SizedBox.shrink();
+                final listEnd =
+                    listStart + tracks.length * _visualTheme.rowHeight;
                 return LayoutBuilder(
                   builder: (context, constraints) {
                     final bottomClearance = _bottomScrollClearance(context);
-                    final maxTop = max(
+                    final viewportBottom = max(
                       0.0,
                       constraints.maxHeight - bottomClearance,
                     );
-                    final top = desiredTop.clamp(0.0, maxTop).toDouble();
-                    final availableHeight = max(
+                    final visibleListTop = (listStart - scrollOffset).clamp(
                       0.0,
-                      constraints.maxHeight - top - bottomClearance,
+                      viewportBottom,
+                    );
+                    final visibleListBottom = (listEnd - scrollOffset).clamp(
+                      0.0,
+                      viewportBottom,
+                    );
+                    final visibleListHeight = max(
+                      0.0,
+                      visibleListBottom - visibleListTop,
                     );
                     final visibleRailHeight = min(
                       letterRailHeight,
-                      availableHeight,
+                      visibleListHeight,
                     );
+                    final top =
+                        visibleListTop +
+                        max(0.0, visibleListHeight - visibleRailHeight) / 2;
                     final minimumRailHeight =
                         letterRailLetters.length * 10.0 + 8;
                     return Stack(
@@ -14012,13 +15932,30 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                       children: [
                         if (visibleRailHeight >= minimumRailHeight)
                           Positioned(
-                            right: 0,
+                            right: 8,
                             top: top,
-                            child: _libraryLetterRail(
-                              tracks,
-                              accent,
-                              letters: letterRailLetters,
+                            child: AlphabetScrubber(
+                              indexData: letterIndex,
                               railHeight: visibleRailHeight,
+                              accent: accent,
+                              onJumpToIndex: (targetIndex) {
+                                if (!_libraryScrollController.hasClients) {
+                                  return;
+                                }
+                                final listStart = _libraryRowsStartOffset ?? 0;
+                                final position =
+                                    _libraryScrollController.position;
+                                final offset =
+                                    (listStart +
+                                            targetIndex *
+                                                _visualTheme.rowHeight)
+                                        .clamp(
+                                          position.minScrollExtent,
+                                          position.maxScrollExtent,
+                                        )
+                                        .toDouble();
+                                _libraryScrollController.jumpTo(offset);
+                              },
                             ),
                           ),
                       ],
@@ -14066,7 +16003,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
-              color: LumaColors.surfaceRaised,
+              color: LumaTokens.of(context).surfaceRaised,
               borderRadius: BorderRadius.circular(6),
             ),
             child: Row(
@@ -14087,6 +16024,64 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ),
   );
 
+  Widget _librarySelectionActions(List<Track> selectedTracks, Color accent) {
+    final downloadedIds = _offline.map((track) => track.id).toSet();
+    final selectedDownloadCount = selectedTracks
+        .where((track) => downloadedIds.contains(track.id))
+        .length;
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: LumaTokens.of(context).surfaceRaised,
+          borderRadius: BorderRadius.circular(LumaRadii.card),
+          border: Border.all(color: LumaColors.border),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.check_circle_outline_rounded, color: accent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${_songCount(selectedTracks.length)} selected',
+                    style: Theme.of(context).textTheme.labelLarge,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Clear selection',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _clearLibraryTrackSelection,
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () => _showPlaylistPickerForTracks(selectedTracks),
+                  icon: const Icon(Icons.playlist_add_rounded, size: 18),
+                  label: const Text('Add to playlist'),
+                ),
+                if (selectedDownloadCount > 0)
+                  OutlinedButton.icon(
+                    onPressed: () => _removeSelectedDownloads(selectedTracks),
+                    icon: const Icon(Icons.delete_outline_rounded, size: 18),
+                    label: Text('Remove downloads · $selectedDownloadCount'),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _libraryTrackControls({
     required int totalTracks,
     required int visibleTracks,
@@ -14100,7 +16095,19 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       children: [
         TextField(
           controller: _libraryTrackSearch,
-          onChanged: (value) => setState(() => _libraryTrackQuery = value),
+          onChanged: (value) {
+            _librarySearchDebounce?.cancel();
+            if (value.isEmpty) {
+              setState(() => _libraryTrackQuery = '');
+              return;
+            }
+            _librarySearchDebounce = Timer(
+              const Duration(milliseconds: 120),
+              () {
+                if (mounted) setState(() => _libraryTrackQuery = value);
+              },
+            );
+          },
           textInputAction: TextInputAction.search,
           decoration: InputDecoration(
             prefixIcon: const Icon(Icons.search_rounded),
@@ -14159,7 +16166,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   }),
                   selected: _librarySearchWithin == option,
                   showCheckmark: false,
-                  backgroundColor: LumaColors.surface,
+                  backgroundColor: LumaTokens.of(context).surface,
                   selectedColor: accent.withValues(alpha: .16),
                   labelStyle: TextStyle(
                     color: _librarySearchWithin == option
@@ -14247,7 +16254,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     vertical: 7,
                   ),
                   decoration: BoxDecoration(
-                    color: LumaColors.surfaceRaised,
+                    color: LumaTokens.of(context).surfaceRaised,
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Row(
@@ -14280,7 +16287,18 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     ),
   );
 
-  Widget _trackTile(Track track, List<Track> tracks) => TrackRowTile(
+  LibraryLetterIndex _letterIndexFor(List<Track> tracks) {
+    if (identical(_cachedLetterIndexSource, tracks)) {
+      return _cachedLetterIndex;
+    }
+    return LibraryLetterIndex.empty;
+  }
+
+  Widget _trackTile(
+    Track track,
+    List<Track> tracks, {
+    bool compactTrailing = false,
+  }) => TrackRowTile(
     key: ValueKey('row-${track.id}'),
     track: track,
     queue: tracks,
@@ -14289,10 +16307,17 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     isCurrent: _current?.id == track.id,
     isPlaying: _current?.id == track.id && _playback.isPlaying,
     isPreparing: _preparingTrackId == track.id,
+    selectionMode: _selectedLibraryTrackIds.isNotEmpty,
+    isSelected: _selectedLibraryTrackIds.contains(track.id),
+    compactTrailing: compactTrailing,
+    offlineUnavailable: _hasNetworkConnectivity == false,
     onPlay: (queue) => _play(track, queue),
     onLike: () => _toggleLike(track),
     onToggleDownload: () => _toggleOffline(track),
+    onAddToPlaylist: () => _showPlaylistPicker(track),
     onMore: () => _showTrackActions(track),
+    onToggleSelection: () => _toggleLibraryTrackSelection(track),
+    onBeginSelection: () => _beginLibraryTrackSelection(track),
   );
 
   Iterable<Widget> _animatedTrackTiles(List<Track> tracks) sync* {
@@ -14301,32 +16326,45 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     }
   }
 
-  Widget _deviceTrackTile(Track track, List<Track> tracks, int index) =>
-      Container(
-        key: ValueKey('device-track-${track.id}'),
-        child: Row(
-          children: [
-            Expanded(child: _trackTile(track, tracks)),
-            ReorderableDelayedDragStartListener(
-              index: index,
-              child: const Tooltip(
-                message: 'Hold to reorder',
-                child: SizedBox(
-                  width: 42,
-                  height: 64,
-                  child: Icon(
-                    Icons.drag_indicator_rounded,
-                    color: LumaColors.muted,
-                  ),
-                ),
+  Widget _deviceTrackTile(
+    Track track,
+    List<Track> tracks,
+    int index, {
+    bool compactTrailing = false,
+  }) => Container(
+    key: ValueKey('device-track-${track.id}'),
+    child: Row(
+      children: [
+        Expanded(
+          child: _trackTile(track, tracks, compactTrailing: compactTrailing),
+        ),
+        ReorderableDelayedDragStartListener(
+          index: index,
+          child: const Tooltip(
+            message: 'Hold to reorder',
+            child: SizedBox(
+              width: 42,
+              height: 64,
+              child: Icon(
+                Icons.drag_indicator_rounded,
+                color: LumaColors.muted,
               ),
             ),
-          ],
+          ),
         ),
-      );
+      ],
+    ),
+  );
 
-  void _selectLibraryFilter(int value) {
+  void _selectLibraryFilter(int value, {bool recordHistory = true}) {
+    if (recordHistory && _navIndex == _navLibrary && _libraryIndex != value) {
+      _libraryFilterHistory.add(_libraryIndex);
+      if (_libraryFilterHistory.length > 12) {
+        _libraryFilterHistory.removeAt(0);
+      }
+    }
     setState(() {
+      _selectedLibraryTrackIds.clear();
       _resetLibraryScrubberState();
       _libraryIndex = value;
       _selectedPlaylistId = null;
@@ -14389,7 +16427,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               itemBuilder: (context, index) {
                 final entry = entries[index];
                 return Material(
-                  color: LumaColors.surface,
+                  color: LumaTokens.of(context).surface,
                   borderRadius: BorderRadius.circular(LumaRadii.card),
                   child: InkWell(
                     borderRadius: BorderRadius.circular(LumaRadii.card),
@@ -14478,32 +16516,29 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       (2, 'Downloads', Icons.download_outlined),
       (3, 'On device', Icons.phone_android_rounded),
     ];
-    return SizedBox(
-      height: 48,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        itemCount: entries.length,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (context, index) {
-          final (value, label, icon) = entries[index];
-          final selected = _libraryIndex == value;
-          return FilterChip(
+    return Wrap(
+      spacing: 8,
+      runSpacing: 4,
+      children: [
+        for (final (value, label, icon) in entries)
+          FilterChip(
             showCheckmark: false,
-            selected: selected,
+            selected: _libraryIndex == value,
             avatar: Icon(
               icon,
               size: 17,
-              color: selected ? accent : LumaColors.muted,
+              color: _libraryIndex == value ? accent : LumaColors.muted,
             ),
             label: Text(label),
-            labelStyle: TextStyle(color: selected ? accent : LumaColors.ink),
+            labelStyle: TextStyle(
+              color: _libraryIndex == value ? accent : LumaColors.ink,
+            ),
             onSelected: (_) => _selectLibraryFilter(value),
-            backgroundColor: LumaColors.surface,
+            backgroundColor: LumaTokens.of(context).surface,
             selectedColor: accent.withValues(alpha: .16),
             side: BorderSide.none,
-          );
-        },
-      ),
+          ),
+      ],
     );
   }
 
@@ -14621,7 +16656,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                                                   .firstOrNull
                                                   ?.cover;
                                         return Material(
-                                          color: LumaColors.surfaceRaised,
+                                          color: LumaTokens.of(context)
+                                              .surfaceRaised,
                                           borderRadius: BorderRadius.circular(
                                             LumaRadii.playlistRow,
                                           ),
@@ -14706,13 +16742,14 @@ class _LumaHomeState extends ConsumerState<LumaHome>
     );
     if (selectedId == null || !mounted) return;
     setState(() {
+      _selectedLibraryTrackIds.clear();
       _resetLibraryScrubberState();
       _selectedPlaylistId = selectedId;
       _libraryIndex = 4;
       _clearLibraryTrackSearch();
-      _navIndex = 2;
       _message = '';
     });
+    _changeNav(_navLibrary);
     _scheduleLibraryScrubberVisibilityCheck();
   }
 
@@ -14766,13 +16803,38 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           );
         },
       ),
-      const SizedBox(height: 10),
+      const SizedBox(height: 8),
+      if (_playlists.isNotEmpty) ...[
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (final filter in _PlaylistVisibilityFilter.values) ...[
+                if (filter != _PlaylistVisibilityFilter.all)
+                  const SizedBox(width: 8),
+                ChoiceChip(
+                  label: Text(switch (filter) {
+                    _PlaylistVisibilityFilter.all => 'All',
+                    _PlaylistVisibilityFilter.publicOnly => 'Public',
+                    _PlaylistVisibilityFilter.privateOnly => 'Private',
+                  }),
+                  selected: _playlistVisibilityFilter == filter,
+                  showCheckmark: false,
+                  onSelected: (_) =>
+                      setState(() => _playlistVisibilityFilter = filter),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+      ],
       if (_playlists.isEmpty)
         Container(
           width: double.infinity,
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
-            color: LumaColors.surface,
+            color: LumaTokens.of(context).surface,
             borderRadius: BorderRadius.circular(LumaRadii.card),
           ),
           child: Row(
@@ -14795,11 +16857,29 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       else
         LayoutBuilder(
           builder: (context, constraints) {
+            final filteredPlaylists = _playlists
+                .where(
+                  (p) => switch (_playlistVisibilityFilter) {
+                    _PlaylistVisibilityFilter.all => true,
+                    _PlaylistVisibilityFilter.publicOnly => p.published,
+                    _PlaylistVisibilityFilter.privateOnly => !p.published,
+                  },
+                )
+                .toList(growable: false);
+            if (filteredPlaylists.isEmpty) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  'No playlists match this filter yet.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              );
+            }
             if (windowSizeClassFor(constraints.maxWidth).isCompact) {
               return GridView.builder(
                 shrinkWrap: true,
                 physics: const NeverScrollableScrollPhysics(),
-                itemCount: min(4, _playlists.length),
+                itemCount: min(4, filteredPlaylists.length),
                 gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                   crossAxisCount: constraints.maxWidth < 360 ? 1 : 2,
                   mainAxisExtent: 82,
@@ -14807,13 +16887,13 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   mainAxisSpacing: 8,
                 ),
                 itemBuilder: (context, index) =>
-                    _playlistShelfCard(_playlists[index]),
+                    _playlistShelfCard(filteredPlaylists[index]),
               );
             }
             return GridView.builder(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              itemCount: min(4, _playlists.length),
+              itemCount: min(4, filteredPlaylists.length),
               gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
                 maxCrossAxisExtent: 280,
                 mainAxisExtent: 82,
@@ -14821,7 +16901,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                 mainAxisSpacing: 10,
               ),
               itemBuilder: (context, index) =>
-                  _playlistShelfCard(_playlists[index]),
+                  _playlistShelfCard(filteredPlaylists[index]),
             );
           },
         ),
@@ -14882,7 +16962,9 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   Widget _playlistShelfCard(Playlist playlist) {
     final selected = _selectedPlaylistId == playlist.id;
     return Card(
-      color: selected ? LumaColors.surfaceRaised : LumaColors.surface,
+      color: selected
+          ? LumaTokens.of(context).surfaceRaised
+          : LumaTokens.of(context).surface,
       clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(LumaRadii.card),
@@ -14890,6 +16972,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       child: InkWell(
         onTap: () {
           setState(() {
+            _selectedLibraryTrackIds.clear();
             _resetLibraryScrubberState();
             _libraryIndex = 4;
             _selectedPlaylistId = playlist.id;
@@ -14902,7 +16985,38 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Row(
             children: [
-              _playlistMosaic(playlist),
+              Stack(
+                children: [
+                  _playlistMosaic(playlist),
+                  if (playlist.tracks.isNotEmpty)
+                    Positioned(
+                      right: 2,
+                      bottom: 2,
+                      child: GestureDetector(
+                        onTap: () => unawaited(
+                          _play(
+                            playlist.tracks.first,
+                            playlist.tracks,
+                            useProvidedQueue: true,
+                          ),
+                        ),
+                        child: Container(
+                          width: 22,
+                          height: 22,
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: .72),
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.play_arrow_rounded,
+                            size: 14,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
               const SizedBox(width: 9),
               Expanded(
                 child: Column(
@@ -14970,7 +17084,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       width: double.infinity,
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: LumaColors.surfaceRaised,
+        color: LumaTokens.of(context).surfaceRaised,
         borderRadius: BorderRadius.circular(8),
       ),
       child: Text(_message, style: const TextStyle(color: LumaColors.muted)),
@@ -15048,7 +17162,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
   Widget _downloadProgressBanner(
     DownloadCollectionProgress progress,
   ) => Material(
-    color: LumaColors.surfaceRaised,
+    color: LumaTokens.of(context).surfaceRaised,
     child: Padding(
       padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
       child: Column(
@@ -15216,7 +17330,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
           indicatorShape: LumaShapes.navigationIndicator,
           selectedIndex: _primaryNavigationIndex,
           onDestinationSelected: _changeNav,
-          backgroundColor: LumaColors.background,
+          backgroundColor: LumaTokens.of(context).canvas,
           indicatorColor: accent.withValues(alpha: .16),
           labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
           destinations: const [
@@ -15229,6 +17343,11 @@ class _LumaHomeState extends ConsumerState<LumaHome>
               icon: Icon(Icons.search_rounded),
               selectedIcon: Icon(Icons.search_rounded),
               label: 'Search',
+            ),
+            NavigationDestination(
+              icon: Icon(Icons.palette_outlined),
+              selectedIcon: Icon(Icons.palette_rounded),
+              label: 'Studio',
             ),
             NavigationDestination(
               icon: Icon(Icons.library_music_outlined),
@@ -15258,6 +17377,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
       onOpen: () => unawaited(_openPlayer()),
       onToggleLike: () => _toggleLike(track),
       onTogglePlayback: _togglePlayback,
+      onNext: () => _step(1),
+      onPrevious: () => _step(-1),
     );
   }
 
@@ -15281,6 +17402,7 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                   child: NowPlayingSheet(
                     playbackChanges: _playback.stateChanges,
                     positionStream: _playback.positionStream,
+                    lyricsPositionStream: _playback.lyricsPositionStream,
                     duration: () => _playback.activeDuration,
                     playing: () => _playback.isPlaying,
                     onTogglePlayback: _togglePlayback,
@@ -15332,8 +17454,8 @@ class _LumaHomeState extends ConsumerState<LumaHome>
                     lyricsError: () => _lyricsError,
                     loadLyrics: _loadLyrics,
                     retryLyrics: () => _loadLyrics(force: true),
+                    offline: () => _hasNetworkConnectivity == false,
                     seekBarStyle: () => _seekBarStyle,
-                    artworkAccent: widget.artworkAccent,
                     uiStateChanges: _playerUiChanges,
                     initialLyrics: lyrics,
                   ),
