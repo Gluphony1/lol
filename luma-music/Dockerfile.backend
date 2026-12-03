@@ -1,15 +1,21 @@
-FROM python:3.11-slim
+FROM node:20-slim AS bgutil-builder
 
-COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
-
-WORKDIR /app
-
-RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm git && rm -rf /var/lib/apt/lists/*
-
-RUN git clone --single-branch --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && git clone --single-branch --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /opt/bgutil \
     && cd /opt/bgutil/server \
     && npm ci \
-    && npx tsc
+    && npx tsc \
+    && npm prune --omit=dev \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM python:3.11-slim
+
+COPY --from=node:20-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=bgutil-builder /opt/bgutil/server/build /opt/bgutil/server/build
+COPY --from=bgutil-builder /opt/bgutil/server/node_modules /opt/bgutil/server/node_modules
+COPY --from=bgutil-builder /opt/bgutil/server/package.json /opt/bgutil/server/package.json
+
+WORKDIR /app
 
 COPY local-backend/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt "psycopg[binary]>=3.2,<4"
@@ -23,4 +29,4 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 EXPOSE 8765
 
-CMD ["sh", "-c", "node /opt/bgutil/server/build/main.js & exec python server.py"]
+CMD ["sh", "-c", "NODE_OPTIONS=--max-old-space-size=96 node /opt/bgutil/server/build/main.js & exec python server.py"]
