@@ -250,11 +250,6 @@ def ydl_options(**overrides: Any) -> dict[str, Any]:
         "noplaylist": True,
         "socket_timeout": 20,
         "retries": 2,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv_embedded", "android_vr", "web"],
-            }
-        },
     }
     cookiefile = _resolve_ytdlp_cookiefile()
     if cookiefile:
