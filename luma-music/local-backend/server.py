@@ -251,7 +251,6 @@ def ydl_options(**overrides: Any) -> dict[str, Any]:
         "noplaylist": True,
         "socket_timeout": 20,
         "retries": 2,
-        "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
     }
     cookiefile = _resolve_ytdlp_cookiefile()
