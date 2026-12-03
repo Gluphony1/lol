@@ -6584,6 +6584,7 @@ def resolve_audio(video_id: str, fallback_attempted: frozenset[str] = frozenset(
                 return cached[1]
 
         watch_url = f"https://www.youtube.com/watch?v={video_id}"
+        resolved: dict[str, Any] | None = None
         try:
             with yt_dlp.YoutubeDL(ydl_options(format="bestaudio/best")) as ydl:
                 info = ydl.extract_info(watch_url, download=False)
@@ -6613,6 +6614,37 @@ def resolve_audio(video_id: str, fallback_attempted: frozenset[str] = frozenset(
                 "contentType": selected.get("mime_type")
                 or ("audio/mp4" if selected.get("ext") == "m4a" else "audio/webm"),
             }
+        except Exception as ytdlp_err:
+            for base in (
+                "https://pipedapi.kavin.rocks",
+                "https://pipedapi.adminforge.de",
+                "https://api.piped.private.coffee",
+            ):
+                try:
+                    req = urllib.request.Request(
+                        f"{base}/streams/{urllib.parse.quote(video_id)}",
+                        headers={"User-Agent": "LumaMusic/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=8) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    streams = [
+                        s
+                        for s in (payload.get("audioStreams") or [])
+                        if isinstance(s, dict) and s.get("url")
+                    ]
+                    if streams:
+                        best = max(streams, key=lambda s: float(s.get("bitrate") or 0))
+                        resolved = {
+                            "url": best["url"],
+                            "headers": {},
+                            "contentType": best.get("mimeType") or "audio/mp4",
+                        }
+                        print(f"[luma-audio] fallback Piped ({base}) resolved {video_id}")
+                        break
+                except Exception:
+                    continue
+            if resolved is None:
+                raise ytdlp_err
         except Exception:
             resolved = resolve_search_album_audio_fallback(video_id, fallback_attempted | {video_id})
             if not resolved:
