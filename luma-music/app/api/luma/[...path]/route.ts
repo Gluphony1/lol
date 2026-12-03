@@ -4,11 +4,13 @@ import { lumaBackendOrigin, requestClientIp, requestDeviceId } from "@/app/api/_
 export const dynamic = "force-dynamic";
 
 const ALLOWED_ENDPOINTS = new Set([
+  "admin",
   "album",
   "artist",
   "artwork",
   "catalog",
   "download",
+  "entitlement",
   "google-session",
   "health",
   "listen-together",

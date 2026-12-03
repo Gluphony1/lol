@@ -17,5 +17,9 @@ export function requestDeviceId(request: NextRequest) {
 }
 
 export function lumaBackendOrigin() {
-  return (process.env.LUMA_INTERNAL_AUDIO_ORIGIN || "http://127.0.0.1:8765").replace(/\/+$/, "");
+  return (
+    process.env.LUMA_INTERNAL_AUDIO_ORIGIN ||
+    process.env.LUMA_BACKEND_ORIGIN ||
+    "http://127.0.0.1:8765"
+  ).replace(/\/+$/, "");
 }

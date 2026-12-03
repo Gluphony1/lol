@@ -216,6 +216,32 @@ def resolve_lock(video_id: str) -> threading.Lock:
         return _resolve_locks.setdefault(video_id, threading.Lock())
 
 
+_YTDLP_COOKIEFILE_CACHE: str | None = None
+
+
+def _resolve_ytdlp_cookiefile() -> str | None:
+    global _YTDLP_COOKIEFILE_CACHE
+    if _YTDLP_COOKIEFILE_CACHE is not None:
+        return _YTDLP_COOKIEFILE_CACHE or None
+    explicit = os.environ.get("YTDLP_COOKIES_FILE", "").strip()
+    if explicit and os.path.isfile(explicit):
+        _YTDLP_COOKIEFILE_CACHE = explicit
+        return explicit
+    b64_val = os.environ.get("YTDLP_COOKIES_B64", "").strip()
+    if b64_val:
+        try:
+            raw = base64.b64decode(b64_val).decode("utf-8", errors="replace")
+            path = "/tmp/luma_yt_cookies.txt"
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(raw)
+            _YTDLP_COOKIEFILE_CACHE = path
+            return path
+        except Exception as err:
+            print(f"[luma-audio] Failed to decode YTDLP_COOKIES_B64: {err}")
+    _YTDLP_COOKIEFILE_CACHE = ""
+    return None
+
+
 def ydl_options(**overrides: Any) -> dict[str, Any]:
     options: dict[str, Any] = {
         "quiet": True,
@@ -225,6 +251,9 @@ def ydl_options(**overrides: Any) -> dict[str, Any]:
         "socket_timeout": 20,
         "retries": 2,
     }
+    cookiefile = _resolve_ytdlp_cookiefile()
+    if cookiefile:
+        options["cookiefile"] = cookiefile
     options.update(overrides)
     return options
 
