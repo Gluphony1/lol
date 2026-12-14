@@ -305,21 +305,21 @@ class LumaVisualTheme extends ThemeExtension<LumaVisualTheme> {
   }
 
   double get cardRadius => switch (cornerStyle) {
-    CornerStyle.soft => 16.0,
-    CornerStyle.pill => 24.0,
+    CornerStyle.soft => 12.0,
+    CornerStyle.pill => 18.0,
     CornerStyle.crisp => 8.0,
   };
 
   double get controlRadius => switch (cornerStyle) {
-    CornerStyle.soft => 12.0,
-    CornerStyle.pill => 20.0,
+    CornerStyle.soft => 10.0,
+    CornerStyle.pill => 16.0,
     CornerStyle.crisp => 6.0,
   };
 
   double coverRadiusFor(double size) => switch (coverFrame) {
     CoverFrameStyle.sharp => 2.0,
-    CoverFrameStyle.rounded => 8.0,
-    CoverFrameStyle.squircle => (size * .24).clamp(6.0, 28.0),
+    CoverFrameStyle.rounded => (size * .085).clamp(4.0, 14.0),
+    CoverFrameStyle.squircle => (size * .22).clamp(6.0, 24.0),
     CoverFrameStyle.vinyl => size / 2,
   };
 

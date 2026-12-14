@@ -11,6 +11,7 @@ import 'package:luma_music_mobile/features/player/data/playback_start_observer.d
 import '../../../core/models/track.dart';
 import '../../../core/theme/luma_visual_theme.dart';
 import '../domain/latest_serial_executor.dart';
+import '../domain/playback_recovery_policy.dart';
 import '../domain/playback_progress_watchdog.dart';
 import '../domain/playback_source_load_guard.dart';
 
@@ -27,13 +28,25 @@ class AudioPlaybackService {
       _primaryPlayer = AudioPlayer(
         userAgent: 'LumaMusic/0.5 Android',
         useProxyForRequestHeaders: false,
+        audioLoadConfiguration: _fastLoadConfig,
         audioPipeline: AudioPipeline(androidAudioEffects: [primaryEqualizer]),
       ),
       _standbyPlayer = AudioPlayer(
         userAgent: 'LumaMusic/0.5 DJ',
         useProxyForRequestHeaders: false,
+        audioLoadConfiguration: _fastLoadConfig,
         audioPipeline: AudioPipeline(androidAudioEffects: [standbyEqualizer]),
       );
+
+  static const _fastLoadConfig = AudioLoadConfiguration(
+    androidLoadControl: AndroidLoadControl(
+      minBufferDuration: Duration(seconds: 15),
+      maxBufferDuration: Duration(seconds: 50),
+      bufferForPlaybackDuration: Duration(milliseconds: 350),
+      bufferForPlaybackAfterRebufferDuration: Duration(milliseconds: 1000),
+      backBufferDuration: Duration(seconds: 15),
+    ),
+  );
 
   static const djCrossfadeDuration = Duration(seconds: 6);
   static const quickCrossfadeDuration = Duration(milliseconds: 900);
@@ -82,7 +95,9 @@ class AudioPlaybackService {
   String _activeBaseUrl = '';
   bool _activeSourceIsFallback = false;
   bool _networkAvailable = false;
+  bool _playbackRequested = false;
   bool _recoveringStalledPlayback = false;
+  bool _loadingPrimarySource = false;
   bool Function()? _activeRequestIsCurrent;
   int _playbackIntentGeneration = 0;
   int _standbyGeneration = 0;
@@ -127,8 +142,145 @@ class AudioPlaybackService {
   double get activeSpeed =>
       _transitioning ? _incomingPlayer.speed : player.speed;
 
-  void updateNetworkAvailability(bool available) {
+  void updateNetworkAvailability(
+    bool available, {
+    bool connectionChanged = false,
+  }) {
+    final wasAvailable = _networkAvailable;
     _networkAvailable = available;
+    if (!PlaybackRecoveryPolicy.shouldResumeAfterNetworkRestore(
+      wasNetworkAvailable: wasAvailable,
+      isNetworkAvailable: available,
+      connectionChanged: connectionChanged,
+      playbackRequested: _playbackRequested,
+      hasActiveTrack: _activeTrackId != null,
+      playerPlaying: player.playing,
+      playerBuffering: player.processingState == ProcessingState.buffering,
+      trackCompleted: player.processingState == ProcessingState.completed,
+      recoveryInProgress: _recoveringStalledPlayback,
+      isLocalTrack: _activeTrack?.isLocal ?? false,
+    )) {
+      return;
+    }
+    unawaited(_resumeAfterNetworkRestore());
+  }
+
+  Future<void> _resumeAfterNetworkRestore() async {
+    final source = player;
+    final trackId = _activeTrackId;
+    final track = _activeTrack;
+    final generation = _playbackIntentGeneration;
+    if (trackId == null || track == null) return;
+    if (track.isLocal) {
+      await _reloadLocalTrackAfterNetworkRestore(
+        source: source,
+        track: track,
+        trackId: trackId,
+        generation: generation,
+        isCurrent: _activeRequestIsCurrent,
+      );
+      return;
+    }
+    // AudioPlayer.play() completes when the track is paused, stopped, or
+    // reaches its end. Waiting on that future with a short timeout makes an
+    // ordinary song look like a failed resume. Start it without awaiting its
+    // playback lifetime; the progress watchdog verifies that audio advances.
+    unawaited(
+      source.play().catchError((Object error, StackTrace stackTrace) {
+        developer.log(
+          'stage=network_restore_resume track=$trackId outcome=error',
+          name: 'luma.audio.playback',
+          error: error,
+          stackTrace: stackTrace,
+        );
+      }),
+    );
+    if (generation != _playbackIntentGeneration ||
+        !_playbackRequested ||
+        !identical(source, player) ||
+        _activeTrackId != trackId) {
+      return;
+    }
+    _progressWatchdog.reset(position: source.position);
+    _startProgressWatchdogIfNeeded();
+    _notify();
+    developer.log(
+      'stage=network_restore_resume track=$trackId outcome=attempted',
+      name: 'luma.audio.playback',
+    );
+  }
+
+  Future<void> _reloadLocalTrackAfterNetworkRestore({
+    required AudioPlayer source,
+    required Track track,
+    required String trackId,
+    required int generation,
+    required bool Function()? isCurrent,
+  }) async {
+    if (_recoveringStalledPlayback || _transitioning || isCurrent == null) {
+      return;
+    }
+    bool stillCurrent() =>
+        generation == _playbackIntentGeneration &&
+        isCurrent() &&
+        identical(source, player) &&
+        _activeTrackId == trackId;
+
+    final resumePosition = source.position;
+    _recoveringStalledPlayback = true;
+    try {
+      // Drop any decoder/network state left behind by Android's connectivity
+      // transition before opening the exact downloaded file again.
+      await source.stop().timeout(const Duration(seconds: 3));
+      if (!stillCurrent() || !_playbackRequested) return;
+      await PlaybackSourceLoadGuard.load(
+        loadSource: () => source.setAudioSource(
+          _sourceFor(track, _activeBaseUrl),
+          initialPosition: resumePosition,
+        ),
+        cancelSource: () async {
+          if (stillCurrent()) await source.stop();
+        },
+        timeout: const Duration(seconds: 10),
+      );
+      if (!stillCurrent() || !_playbackRequested) return;
+      await source.setVolume(_volume);
+      if (!stillCurrent() || !_playbackRequested) return;
+      unawaited(
+        source.play().catchError((Object error, StackTrace stackTrace) {
+          developer.log(
+            'stage=network_restore_local_resume track=$trackId outcome=error',
+            name: 'luma.audio.playback',
+            error: error,
+            stackTrace: stackTrace,
+          );
+        }),
+      );
+      _progressWatchdog.reset(position: source.position);
+      _startProgressWatchdogIfNeeded();
+      _recoveryMessages.add(
+        'Playback resumed from the downloaded copy of “${track.title}”.',
+      );
+      _notify();
+      developer.log(
+        'stage=network_restore_local_resume track=$trackId outcome=attempted '
+        'position_ms=${resumePosition.inMilliseconds}',
+        name: 'luma.audio.playback',
+      );
+    } catch (error, stackTrace) {
+      developer.log(
+        'stage=network_restore_local_resume track=$trackId outcome=failed',
+        name: 'luma.audio.playback',
+        error: error,
+        stackTrace: stackTrace,
+      );
+      if (stillCurrent() && _playbackRequested) {
+        _progressWatchdog.reset(position: source.position);
+        _startProgressWatchdogIfNeeded();
+      }
+    } finally {
+      _recoveringStalledPlayback = false;
+    }
   }
 
   Future<void> configure({required double volume}) async {
@@ -269,6 +421,7 @@ class AudioPlaybackService {
   }
 
   Future<void> pause() async {
+    _playbackRequested = false;
     if (_transitioning) {
       _pausedDuringTransition = true;
       await Future.wait([player.pause(), _incomingPlayer.pause()]);
@@ -282,6 +435,7 @@ class AudioPlaybackService {
   /// objects. The selected track and queue remain in the UI so playback can be
   /// started again when Luma is opened.
   Future<void> stop() async {
+    _playbackRequested = false;
     await _playbackStartObserver.cancel();
     _stopProgressWatchdog();
     _playbackIntentGeneration++;
@@ -312,7 +466,11 @@ class AudioPlaybackService {
   }
 
   Future<void> play() async {
-    if (!await activate()) return;
+    _playbackRequested = true;
+    if (!await activate()) {
+      _playbackRequested = false;
+      return;
+    }
     if (_transitioning) {
       _pausedDuringTransition = false;
       await Future.wait([player.play(), _incomingPlayer.play()]);
@@ -469,16 +627,22 @@ class AudioPlaybackService {
     required double volume,
     bool allowOnlineFallback = false,
     Track? offlineFallback,
-  }) => _playRequests.run(
-    (generation) => _playTrackRequest(
-      track: track,
-      baseUrl: baseUrl,
-      volume: volume,
-      allowOnlineFallback: allowOnlineFallback,
-      offlineFallback: offlineFallback,
-      isCurrent: () => _playRequests.isCurrent(generation),
-    ),
-  );
+  }) {
+    if (_loadingPrimarySource) {
+      _activeRequestIsCurrent = () => false;
+      unawaited(player.stop().catchError((_) {}));
+    }
+    return _playRequests.run(
+      (generation) => _playTrackRequest(
+        track: track,
+        baseUrl: baseUrl,
+        volume: volume,
+        allowOnlineFallback: allowOnlineFallback,
+        offlineFallback: offlineFallback,
+        isCurrent: () => _playRequests.isCurrent(generation),
+      ),
+    );
+  }
 
   Future<void> _playTrackRequest({
     required Track track,
@@ -534,6 +698,7 @@ class AudioPlaybackService {
     }
 
     var sourceIsFallback = false;
+    _loadingPrimarySource = true;
     try {
       await PlaybackSourceLoadGuard.load(
         loadSource: () => player.setAudioSource(_sourceFor(track, baseUrl)),
@@ -543,6 +708,7 @@ class AudioPlaybackService {
             : const Duration(seconds: 24),
       );
     } catch (error, stackTrace) {
+      if (!isCurrent()) return;
       developer.log(
         'stage=primary_source_load_failed source=${track.source} '
         'track=${track.id}',
@@ -575,6 +741,8 @@ class AudioPlaybackService {
             : const Duration(seconds: 10),
       );
       sourceIsFallback = true;
+    } finally {
+      _loadingPrimarySource = false;
     }
     if (!isCurrent()) return;
     _activeTrackId = track.id;
@@ -694,6 +862,7 @@ class AudioPlaybackService {
     required int playbackGeneration,
     required bool Function() isCurrent,
   }) {
+    _playbackRequested = true;
     _activeTrack = track;
     _activeTrackId = track.id;
     _activeBaseUrl = baseUrl;
@@ -711,9 +880,15 @@ class AudioPlaybackService {
     required Track? offlineFallback,
     bool allowOnlineFallback = false,
   }) {
-    if (track.isOffline &&
-        baseUrl.isNotEmpty &&
-        (_networkAvailable || allowOnlineFallback)) {
+    if (baseUrl.isNotEmpty &&
+        PlaybackRecoveryPolicy.shouldUseOnlineFallbackForOfflineTrack(
+          trackIsOffline: track.isOffline,
+          networkAvailable: _networkAvailable,
+          // Network availability is not consent to replace a selected
+          // download. Only callers that explicitly allow a source switch may
+          // stream a local track after recovery fails.
+          explicitlyAllowed: allowOnlineFallback,
+        )) {
       return (source: _onlineSourceFor(track, baseUrl), isOnline: true);
     }
     if (!track.isLocal && offlineFallback?.isOffline == true) {
@@ -745,14 +920,14 @@ class AudioPlaybackService {
         return;
       }
       if (_transitioning ||
-          !source.playing ||
+          !_playbackRequested ||
           source.processingState == ProcessingState.completed) {
         _progressWatchdog.reset(position: source.position);
         return;
       }
       final stalled = _progressWatchdog.sample(
         position: source.position,
-        isPlaying: true,
+        isPlaybackRequested: _playbackRequested,
         sampleInterval: _progressSampleInterval,
       );
       if (!stalled) return;
@@ -838,6 +1013,7 @@ class AudioPlaybackService {
       _activeTrack = null;
       _activeOfflineFallback = null;
       _activeRequestIsCurrent = null;
+      _playbackRequested = false;
       _recoveryMessages.add(
         '“${track.title}” stopped responding. Try playing it again or choose another copy.',
       );
@@ -859,6 +1035,7 @@ class AudioPlaybackService {
       _activeTrack = null;
       _activeOfflineFallback = null;
       _activeRequestIsCurrent = null;
+      _playbackRequested = false;
       _recoveryMessages.add(
         '“${track.title}” could not continue. Try the other available copy.',
       );
@@ -946,6 +1123,7 @@ class AudioPlaybackService {
   void _handlePlayerError(AudioPlayer source, PlayerException error) {
     if (!identical(source, player) ||
         _transitioning ||
+        !_playbackRequested ||
         _activeTrack == null ||
         _activeTrackId == null ||
         _activeRequestIsCurrent == null) {

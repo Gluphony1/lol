@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
@@ -76,6 +77,10 @@ final offlineDownloadQueueProvider =
 
 class OfflineDownloadQueueController
     extends Notifier<DownloadCollectionProgress?> {
+  static const _nativeChannel = MethodChannel('luma/native');
+  static bool _nativeHandlerRegistered = false;
+  static OfflineDownloadQueueController? _activeNotificationOwner;
+
   http.Client? _activeClient;
   StreamSubscription<List<ConnectivityResult>>? _connectivitySubscription;
   final Map<String, String> _activeTitles = {};
@@ -100,12 +105,33 @@ class OfflineDownloadQueueController
 
   @override
   DownloadCollectionProgress? build() {
+    _activeNotificationOwner = this;
+    if (!_nativeHandlerRegistered) {
+      _nativeHandlerRegistered = true;
+      _nativeChannel.setMethodCallHandler((call) async {
+        if (call.method == 'cancelCollectionDownload') {
+          _activeNotificationOwner?.cancel();
+        }
+      });
+    }
     _connectivitySubscription = Connectivity().onConnectivityChanged.listen((
       results,
     ) {
       if (results.isEmpty ||
           results.every((result) => result == ConnectivityResult.none)) {
-        _stopBatch(connectionLost: true);
+        // Android frequently emits a brief `none` event during Wi-Fi/cellular
+        // handoffs or screen-off transitions; wait briefly and re-check before
+        // aborting a large batch download.
+        unawaited(
+          Future<void>.delayed(const Duration(seconds: 6), () async {
+            if (_activeClient == null || _cancelRequested) return;
+            final current = await Connectivity().checkConnectivity();
+            if (current.isEmpty ||
+                current.every((result) => result == ConnectivityResult.none)) {
+              _stopBatch(connectionLost: true);
+            }
+          }),
+        );
       }
     });
     ref.onDispose(() {
@@ -421,6 +447,33 @@ class OfflineDownloadQueueController
       issues: List.unmodifiable(_issues),
       canResume: _canResume,
     );
+    _syncNativeDownloadNotification(
+      isRunning: isRunning,
+      currentTitle: firstActiveId == null ? '' : (_activeTitles[firstActiveId] ?? ''),
+    );
+  }
+
+  void _syncNativeDownloadNotification({
+    required bool isRunning,
+    required String currentTitle,
+  }) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    if (isRunning) {
+      unawaited(
+        _nativeChannel.invokeMethod<void>('updateDownloadNotification', {
+          'label': _label,
+          'completed': _completed,
+          'total': _total,
+          'title': currentTitle,
+        }).catchError((Object _) {}),
+      );
+    } else {
+      unawaited(
+        _nativeChannel
+            .invokeMethod<void>('stopDownloadNotification')
+            .catchError((Object _) {}),
+      );
+    }
   }
 
   void dismiss() => state = null;

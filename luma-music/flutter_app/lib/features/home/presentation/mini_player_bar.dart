@@ -6,7 +6,6 @@ import 'package:flutter/services.dart';
 
 import '../../../core/models/track.dart';
 import '../../../core/theme/luma_theme.dart';
-import '../../../core/theme/luma_visual_theme.dart';
 import '../../library/presentation/track_cover.dart';
 
 /// Compact playback controls shared by the phone navigation bar and wide
@@ -119,7 +118,7 @@ class _MiniPlayerBarState extends State<MiniPlayerBar> {
   Widget build(BuildContext context) => Semantics(
     button: true,
     explicitChildNodes: true,
-    label: 'Now playing: ${widget.track.title} by ${widget.track.artist}',
+    label: 'Now playing: ${widget.track.title} by ${widget.track.displayArtist}',
     hint: 'Tap or swipe up to open the player',
     child: GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -141,14 +140,114 @@ class _MiniPlayerBarState extends State<MiniPlayerBar> {
       child: _positionedCard(
         context,
         Container(
-          height: LumaLayout.miniPlayerHeight,
-          margin: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+          height: 58,
+          margin: const EdgeInsets.fromLTRB(10, 2, 10, 6),
           clipBehavior: Clip.antiAlias,
-          decoration: LumaVisualTheme.of(context)
-              .cardDecoration(LumaTokens.of(context).playbackAccent),
+          decoration: BoxDecoration(
+            color: LumaTokens.of(context).surfaceRaised,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: Colors.white.withValues(alpha: .08),
+              width: 0.6,
+            ),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x55000000),
+                blurRadius: 14,
+                offset: Offset(0, 4),
+              ),
+            ],
+          ),
           child: RepaintBoundary(
             child: Column(
               children: [
+                Expanded(
+                  child: Row(
+                    children: [
+                      const SizedBox(width: 8),
+                      SizedBox.square(
+                        dimension: 42,
+                        child: TrackCover(
+                          track: widget.track,
+                          size: 42,
+                          radius: 6,
+                          heroTag: 'cover-${widget.track.id}',
+                        ),
+                      ),
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text(
+                              widget.track.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: LumaTokens.of(context).content,
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 1),
+                            Text(
+                              widget.track.displayArtist,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: LumaTokens.of(context).contentMuted,
+                                fontSize: 12,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: widget.isPlaying ? 'Pause' : 'Play',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: widget.onTogglePlayback,
+                        icon: Icon(
+                          widget.isPlaying
+                              ? Icons.pause_rounded
+                              : Icons.play_arrow_rounded,
+                          color: LumaTokens.of(context).content,
+                          size: 28,
+                        ),
+                      ),
+                      if (widget.onNext != null)
+                        IconButton(
+                          tooltip: 'Next track',
+                          visualDensity: VisualDensity.compact,
+                          onPressed: widget.onNext,
+                          icon: Icon(
+                            Icons.skip_next_rounded,
+                            color: LumaTokens.of(context).content,
+                            size: 25,
+                          ),
+                        )
+                      else
+                        ValueListenableBuilder<Color>(
+                          valueListenable: widget.artworkAccent,
+                          builder: (context, accent, _) => IconButton(
+                            tooltip: widget.isLiked
+                                ? 'Remove from liked songs'
+                                : 'Like song',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: widget.onToggleLike,
+                            icon: Icon(
+                              widget.isLiked
+                                  ? Icons.favorite_rounded
+                                  : Icons.favorite_border_rounded,
+                              color: widget.isLiked ? accent : LumaColors.muted,
+                              size: 21,
+                            ),
+                          ),
+                        ),
+                      const SizedBox(width: 4),
+                    ],
+                  ),
+                ),
                 StreamBuilder<Duration>(
                   stream: widget.positionStream,
                   builder: (context, snapshot) {
@@ -162,88 +261,13 @@ class _MiniPlayerBarState extends State<MiniPlayerBar> {
                       builder: (context, accent, _) => LinearProgressIndicator(
                         value: progress,
                         minHeight: 2,
-                        color: accent,
-                        backgroundColor: LumaTokens.of(context).surface,
+                        color: accent.computeLuminance() < 0.2
+                            ? LumaColors.ink
+                            : accent,
+                        backgroundColor: Colors.white.withValues(alpha: .08),
                       ),
                     );
                   },
-                ),
-                Expanded(
-                  child: Row(
-                    children: [
-                      const SizedBox(width: 8),
-                      SizedBox.square(
-                        dimension: 46,
-                        child: TrackCover(
-                          track: widget.track,
-                          size: 46,
-                          heroTag: 'cover-${widget.track.id}',
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                              widget.track.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.titleMedium,
-                            ),
-                            const SizedBox(height: 3),
-                            Text(
-                              widget.track.artist,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          ],
-                        ),
-                      ),
-                      ValueListenableBuilder<Color>(
-                        valueListenable: widget.artworkAccent,
-                        builder: (context, accent, _) => IconButton(
-                          tooltip: widget.isLiked
-                              ? 'Remove from liked songs'
-                              : 'Like song',
-                          visualDensity: VisualDensity.compact,
-                          onPressed: widget.onToggleLike,
-                          icon: Icon(
-                            widget.isLiked
-                                ? Icons.favorite_rounded
-                                : Icons.favorite_border_rounded,
-                            color: widget.isLiked ? accent : LumaColors.muted,
-                            size: 21,
-                          ),
-                        ),
-                      ),
-                      ValueListenableBuilder<Color>(
-                        valueListenable: widget.artworkAccent,
-                        builder: (context, accent, _) => IconButton.filled(
-                          tooltip: widget.isPlaying ? 'Pause' : 'Play',
-                          constraints: const BoxConstraints.tightFor(
-                            width: 42,
-                            height: 42,
-                          ),
-                          padding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.compact,
-                          onPressed: widget.onTogglePlayback,
-                          style: IconButton.styleFrom(
-                            backgroundColor: accent,
-                            foregroundColor: LumaColors.onAccent(accent),
-                          ),
-                          icon: Icon(
-                            widget.isPlaying
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 7),
-                    ],
-                  ),
                 ),
               ],
             ),

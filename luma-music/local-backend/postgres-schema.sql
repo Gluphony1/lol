@@ -24,11 +24,14 @@ CREATE TABLE IF NOT EXISTS luma_google_accounts (
     email text NOT NULL,
     display_name text NOT NULL DEFAULT '',
     avatar_url text NOT NULL DEFAULT '',
-    registration_ip text NOT NULL CHECK (registration_ip <> ''),
+    registration_ip text NOT NULL DEFAULT '',
     profile_id uuid REFERENCES listening_profiles(id) ON DELETE SET NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE luma_google_accounts DROP CONSTRAINT IF EXISTS luma_google_accounts_registration_ip_check;
+ALTER TABLE luma_google_accounts ALTER COLUMN registration_ip SET DEFAULT '';
 
 CREATE INDEX IF NOT EXISTS luma_google_accounts_email_idx ON luma_google_accounts(email);
 CREATE INDEX IF NOT EXISTS luma_google_accounts_profile_idx ON luma_google_accounts(profile_id);

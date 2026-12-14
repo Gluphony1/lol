@@ -124,31 +124,30 @@ class LumaMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<Color>(
     valueListenable: accent,
-    builder: (context, color, _) => Container(
+    builder: (context, color, _) => SizedBox(
       width: size,
       height: size,
-      decoration: BoxDecoration(color: color, shape: BoxShape.circle),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.center,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
-          _bar(size * .24),
+          _bar(color, size * .34),
           const SizedBox(width: 3),
-          _bar(size * .46),
+          _bar(color, size * .66),
           const SizedBox(width: 3),
-          _bar(size * .33),
+          _bar(color, size * .48),
         ],
       ),
     ),
   );
 
-  Widget _bar(double height) => Container(
+  Widget _bar(Color color, double height) => Container(
     width: 3.5,
     height: height,
-    margin: EdgeInsets.only(bottom: size * .22),
+    margin: EdgeInsets.only(bottom: size * .16),
     decoration: BoxDecoration(
-      color: LumaColors.background,
-      borderRadius: BorderRadius.circular(4),
+      color: color,
+      borderRadius: BorderRadius.circular(3),
     ),
   );
 }
@@ -386,7 +385,10 @@ class SearchEntityCover extends StatelessWidget {
       dimension: size,
       child: circular
           ? ClipOval(child: image)
-          : ClipRRect(borderRadius: BorderRadius.circular(4), child: image),
+          : ClipRRect(
+              borderRadius: BorderRadius.circular((size * .11).clamp(4.0, 12.0)),
+              child: image,
+            ),
     );
   }
 }

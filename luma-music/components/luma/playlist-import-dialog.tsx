@@ -51,10 +51,11 @@ export function PlaylistImportDialog({ open, darkMode, onOpenChange, onSave, onI
   useEffect(() => {
     if (!open) return;
     let active = true;
-    setGoogleReady(false);
-    setGoogleLoadError("");
     void preloadGoogleSignIn().then(() => {
-      if (active) setGoogleReady(true);
+      if (active) {
+        setGoogleLoadError("");
+        setGoogleReady(true);
+      }
     }).catch((cause: unknown) => {
       if (active) setGoogleLoadError(googleSignInErrorMessage(cause));
     });

@@ -11,8 +11,10 @@ services:
       LUMA_PUBLIC_ORIGIN: ${LUMA_PUBLIC_ORIGIN:-http://localhost:8787}
       # Kept private inside Compose. The browser uses /api/luma on :8787.
       LUMA_INTERNAL_AUDIO_ORIGIN: http://backend:8765
+      # Local-only shared credential; use a generated secret in hosted environments.
+      LUMA_BACKEND_PROXY_SECRET: ${LUMA_BACKEND_PROXY_SECRET:-local-compose-only-proxy-secret-change-before-hosting}
     ports:
-      - "${LUMA_WEB_PORT:-8787}:8787"
+      - "${LUMA_BIND_ADDRESS:-127.0.0.1}:${LUMA_WEB_PORT:-8787}:8787"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/luma/health', { signal: AbortSignal.timeout(3000) }).then((response) => { if (!response.ok) process.exit(1) }).catch(() => process.exit(1))"]
       interval: 10s
@@ -31,6 +33,7 @@ services:
     image: luma-backend:local
     environment:
       LUMA_ALLOWED_ORIGINS: ${LUMA_PUBLIC_ORIGIN:-http://localhost:8787}
+      LUMA_BACKEND_PROXY_SECRET: ${LUMA_BACKEND_PROXY_SECRET:-local-compose-only-proxy-secret-change-before-hosting}
       LUMA_DATABASE_URL: postgresql://luma:${LUMA_DB_PASSWORD:-luma-local-dev}@db:5432/luma
       LUMA_DATABASE_POOL_SIZE: ${LUMA_DATABASE_POOL_SIZE:-12}
       # Owners can manage roles; admins can manage tickets and maintenance; ticket managers can only manage tickets.
@@ -63,6 +66,7 @@ services:
 
   db-admin:
     image: dpage/pgadmin4:9
+    profiles: ["admin"]
     environment:
       PGADMIN_DEFAULT_EMAIL: ${LUMA_PGADMIN_EMAIL:-luma@local.dev}
       PGADMIN_DEFAULT_PASSWORD: ${LUMA_PGADMIN_PASSWORD:-luma-local-dev}

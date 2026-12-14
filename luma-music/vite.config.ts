@@ -16,8 +16,17 @@ const managedLinux = readExecutionProfile() === "managed-linux";
 const localBindingConfig = {
   main: "vinext/server/fetch-handler",
   compatibility_flags: ["nodejs_compat"],
-  ...(process.env.LUMA_INTERNAL_AUDIO_ORIGIN
-    ? { vars: { LUMA_INTERNAL_AUDIO_ORIGIN: process.env.LUMA_INTERNAL_AUDIO_ORIGIN } }
+  ...(process.env.LUMA_INTERNAL_AUDIO_ORIGIN || process.env.LUMA_BACKEND_PROXY_SECRET
+    ? {
+        vars: {
+          ...(process.env.LUMA_INTERNAL_AUDIO_ORIGIN
+            ? { LUMA_INTERNAL_AUDIO_ORIGIN: process.env.LUMA_INTERNAL_AUDIO_ORIGIN }
+            : {}),
+          ...(process.env.LUMA_BACKEND_PROXY_SECRET
+            ? { LUMA_BACKEND_PROXY_SECRET: process.env.LUMA_BACKEND_PROXY_SECRET }
+            : {}),
+        },
+      }
     : {}),
   d1_databases: d1
     ? [

@@ -18,6 +18,11 @@ final class ManualSkipState {
     _active = request;
   }
 
+  static bool _isCatalogBacked(Track track) =>
+      track.id.isNotEmpty &&
+      track.source != 'device' &&
+      !track.id.startsWith('local:');
+
   ManualSkipRequest? takePending(
     List<Track> queue,
     String Function(Track track) trackKey,
@@ -28,9 +33,14 @@ final class ManualSkipState {
 
     // A delayed skip must apply to the current queue, not restore a stale
     // copy captured when the button was tapped.
-    final index = queue.indexWhere(
+    var index = queue.indexWhere(
       (track) => trackKey(track) == trackKey(request.track),
     );
+    if (index < 0 && _isCatalogBacked(request.track)) {
+      index = queue.indexWhere(
+        (track) => _isCatalogBacked(track) && track.id == request.track.id,
+      );
+    }
     if (index < 0) {
       finish();
       return null;

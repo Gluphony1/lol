@@ -197,7 +197,7 @@ function ProfileChoiceAvatar({ profile }: { profile: ListenerProfile }) {
   const hasPhoto = Boolean(profile.avatarDataUrl && !isProfileAvatarToken(profile.avatarDataUrl));
   return (
     <span className="luma-profile-avatar" style={{ "--profile-accent": profile.profileAccent || "#606B78" } as React.CSSProperties}>
-      {mascot ? <ProfileMascotIllustration mascotId={mascot} className="luma-profile-mascot" /> : <span aria-hidden="true">{profile.name.trim().slice(0, 2).toUpperCase() || "LU"}</span>}
+      {mascot ? <ProfileMascotIllustration mascotId={mascot} className="luma-profile-mascot" /> : (!hasPhoto || imageFailed) && <span aria-hidden="true">{profile.name.trim().slice(0, 2).toUpperCase() || "LU"}</span>}
       {hasPhoto && !imageFailed && <Image src={profile.avatarDataUrl} alt="" width={112} height={112} unoptimized onError={() => setImageFailed(true)} />}
     </span>
   );

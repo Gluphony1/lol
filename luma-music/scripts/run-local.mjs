@@ -101,6 +101,11 @@ if (!webRunning && !useDevProxy) {
   });
   const buildCode = await new Promise((resolve) => build.once("exit", resolve));
   if (buildCode !== 0) process.exit(Number(buildCode) || 1);
+  const normalizedConfig = spawnSync(process.execPath, [
+    path.join(root, "scripts", "normalize-wrangler-config.mjs"),
+  ], { cwd: root, stdio: "inherit" });
+  if (normalizedConfig.error) throw normalizedConfig.error;
+  if (normalizedConfig.status !== 0) process.exit(normalizedConfig.status ?? 1);
 }
 
 const processes = [];

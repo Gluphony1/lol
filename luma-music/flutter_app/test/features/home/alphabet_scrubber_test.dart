@@ -31,4 +31,31 @@ void main() {
     expect(index.firstIndexByLetter['M'], 2);
     expect(index.firstIndexByLetter['#'], 3);
   });
+
+  test('fast scrubber maps the rail ends to the first and last track', () {
+    expect(
+      LibraryFastScrubber.indexForPosition(
+        localY: 0,
+        railHeight: 300,
+        itemCount: 400,
+      ),
+      0,
+    );
+    expect(
+      LibraryFastScrubber.indexForPosition(
+        localY: 300,
+        railHeight: 300,
+        itemCount: 400,
+      ),
+      399,
+    );
+    expect(
+      LibraryFastScrubber.indexForPosition(
+        localY: 150,
+        railHeight: 300,
+        itemCount: 400,
+      ),
+      inInclusiveRange(195, 204),
+    );
+  });
 }

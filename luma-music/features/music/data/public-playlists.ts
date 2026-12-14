@@ -8,6 +8,12 @@ type PublicPlaylistResponse = {
   error?: string;
 };
 
+export class PublicPlaylistRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 const PUBLIC_PLAYLIST_CACHE_KEY = "luma:community-playlists:v1";
 let publicPlaylistsMemoryCache: PublicPlaylistSummary[] | null = null;
 
@@ -29,6 +35,13 @@ function cachePublicPlaylists(playlists: PublicPlaylistSummary[]) {
   try { window.localStorage.setItem(PUBLIC_PLAYLIST_CACHE_KEY, JSON.stringify(playlists)); } catch { /* The memory cache still serves this session. */ }
 }
 
+function forgetCachedPublicPlaylist(playlistId: string) {
+  const cached = getCachedPublicPlaylists();
+  if (cached?.some((playlist) => playlist.id === playlistId)) {
+    cachePublicPlaylists(cached.filter((playlist) => playlist.id !== playlistId));
+  }
+}
+
 async function requestPublicPlaylists(url: string, init?: RequestInit) {
   const controller = new AbortController();
   const parentSignal = init?.signal;
@@ -47,8 +60,9 @@ async function requestPublicPlaylists(url: string, init?: RequestInit) {
         ...(init?.headers || {}),
       },
     });
-    const payload = await response.json() as PublicPlaylistResponse;
-    if (!response.ok) throw new Error(payload.error || "Could not load community playlists.");
+    const payload = await response.json().catch(() => null) as PublicPlaylistResponse | null;
+    if (!response.ok) throw new PublicPlaylistRequestError(response.status, payload?.error || "Could not load community playlists.");
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) throw new Error("Luma returned an invalid community response.");
     return payload;
   } catch (error) {
     if (controller.signal.aborted && !parentSignal?.aborted) throw new Error("Community playlists took too long to load. Try again.");
@@ -61,23 +75,31 @@ async function requestPublicPlaylists(url: string, init?: RequestInit) {
 
 export async function fetchPublicPlaylists(signal?: AbortSignal): Promise<PublicPlaylistSummary[]> {
   const payload = await requestPublicPlaylists(localAudioApi() + "/public-playlists", { signal });
-  const playlists = Array.isArray(payload.playlists) ? payload.playlists : [];
+  if (!Array.isArray(payload.playlists)) throw new Error("Luma did not return the community playlist list.");
+  const playlists = payload.playlists;
   if (typeof window !== "undefined") cachePublicPlaylists(playlists);
   return playlists;
 }
 
 export async function fetchPublicPlaylist(playlistId: string, signal?: AbortSignal): Promise<PublicPlaylist> {
-  const payload = await requestPublicPlaylists(localAudioApi() + "/public-playlists?id=" + encodeURIComponent(playlistId), { signal });
-  if (!payload.playlist) throw new Error("This public playlist is no longer available.");
-  return payload.playlist;
+  try {
+    const payload = await requestPublicPlaylists(localAudioApi() + "/public-playlists?id=" + encodeURIComponent(playlistId), { signal });
+    if (payload.playlist?.id !== playlistId || !Array.isArray(payload.playlist.tracks)) {
+      throw new Error("Luma returned an invalid playlist.");
+    }
+    return payload.playlist;
+  } catch (error) {
+    if (!signal?.aborted && error instanceof PublicPlaylistRequestError && error.status === 404) forgetCachedPublicPlaylist(playlistId);
+    throw error;
+  }
 }
 
-export async function publishPlaylist(profileId: string, playlist: Playlist): Promise<void> {
+export async function publishPlaylist(profileId: string, playlist: Playlist, action: "publish" | "update" = "publish"): Promise<void> {
   await requestPublicPlaylists(localAudioApi() + "/public-playlists?profile=" + encodeURIComponent(profileId), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      action: "publish",
+      action,
       playlist: {
         id: playlist.id,
         name: playlist.name,

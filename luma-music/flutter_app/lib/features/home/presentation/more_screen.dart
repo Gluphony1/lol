@@ -76,11 +76,16 @@ class MoreScreen extends StatelessWidget {
                   children: [
                     Text(
                       'More',
-                      style: Theme.of(context).textTheme.headlineMedium,
+                      style: Theme.of(context).textTheme.headlineMedium
+                          ?.copyWith(
+                            fontSize: 28,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: -.4,
+                          ),
                     ),
-                    const SizedBox(height: 4),
+                    const SizedBox(height: 2),
                     Text(
-                      'Your listener, shared music, and playback preferences.',
+                      'Your listener, shared music, and playback.',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                     const SizedBox(height: 16),
@@ -197,57 +202,56 @@ class MoreScreen extends StatelessWidget {
                                   ],
                                 ),
                                 const SizedBox(height: 10),
-                                SizedBox(
-                                  width: double.infinity,
-                                  child: SegmentedButton<SeekBarStyle>(
-                                    showSelectedIcon: false,
-                                    segments: const [
-                                      ButtonSegment(
-                                        value: SeekBarStyle.wave,
-                                        label: Text('Wave'),
-                                      ),
-                                      ButtonSegment(
-                                        value: SeekBarStyle.bars,
-                                        label: Text('Bars'),
-                                      ),
-                                      ButtonSegment(
-                                        value: SeekBarStyle.line,
-                                        label: Text('Line'),
+                                Row(
+                                  children: [
+                                    for (final style in SeekBarStyle.values) ...[
+                                      if (style != SeekBarStyle.wave)
+                                        const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Material(
+                                          color: seekBarStyle == style
+                                              ? LumaColors.ink
+                                              : LumaTokens.of(context).surface,
+                                          borderRadius:
+                                              BorderRadius.circular(8),
+                                          clipBehavior: Clip.antiAlias,
+                                          child: InkWell(
+                                            onTap: () {
+                                              HapticFeedback.selectionClick();
+                                              onSeekBarStyleChanged(style);
+                                            },
+                                            borderRadius:
+                                                BorderRadius.circular(8),
+                                            child: Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    vertical: 9,
+                                                  ),
+                                              child: Center(
+                                                child: Text(
+                                                  switch (style) {
+                                                    SeekBarStyle.wave => 'Wave',
+                                                    SeekBarStyle.bars => 'Bars',
+                                                    SeekBarStyle.line => 'Line',
+                                                  },
+                                                  style: TextStyle(
+                                                    color: seekBarStyle == style
+                                                        ? Colors.black
+                                                        : LumaColors.ink,
+                                                    fontSize: 13,
+                                                    fontWeight:
+                                                        seekBarStyle == style
+                                                        ? FontWeight.w700
+                                                        : FontWeight.w500,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
                                       ),
                                     ],
-                                    selected: {seekBarStyle},
-                                    onSelectionChanged: (selection) {
-                                      if (selection.isNotEmpty) {
-                                        onSeekBarStyleChanged(selection.first);
-                                      }
-                                    },
-                                    style: ButtonStyle(
-                                      backgroundColor:
-                                          WidgetStateProperty.resolveWith((
-                                            states,
-                                          ) {
-                                            if (states.contains(
-                                              WidgetState.selected,
-                                            )) {
-                                              return accent.withValues(
-                                                alpha: .18,
-                                              );
-                                            }
-                                            return cardSurface;
-                                          }),
-                                      foregroundColor:
-                                          WidgetStateProperty.resolveWith((
-                                            states,
-                                          ) {
-                                            if (states.contains(
-                                              WidgetState.selected,
-                                            )) {
-                                              return accent;
-                                            }
-                                            return LumaColors.muted;
-                                          }),
-                                    ),
-                                  ),
+                                  ],
                                 ),
                               ],
                             ),

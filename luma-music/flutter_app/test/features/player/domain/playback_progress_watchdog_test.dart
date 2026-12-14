@@ -13,7 +13,7 @@ void main() {
       expect(
         watchdog.sample(
           position: Duration.zero,
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isFalse,
@@ -21,7 +21,7 @@ void main() {
       expect(
         watchdog.sample(
           position: Duration.zero,
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isFalse,
@@ -29,7 +29,7 @@ void main() {
       expect(
         watchdog.sample(
           position: Duration.zero,
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isFalse,
@@ -37,7 +37,7 @@ void main() {
       expect(
         watchdog.sample(
           position: Duration.zero,
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isTrue,
@@ -50,19 +50,19 @@ void main() {
       );
       watchdog.sample(
         position: Duration.zero,
-        isPlaying: true,
+        isPlaybackRequested: true,
         sampleInterval: interval,
       );
       watchdog.sample(
         position: Duration.zero,
-        isPlaying: true,
+        isPlaybackRequested: true,
         sampleInterval: interval,
       );
 
       expect(
         watchdog.sample(
           position: const Duration(seconds: 1),
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isFalse,
@@ -70,7 +70,7 @@ void main() {
       expect(
         watchdog.sample(
           position: const Duration(seconds: 1),
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isFalse,
@@ -78,7 +78,7 @@ void main() {
       expect(
         watchdog.sample(
           position: const Duration(seconds: 1),
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isTrue,
@@ -91,13 +91,13 @@ void main() {
       );
       watchdog.sample(
         position: Duration.zero,
-        isPlaying: true,
+        isPlaybackRequested: true,
         sampleInterval: interval,
       );
       expect(
         watchdog.sample(
           position: Duration.zero,
-          isPlaying: false,
+          isPlaybackRequested: false,
           sampleInterval: const Duration(minutes: 1),
         ),
         isFalse,
@@ -105,7 +105,7 @@ void main() {
       expect(
         watchdog.sample(
           position: Duration.zero,
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isFalse,
@@ -118,19 +118,19 @@ void main() {
       );
       watchdog.sample(
         position: const Duration(seconds: 10),
-        isPlaying: true,
+        isPlaybackRequested: true,
         sampleInterval: interval,
       );
       watchdog.sample(
         position: const Duration(seconds: 10),
-        isPlaying: true,
+        isPlaybackRequested: true,
         sampleInterval: interval,
       );
 
       expect(
         watchdog.sample(
           position: const Duration(seconds: 2),
-          isPlaying: true,
+          isPlaybackRequested: true,
           sampleInterval: interval,
         ),
         isFalse,

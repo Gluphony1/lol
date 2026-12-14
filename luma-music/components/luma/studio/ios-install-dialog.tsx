@@ -47,10 +47,14 @@ export function IosInstallDialog({
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    if (open) {
+    if (!open) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
       setInAppName(detectInAppBrowser());
       setCopied(false);
-    }
+    });
+    return () => { active = false; };
   }, [open]);
 
   const copyCurrentUrl = async () => {

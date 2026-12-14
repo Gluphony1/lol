@@ -78,4 +78,41 @@ void main() {
     expect(state.hasPending, isFalse);
     expect(state.active, isNull);
   });
+
+  test(
+    'resolves a pending skip when the queue entry switches between online and offline copy',
+    () {
+      final state = ManualSkipState();
+      const online = Track(
+        id: 'video-9',
+        title: 'Track 9',
+        artist: 'Artist',
+        album: 'Album',
+        cover: '',
+        source: 'online',
+        uri: '',
+        durationSeconds: 180,
+      );
+      const offline = Track(
+        id: 'video-9',
+        title: 'Track 9',
+        artist: 'Artist',
+        album: 'Album',
+        cover: '',
+        source: 'offline',
+        uri: '/downloads/video-9.mp3',
+        durationSeconds: 180,
+      );
+
+      state.schedule(online, 0);
+      final request = state.takePending(
+        [offline],
+        (track) =>
+            '${track.source}\u001f${track.id}\u001f${track.isLocal ? track.uri : ''}',
+      );
+
+      expect(request?.track, offline);
+      expect(request?.index, 0);
+    },
+  );
 }

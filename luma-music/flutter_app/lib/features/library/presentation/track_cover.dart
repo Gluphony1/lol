@@ -121,24 +121,20 @@ class _TrackCoverState extends ConsumerState<TrackCover> {
     } else if (cover.isNotEmpty) {
       final uri = Uri.tryParse(cover);
       if (uri?.scheme == 'http' || uri?.scheme == 'https') {
-        if (!widget.track.usesVideoThumbnailArtwork &&
-            !widget.track.isOffline &&
-            !widget.offlineUnavailable) {
-          candidates.addAll(_higherResolutionCandidates(uri!));
-          // YouTube video thumbnails are never album art. When the catalog
-          // only has a video frame, the resolver supplies release artwork;
-          // otherwise keep the neutral placeholder.
+        if (!widget.track.isOffline && !widget.offlineUnavailable) {
+          if (!widget.track.usesVideoThumbnailArtwork) {
+            candidates.addAll(_higherResolutionCandidates(uri!));
+          }
+          // Prefer verified release artwork from `luma-album-artwork` (added
+          // above), but fall back to the track's own remote cover URL when no
+          // catalog release cover is cached yet.
           candidates.add(NetworkImage(uri.toString()));
         }
       } else {
         try {
           final path = uri?.scheme == 'file' ? uri!.toFilePath() : cover;
           final file = File(path);
-          final isCachedVideoFrame =
-              widget.track.isOffline &&
-              widget.track.usesVideoThumbnailArtwork &&
-              cover.toLowerCase().contains('.cover.');
-          if (!isCachedVideoFrame && await file.exists()) {
+          if (await file.exists()) {
             candidates.add(FileImage(file));
           }
         } catch (_) {
@@ -181,6 +177,14 @@ class _TrackCoverState extends ConsumerState<TrackCover> {
       } catch (_) {
         // Reading embedded art is best-effort; it must not block the row.
       }
+    }
+
+    if (!widget.offlineUnavailable &&
+        widget.track.source != 'device' &&
+        RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(widget.track.id)) {
+      candidates.add(
+        NetworkImage('https://i.ytimg.com/vi/${widget.track.id}/hqdefault.jpg'),
+      );
     }
 
     return _deduplicateCandidates(candidates);
@@ -335,6 +339,9 @@ class _TrackCoverState extends ConsumerState<TrackCover> {
   void _advanceCandidate(int failedIndex, {bool timedOut = false}) {
     if (!mounted || failedIndex != _providerIndex) return;
     _loadTimeout?.cancel();
+    if (!timedOut && failedIndex < _providers.length) {
+      unawaited(_providers[failedIndex].evict());
+    }
     if (_providerIndex + 1 >= _providers.length) {
       // A timeout is not proof that the only available image is broken. Keep
       // its ImageStream alive so a slow but valid cover can still arrive.

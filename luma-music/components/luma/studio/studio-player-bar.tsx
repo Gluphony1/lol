@@ -2,20 +2,11 @@
 
 import {
   AudioLines,
-  ChevronRight,
-  Clock3,
-  Compass,
-  Disc3,
   Download,
-  FileAudio,
-  Globe,
   Heart,
-  Home,
   ListMusic,
   Maximize2,
   Mic2,
-  MoreHorizontal,
-  Music2,
   Pause,
   Play,
   Radio,
@@ -23,8 +14,6 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
-  SlidersHorizontal,
-  UserRound,
   Volume2,
 } from "lucide-react";
 import { HapticButton } from "@/components/luma/haptic-button";
@@ -39,13 +28,6 @@ import {
   type PlaybackClock,
 } from "@/components/luma/playback-clock";
 import { TrackArtwork } from "@/components/luma/track-artwork";
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
 import { Slider } from "@/components/ui/slider";
 import {
   Tooltip,
@@ -54,14 +36,13 @@ import {
 } from "@/components/ui/tooltip";
 import type { Track } from "@/features/music/domain/models";
 import type { FrequencyBandProfile } from "@/features/music/lib/visualizer";
-import type { AppView } from "@/features/music/lib/app-route";
 
 export interface StudioPlayerBarProps {
   current: Track;
   playing: boolean;
   trackLoading: boolean;
   playerRecovery: boolean;
-  playerError: boolean;
+  playerError: string;
   isLiked: boolean;
   isDownloaded: boolean;
   networkOnline: boolean;
@@ -69,6 +50,8 @@ export interface StudioPlayerBarProps {
   lyricsFocus: boolean;
   queueOpen: boolean;
   queueCount: number;
+  canStepForward: boolean;
+  nextTrackLoading: boolean;
   shuffleEnabled: boolean;
   repeatEnabled: boolean;
   djMode: boolean;
@@ -80,11 +63,6 @@ export interface StudioPlayerBarProps {
   visualizerGain: VisualizerGain;
   visualizerBands: number[];
   visualizerProfiles: FrequencyBandProfile[];
-  activeNav: AppView;
-  mobileMoreOpen: boolean;
-  darkMode: boolean;
-  isStandalonePwa: boolean;
-  isIosDevice: boolean;
   onOpenNowPlaying: () => void;
   onTogglePlayback: () => void;
   onStepTrack: (delta: number) => void;
@@ -100,9 +78,6 @@ export interface StudioPlayerBarProps {
   onVolumeChange: (val: number) => void;
   onOpenVisualizer: () => void;
   onCycleVisualizerMode: () => void;
-  onNavigate: (view: AppView) => void;
-  onMobileMoreChange: (open: boolean) => void;
-  onInstall: () => void;
 }
 
 function MobileTopProgress({
@@ -176,19 +151,6 @@ function DesktopFooterScrubber({
   );
 }
 
-const MOBILE_MORE_ITEMS: { view: AppView; label: string; icon: typeof Disc3 }[] = [
-  { view: "Studio", label: "LUMA Studio · Founder Pass", icon: SlidersHorizontal },
-  { view: "Albums", label: "Albums", icon: Disc3 },
-  { view: "Artists", label: "Artists", icon: UserRound },
-  { view: "Radio", label: "Radio", icon: Radio },
-  { view: "Playlists", label: "Playlists", icon: ListMusic },
-  { view: "Recently Played", label: "Recently Played", icon: Clock3 },
-  { view: "Downloads", label: "Downloads", icon: Download },
-  { view: "Local Files", label: "Local Files", icon: FileAudio },
-  { view: "Community playlists", label: "Community playlists", icon: Globe },
-  { view: "Profile", label: "Listening profile", icon: Compass },
-];
-
 export function StudioPlayerBar({
   current,
   playing,
@@ -202,6 +164,8 @@ export function StudioPlayerBar({
   lyricsFocus,
   queueOpen,
   queueCount,
+  canStepForward,
+  nextTrackLoading,
   shuffleEnabled,
   repeatEnabled,
   djMode,
@@ -213,11 +177,6 @@ export function StudioPlayerBar({
   visualizerGain,
   visualizerBands,
   visualizerProfiles,
-  activeNav,
-  mobileMoreOpen,
-  darkMode,
-  isStandalonePwa,
-  isIosDevice,
   onOpenNowPlaying,
   onTogglePlayback,
   onStepTrack,
@@ -233,9 +192,6 @@ export function StudioPlayerBar({
   onVolumeChange,
   onOpenVisualizer,
   onCycleVisualizerMode,
-  onNavigate,
-  onMobileMoreChange,
-  onInstall,
 }: StudioPlayerBarProps) {
   return (
     <>
@@ -273,14 +229,12 @@ export function StudioPlayerBar({
             <strong className="block truncate text-[13px] lg:text-sm font-semibold text-[var(--luma-ink)]">
               {current.title}
             </strong>
-            <span className="block truncate text-[11px] lg:text-xs text-[var(--luma-muted)]">
-              {trackLoading
+            <span role="status" title={playerError || undefined} className="block truncate text-[11px] lg:text-xs text-[var(--luma-muted)]">
+              {playerRecovery
+                ? "Recovering audio…"
+                : trackLoading
                 ? "Preparing audio…"
-                : playerRecovery
-                ? "Retrying stream…"
-                : playerError
-                ? "Stream unavailable"
-                : current.artist}
+                : playerError ? "Retry audio" : current.artist}
             </span>
           </button>
 
@@ -394,12 +348,12 @@ export function StudioPlayerBar({
 
             <HapticButton
               feedback="play"
-              aria-label={playing ? "Pause" : "Play"}
+              aria-label={playing || trackLoading || playerRecovery ? "Pause" : playerError ? "Retry audio" : "Play"}
               aria-pressed={playing}
               onClick={onTogglePlayback}
               className="flex h-9.5 w-9.5 shrink-0 items-center justify-center rounded-full bg-[var(--luma-lime)] text-[var(--luma-lime-ink)] transition-transform duration-150 hover:scale-[1.03]"
             >
-              {playing ? (
+              {playing || trackLoading || playerRecovery ? (
                 <Pause size={16} fill="currentColor" />
               ) : (
                 <Play size={16} fill="currentColor" className="translate-x-[0.5px]" />
@@ -408,9 +362,11 @@ export function StudioPlayerBar({
 
             <button
               type="button"
-              aria-label="Next track"
+              aria-label={canStepForward ? "Next track" : nextTrackLoading ? "Finding songs" : "Next track unavailable"}
+              title={canStepForward ? "Next track" : nextTrackLoading ? "Finding songs…" : "No songs coming up"}
+              disabled={!canStepForward}
               onClick={() => onStepTrack(1)}
-              className="hidden sm:flex h-8 w-8 items-center justify-center rounded-[6px] text-[var(--luma-ink)]/85 transition-colors hover:text-[var(--luma-ink)]"
+              className="hidden sm:flex h-8 w-8 items-center justify-center rounded-[6px] text-[var(--luma-ink)]/85 transition-colors hover:text-[var(--luma-ink)] disabled:cursor-not-allowed disabled:opacity-40"
             >
               <SkipForward size={16} fill="currentColor" />
             </button>
@@ -529,127 +485,6 @@ export function StudioPlayerBar({
         </div>
       </footer>
 
-      {/* Mobile Safe-Area 4-Tab Bottom Navigation */}
-      <nav
-        aria-label="Mobile navigation"
-        className="grid lg:hidden shrink-0 grid-cols-4 border-t border-[var(--luma-border)] bg-[var(--luma-sidebar)] px-1.5 pt-1"
-        style={{
-          minHeight: "calc(56px + env(safe-area-inset-bottom, 0px))",
-          paddingBottom: "max(4px, env(safe-area-inset-bottom, 0px))",
-        }}
-      >
-        {(
-          [
-            { view: "Browse" as AppView, label: "Home", icon: Home },
-            { view: "Songs" as AppView, label: "Songs", icon: Music2 },
-            { view: "Favorite Songs" as AppView, label: "Favorites", icon: Heart },
-          ] as const
-        ).map(({ view, label, icon: Icon }) => {
-          const isActive =
-            activeNav === view ||
-            (view === "Favorite Songs" && activeNav === "Library");
-          return (
-            <button
-              key={view}
-              type="button"
-              onClick={() => onNavigate(view)}
-              aria-current={isActive ? "page" : undefined}
-              className={`flex flex-col items-center justify-center gap-1 rounded-[6px] py-1 text-[11px] transition-colors ${
-                isActive
-                  ? "font-semibold text-[var(--luma-ink)]"
-                  : "font-medium text-[var(--luma-muted)]"
-              }`}
-            >
-              <Icon size={18} strokeWidth={isActive ? 2.1 : 1.75} />
-              <span>{label}</span>
-            </button>
-          );
-        })}
-
-        <button
-          type="button"
-          onClick={() => onMobileMoreChange(true)}
-          aria-haspopup="dialog"
-          aria-expanded={mobileMoreOpen}
-          className={`flex flex-col items-center justify-center gap-1 rounded-[6px] py-1 text-[11px] transition-colors ${
-            mobileMoreOpen
-              ? "font-semibold text-[var(--luma-ink)]"
-              : "font-medium text-[var(--luma-muted)]"
-          }`}
-        >
-          <MoreHorizontal size={18} />
-          <span>More</span>
-        </button>
-      </nav>
-
-      {/* Mobile More Bottom Sheet */}
-      <Sheet open={mobileMoreOpen} onOpenChange={onMobileMoreChange}>
-        <SheetContent
-          side="bottom"
-          className={`rounded-t-[8px] border-t border-[var(--luma-border)] bg-[var(--luma-surface)] text-[var(--luma-ink)] p-4 ${
-            darkMode ? "dark" : ""
-          }`}
-          style={{
-            paddingBottom: "max(16px, env(safe-area-inset-bottom, 0px))",
-          }}
-        >
-          <SheetHeader className="border-b border-[var(--luma-border)] pb-3 text-left">
-            <SheetTitle className="font-display text-base font-bold text-[var(--luma-ink)]">
-              LUMA Menu
-            </SheetTitle>
-            <SheetDescription className="text-xs text-[var(--luma-muted)]">
-              Library sections, Studio features, and app install.
-            </SheetDescription>
-          </SheetHeader>
-
-          <nav
-            aria-label="More sections"
-            className="luma-scroll mt-2 max-h-[62dvh] divide-y divide-[var(--luma-border)] overflow-y-auto"
-          >
-            {MOBILE_MORE_ITEMS.map(({ view, label, icon: Icon }) => {
-              const isActive = activeNav === view;
-              return (
-                <button
-                  key={view}
-                  type="button"
-                  onClick={() => {
-                    onNavigate(view);
-                    onMobileMoreChange(false);
-                  }}
-                  className={`flex w-full items-center justify-between gap-3 py-3 px-2 text-left text-sm transition-colors ${
-                    isActive
-                      ? "font-semibold text-[var(--luma-ink)]"
-                      : "font-medium text-[var(--luma-ink)]/90 hover:bg-[var(--luma-surface-hover)]"
-                  }`}
-                >
-                  <span className="flex items-center gap-3">
-                    <Icon size={17} className="shrink-0 text-[var(--luma-muted)]" />
-                    <span>{label}</span>
-                  </span>
-                  <ChevronRight size={15} className="shrink-0 text-[var(--luma-muted)]" />
-                </button>
-              );
-            })}
-
-            {!isStandalonePwa && (
-              <button
-                type="button"
-                onClick={() => {
-                  onMobileMoreChange(false);
-                  onInstall();
-                }}
-                className="flex w-full items-center justify-between gap-3 py-3 px-2 text-left text-sm font-semibold text-[var(--luma-ink)] hover:bg-[var(--luma-surface-hover)]"
-              >
-                <span className="flex items-center gap-3">
-                  <Download size={17} className="shrink-0 text-[var(--luma-muted)]" />
-                  <span>{isIosDevice ? "Install on iPhone" : "Install app"}</span>
-                </span>
-                <ChevronRight size={15} className="shrink-0 text-[var(--luma-muted)]" />
-              </button>
-            )}
-          </nav>
-        </SheetContent>
-      </Sheet>
     </>
   );
 }

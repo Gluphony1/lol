@@ -52,17 +52,50 @@ function mergeTracks(primary: Track[] = [], incoming: Track[] = []) {
   return [...tracks.values()];
 }
 
+export function editPlaylistTracks(playlist: Playlist, tracks: Track[], present: boolean, now: number): Playlist {
+  const membership = new Map(Object.entries(playlist.trackMembership || {}));
+  const changed = new Set(tracks.map(trackKey).filter(Boolean));
+  for (const track of tracks) {
+    const id = trackKey(track);
+    if (!id || id.length > 128 || track.localUrl) continue;
+    const previous = membership.get(id)?.updatedAt || 0;
+    membership.set(id, { present, updatedAt: Math.max(now, previous + 1) });
+  }
+  const existingIds = new Set(playlist.tracks.map(trackKey));
+  return {
+    ...playlist,
+    trackMembership: Object.fromEntries(membership),
+    tracks: present
+      ? [...playlist.tracks, ...tracks.filter((track) => !existingIds.has(trackKey(track)))]
+      : playlist.tracks.filter((track) => !changed.has(trackKey(track))),
+  };
+}
+
 function mergePlaylists(primary: Playlist[] = [], incoming: Playlist[] = []) {
   const playlists = new Map<string, Playlist>();
-  for (const playlist of primary) {
-    if (playlist?.id && Array.isArray(playlist.tracks)) playlists.set(playlist.id, { ...playlist, tracks: mergeTracks(playlist.tracks) });
-  }
-  for (const playlist of incoming) {
+  for (const playlist of [...primary, ...incoming]) {
     if (!playlist?.id || !Array.isArray(playlist.tracks)) continue;
     const existing = playlists.get(playlist.id);
-    playlists.set(playlist.id, existing
-      ? { ...playlist, ...existing, tracks: mergeTracks(existing.tracks, playlist.tracks) }
-      : { ...playlist, tracks: mergeTracks(playlist.tracks) });
+    const membership = new Map(Object.entries(existing?.trackMembership || {}));
+    for (const [id, change] of Object.entries(playlist.trackMembership || {})) {
+      if (!isValidTrackId(id) || id.length > 128 || typeof change?.present !== "boolean" || !Number.isSafeInteger(change.updatedAt) || change.updatedAt <= 0) continue;
+      const previous = membership.get(id);
+      if (!previous || change.updatedAt > previous.updatedAt || (change.updatedAt === previous.updatedAt && !change.present)) membership.set(id, change);
+    }
+    const details = existing && (existing.detailsUpdatedAt || 0) >= (playlist.detailsUpdatedAt || 0) ? existing : playlist;
+    const preferNewOrder = (playlist.orderUpdatedAt || 0) > (existing?.orderUpdatedAt || 0);
+    const tracks = preferNewOrder ? mergeTracks(playlist.tracks, existing?.tracks) : mergeTracks(existing?.tracks, playlist.tracks);
+    playlists.set(playlist.id, {
+      ...playlist,
+      ...existing,
+      name: details.name,
+      description: details.description,
+      coverUrl: details.coverUrl,
+      detailsUpdatedAt: details.detailsUpdatedAt,
+      orderUpdatedAt: preferNewOrder ? playlist.orderUpdatedAt : existing?.orderUpdatedAt,
+      trackMembership: membership.size ? Object.fromEntries(membership) : undefined,
+      tracks: tracks.filter((track) => membership.get(trackKey(track))?.present !== false),
+    });
   }
   return [...playlists.values()];
 }
@@ -155,7 +188,12 @@ function mergeLikedChanges(primary: SavedProfile["likedChanges"] = {}, incoming:
 }
 
 /** Add a device library to an existing Google library without removing either library's saved items. */
-export function mergeSavedProfiles(primary: SavedProfile, incoming: SavedProfile, options: { combinePlayCounts?: "sum" | "max"; includeIncomingPlayback?: boolean } = {}): SavedProfile {
+export function mergeSavedProfiles(primary: SavedProfile, incoming: SavedProfile, options: { combinePlayCounts?: "sum" | "max"; includeIncomingPlayback?: boolean; preferIncomingQueue?: boolean } = {}): SavedProfile {
+  const preferredQueue = options.preferIncomingQueue ? incoming : primary;
+  const fallbackQueue = options.preferIncomingQueue ? primary : incoming;
+  const queue = preferredQueue.upNext !== undefined || preferredQueue.queueManuallyCleared === true
+    ? preferredQueue : fallbackQueue;
+  const keepPlaybackSnapshot = options.preferIncomingQueue && queue === incoming;
   const playbackHistory = [...(primary.playbackHistory || []), ...(options.includeIncomingPlayback === false ? [] : incoming.playbackHistory || [])]
     .filter((track) => track && !track.localUrl)
     .slice(-50);
@@ -186,16 +224,20 @@ export function mergeSavedProfiles(primary: SavedProfile, incoming: SavedProfile
     likedTracks,
     removedLikedIds,
     likedChanges,
-    current: primary.current || incoming.current,
+    current: keepPlaybackSnapshot ? incoming.current ?? primary.current : primary.current ?? incoming.current,
     volume: primary.volume ?? incoming.volume,
     // Device snapshots overlap; summing the same snapshot on every save compounds
     // play counts until PostgreSQL rejects the profile write.
     listeningHistory: mergeListeningHistory(primary.listeningHistory, incoming.listeningHistory, recoveredCounts),
-    playbackHistory,
-    historyCursor: playbackHistory.length ? playbackHistory.length - 1 : 0,
+    playbackHistory: keepPlaybackSnapshot ? incoming.playbackHistory : playbackHistory,
+    historyCursor: keepPlaybackSnapshot ? incoming.historyCursor : playbackHistory.length ? playbackHistory.length - 1 : 0,
     playlists: mergePlaylists(primary.playlists, incoming.playlists).filter((playlist) => !removedPlaylists.has(playlist.id)),
     removedPlaylistIds,
-    upNext: mergeTracks(primary.upNext, incoming.upNext),
+    upNext: queue.upNext ?? [],
+    manualQueueVideoIds: queue.manualQueueVideoIds,
+    queueIsLikedCollection: queue.queueIsLikedCollection,
+    queueIsFixedSelection: queue.queueIsFixedSelection,
+    queueManuallyCleared: queue.queueManuallyCleared,
     profileName: primary.profileName || incoming.profileName,
     profileEmail: primary.profileEmail || incoming.profileEmail,
     profileAvatar: incoming.profileAvatar || primary.profileAvatar,

@@ -478,6 +478,8 @@ class UserReportStore:
         actor_email: str,
         database_url: str,
         ensure_database: Callable[[], None],
+        *,
+        expected_assignee: str | None = None,
     ) -> dict[str, Any] | None:
         """Assign a report to an authorized reviewer, or clear its assignment."""
         try:
@@ -485,6 +487,7 @@ class UserReportStore:
         except (ValueError, AttributeError, TypeError):
             return None
         target = str(assignee_email or "").strip().casefold()
+        expected = expected_assignee.strip().casefold() if expected_assignee is not None else None
         actor = str(actor_email or "").strip().casefold()
         if not actor:
             raise ValueError("Sign in with an authorized reviewer account.")
@@ -499,19 +502,21 @@ class UserReportStore:
                 ).fetchone()
                 if not previous:
                     return None
+                previous_owner = str(previous[3] or "").strip().casefold()
+                if expected is not None and previous_owner not in {expected, target}:
+                    raise ReportAlreadyClaimedError("The assignee changed. Review the current assignment before saving again.")
                 row = connection.execute(
                     """UPDATE luma_user_reports
                        SET claimed_by = NULLIF(%s, ''),
-                           claimed_at = CASE WHEN %s = '' THEN NULL ELSE now() END,
+                           claimed_at = CASE WHEN %s = '' THEN NULL WHEN claimed_by = %s THEN claimed_at ELSE now() END,
                            status = CASE WHEN %s <> '' AND status = 'new' THEN 'reviewing' ELSE status END,
                            updated_at = now()
                        WHERE id = %s::uuid
                        RETURNING id::text, category, title, description, page_path, submitter_profile_id::text,
                                  submitter_name, screenshot_mime, status, admin_note, created_at, updated_at,
                                  claimed_by, claimed_at, resolved_by""",
-                    (target, target, target, canonical_id),
+                    (target, target, target, target, canonical_id),
                 ).fetchone()
-                previous_owner = str(previous[3] or "").strip().casefold()
                 if row and previous_owner != target:
                     event_type = "claimed" if target else "released"
                     self._record_event(connection, canonical_id, str(previous[0] or ""), str(previous[1] or ""), event_type, str(row[8]))
@@ -524,7 +529,11 @@ class UserReportStore:
             if not item:
                 return None
             previous_owner = str(item.get("claimedBy") or "").strip().casefold()
+            if expected is not None and previous_owner not in {expected, target}:
+                raise ReportAlreadyClaimedError("The assignee changed. Review the current assignment before saving again.")
             changed = previous_owner != target
+            if not changed:
+                return public_report(item)
             item["claimedBy"] = target
             item["claimedAt"] = datetime.now(timezone.utc).isoformat() if target else ""
             if target and item.get("status") == "new":

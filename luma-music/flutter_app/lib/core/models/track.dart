@@ -31,6 +31,17 @@ class Track {
       source == 'device' || source == 'offline' || id.startsWith('local:');
   bool get isOffline => source == 'offline';
 
+  static final RegExp _topicSuffixPattern = RegExp(
+    r'\s+-\s+topic$',
+    caseSensitive: false,
+  );
+
+  /// Artist label cleaned of YouTube auto-generated `" - Topic"` channel suffixes.
+  String get displayArtist {
+    final cleaned = artist.replaceFirst(_topicSuffixPattern, '').trim();
+    return cleaned.isEmpty ? artist : cleaned;
+  }
+
   /// True when the available artwork is a video frame rather than square
   /// release art. Downloaded YouTube tracks may keep the original frame under
   /// a local `.cover.*` path, so album-art resolution must also run for those

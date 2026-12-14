@@ -124,9 +124,115 @@ class MoodGenreCarousel extends StatelessWidget {
   ];
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    height: 118,
-    child: ListView.separated(
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final isCompactPortrait = constraints.maxWidth < 600;
+      if (isCompactPortrait) {
+        const tints = <Color>[
+          Color(0xFF281924),
+          Color(0xFF1A2233),
+          Color(0xFF1D2C26),
+          Color(0xFF2F2319),
+          Color(0xFF261C34),
+          Color(0xFF1C292C),
+          Color(0xFF2E1E1E),
+          Color(0xFF1F2735),
+        ];
+        final columnCount = (genres.length / 2).ceil();
+        return SizedBox(
+          height: 118,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: columnCount,
+            separatorBuilder: (_, _) => const SizedBox(width: 8),
+            itemBuilder: (context, colIndex) {
+              final firstIndex = colIndex * 2;
+              final secondIndex = firstIndex + 1;
+              Widget moodCard(int index) {
+                final genre = genres[index];
+                final isActive = activeGenre == genre.name;
+                final art = artworkByGenre[genre.name]?.firstOrNull;
+                final tint = tints[index % tints.length];
+                return Expanded(
+                  child: Material(
+                    color: isActive ? LumaColors.ink : tint,
+                    borderRadius: BorderRadius.circular(10),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () => onSelected(genre.name),
+                      borderRadius: BorderRadius.circular(10),
+                      child: Stack(
+                        children: [
+                          if (art != null)
+                            Positioned(
+                              right: -6,
+                              bottom: -6,
+                              child: Transform.rotate(
+                                angle: .20,
+                                child: Opacity(
+                                  opacity: isActive ? .35 : .78,
+                                  child: TrackCover(
+                                    track: art,
+                                    size: 38,
+                                    radius: 5,
+                                  ),
+                                ),
+                              ),
+                            )
+                          else
+                            Positioned(
+                              right: 8,
+                              bottom: 8,
+                              child: Icon(
+                                genre.icon,
+                                size: 22,
+                                color: (isActive ? Colors.black : Colors.white)
+                                    .withValues(alpha: .20),
+                              ),
+                            ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 8, 34, 8),
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                genre.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isActive ? Colors.black : Colors.white,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }
+
+              return SizedBox(
+                width: 148,
+                child: Column(
+                  children: [
+                    moodCard(firstIndex),
+                    if (secondIndex < genres.length) ...[
+                      const SizedBox(height: 8),
+                      moodCard(secondIndex),
+                    ] else
+                      const Spacer(),
+                  ],
+                ),
+              );
+            },
+          ),
+        );
+      }
+      return SizedBox(
+        height: 118,
+        child: ListView.separated(
       scrollDirection: Axis.horizontal,
       itemCount: genres.length,
       separatorBuilder: (_, _) => const SizedBox(width: 10),
@@ -219,6 +325,8 @@ class MoodGenreCarousel extends StatelessWidget {
         );
       },
     ),
+  );
+    },
   );
 }
 

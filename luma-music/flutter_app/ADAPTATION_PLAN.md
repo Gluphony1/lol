@@ -343,3 +343,43 @@ This is a partial online audit continuation, not closure of the remaining rows.
 | Deep selection in a Liked/local source can lose its next tracks at the queue cap | **Selection window now preserves the chosen track, order, and following tracks; covered with 1,200-track tests** | On USB, choose a track past item 1,000 in a large library and verify Next/Previous and the queue display. |
 | Queue boundaries, source choice, artwork, imports, lyrics, live sync, and online player behavior | **Code changes and automated tests exist; device/live checks remain open** | Reconnect USB and test with the actual library, account, and backend. |
 | Sustained 120 FPS | **Deferred by user request** | Measure online and offline profile traces on the phone before taking up FPS optimization. |
+
+### Search fallback, connectivity recovery, and long-library navigation — 2026-12-03 (APK 0.6.100+142)
+
+- If full search fails while a typeahead request is still pending, the screen now waits no more than 900 ms for that response before showing local fallback results. A later result can still merge into the same search if the query remains current. This avoids making an already-failed full search wait for the entire suggestion timeout.
+- Connectivity changes now distinguish transport changes such as Wi-Fi to mobile data. An active downloaded/device track is re-opened from its local source at the last position after a connectivity interruption; selecting a download does not implicitly switch to streaming just because data becomes available.
+- Long library collections now expose a lazy, searchable picker that can jump directly to a matching song without requiring the A–Z scrubber. Search results preserve typeahead ranking, and Android Back can reopen the suggestion list once before leaving Search.
+- Verification: all 116 Flutter tests pass; `flutter analyze --no-pub` reports no issues; `git diff --check` passes with only Git line-ending normalization warnings. Release APK `0.6.100+142` built successfully at 114,560,424 bytes; SHA-256 `D3FEE009CFAD3F8F85D40E1DD87C5BD76EE6991DD39C63CCFC14121D4367560D`.
+- USB sees the Xiaomi device as authorized, but `adb install -r` returned `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`. The APK therefore has not been launched for physical verification. Queue transitions, real search timing, and playback recovery remain unverified on the phone; 120 FPS measurement remains deferred until online/offline runtime checks are possible.
+
+| Finding | Status | Remaining verification |
+| --- | --- | --- |
+| Full search can wait behind slow suggestions after the catalog request fails | **Fallback wait bounded to 900 ms; 5 policy tests and full suite pass** | Simulate an API search timeout on the phone and confirm local results appear while delayed suggestions can still update them. |
+| Connectivity changes can interrupt a selected local track | **Local source recovery and explicit online-switch policy implemented and covered by unit tests** | On phone, play a download, toggle Wi-Fi/mobile data during playback, and confirm audio resumes at the same position without an online stream replacing it. |
+| Finding a track in a very long collection without A–Z is cumbersome | **Lazy searchable picker added** | On phone, open Downloads/Liked/On this device, search a late item, select it, and confirm it becomes the active song. |
+| Android rejects the release APK installation | **Not resolved: device returns `INSTALL_FAILED_USER_RESTRICTED`** | Enable the phone's USB installation permission and accept Android's install prompt, then retry the same APK. |
+
+### Queue entry identity follow-up — 2026-12-03 (APK 0.6.100+143)
+
+- Queue rows now use a shared identity made from source, media ID, and local URI. The queue sheet uses that identity for row keys, selection, refill deduplication, current-index lookup, played-earlier filtering, and playlist saving. Two device files with a shared MediaStore ID therefore remain distinct through add, select, and reorder operations.
+- Added a widget regression test that adds and selects the second of two local files sharing the same ID, plus identity tests for distinct paths and stable identity.
+- Verification: all 119 Flutter tests pass; `flutter analyze --no-pub` reports no issues; `git diff --check` passes with only Git line-ending normalization warnings. Release APK `0.6.100+143` built successfully at 114,560,424 bytes; SHA-256 `A233E6AC52455028084A4D783C308DA88A02372978DF226C41B47A14C085B845`.
+- Install attempt could not start because ADB currently lists no connected devices (`no devices/emulators found`). The previous `0.6.100+142` attempt was blocked by Android with `INSTALL_FAILED_USER_RESTRICTED`; this new build has not been installed or physically tested.
+
+| Finding | Status | Remaining verification |
+| --- | --- | --- |
+| Queue-sheet identity collision for local files with the same provider ID | **Shared source+ID+URI identity now used across queue operations; widget and unit tests pass** | On the phone, add two local copies with the same media ID, select/reorder them, and confirm the right file stays active. |
+| Install and physical playback verification | **Pending: current ADB has no connected device** | Reconnect USB; enable USB installation if needed, then install `0.6.100+143` and run the queue, connectivity recovery, and search checks. |
+
+### Local queue refill and play-history identity — 2026-12-03 (APK 0.6.100+144)
+
+- Extended the source+ID+URI identity through local suggestion filtering, queue refill, manual enqueue deduplication, and active-index resolution. A second device file with the same MediaStore ID is no longer mistaken for the current or already-queued file.
+- Device-file listening history now keeps separate entries for distinct paths and preserves per-file play counts. Downloaded copies still share history identity with their online catalog song. Local played markers are namespaced and removed from online recommendation exclusions.
+- Added identity tests for same-ID device files and the online/download history relationship; retained the widget test for adding and selecting duplicate-ID local files.
+- Verification: all 122 Flutter tests pass; `flutter analyze --no-pub` reports no issues; `git diff --check` passes with Git line-ending normalization warnings only. Release APK built at 114,560,428 bytes; SHA-256 `D16390C9F3C706A5D8DBE1ED21BD90BD0EAEFD8CA8AA388E74841AC9B3843FFE`. Manifest reports package `com.lumamusic.app`, version `0.6.100+144`.
+- Rechecked ADB after the build; no authorized device is listed, so installation and physical playback checks are still pending.
+
+| Finding | Status | Remaining verification |
+| --- | --- | --- |
+| Local queue paths with the same media ID were skipped or selected inconsistently during refill/enqueue/history | **Identity handling corrected and covered by unit/widget tests** | On USB, play one local copy, add another copy with the same ID, refill, and verify it remains separately selectable and plays the right file. |
+| Install and physical playback verification | **Pending: ADB lists no authorized device** | Reconnect and authorize the phone, then install `0.6.100+144` and continue the offline/online runtime checks. |

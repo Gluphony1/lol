@@ -179,10 +179,8 @@ export function ReportCenterDialog({ open, onOpenChange, onReconnectGoogle, prof
       setGoogleSessionEmail(session?.authenticated ? session.email || "" : "");
       if (access.isAdmin) {
         router.push("/reports");
-      } else {
-        setError(session?.authenticated
-          ? `Google is signed in as ${session.email}, but this account does not have report inbox access on the server.`
-          : "Google sign-in did not create an active session in this browser. Try reconnecting from your profile.");
+      } else if (!session?.authenticated) {
+        setError("Google sign-in did not create an active session in this browser. Try reconnecting from your profile.");
       }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not reconnect Google.");

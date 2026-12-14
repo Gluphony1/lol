@@ -3,8 +3,8 @@
 import { createPlaybackClock, PlaybackTimeline } from "@/components/luma/playback-clock";
 import { useRouter } from "next/navigation";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import {
   Album,
   AudioLines,
@@ -66,6 +66,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -89,7 +90,7 @@ import {
 import { audioTrackActionUrl, localAudioApi, streamUrl } from "@/features/music/data/luma-api";
 import { fetchMatchedLyrics } from "@/features/music/data/lyrics";
 import { deleteListenerProfileRemote, fetchGoogleSession, fetchListenerProfiles, isGoogleSessionExpired, ListenerProfileRequestError, saveListenerProfileRemote } from "@/features/music/data/listener-profiles";
-import { fetchPublicPlaylists, publishPlaylist as publishPlaylistRemote, unpublishPlaylist as unpublishPlaylistRemote } from "@/features/music/data/public-playlists";
+import { fetchPublicPlaylists, PublicPlaylistRequestError, publishPlaylist as publishPlaylistRemote, unpublishPlaylist as unpublishPlaylistRemote } from "@/features/music/data/public-playlists";
 import { AlbumGrid } from "@/features/music/ui/album-grid";
 import { AlbumCard } from "@/features/music/ui/album-card";
 import { MediaLoadingSkeleton } from "@/features/music/ui/media-loading-skeleton";
@@ -101,7 +102,7 @@ import { ProfileMascotIllustration } from "@/components/luma/profile-mascot-illu
 import { PlaylistPicker } from "@/components/luma/playlist-picker";
 import { TrackArtwork } from "@/components/luma/track-artwork";
 import { syncPlaybackSpectrumPlayback } from "@/components/luma/playback-audio-spectrum";
-import { FrequencyVisualizerOverlay, MiniSpectrum, RadialVisualizerBars, VisualizerModeSelector, createVisualizerProfiles, type VisualizerGain, type VisualizerMode, VISUALIZER_MODES } from "@/components/luma/frequency-visualizer";
+import { FrequencyVisualizerOverlay, MiniSpectrum, RadialVisualizerBars, createVisualizerProfiles, type VisualizerGain, type VisualizerMode, VISUALIZER_MODES } from "@/components/luma/frequency-visualizer";
 import { getBandColor } from "@/features/music/lib/visualizer";
 import { HapticButton } from "@/components/luma/haptic-button";
 import { checkReportInboxAccess, listMyReportUpdates, listUserReports, markMyReportUpdatesRead, type UserReport, type UserReportUpdate } from "@/features/music/data/user-reports";
@@ -149,6 +150,7 @@ import {
   removeOfflineTrack,
   type OfflineEntry,
 } from "@/features/music/offline/offline-library";
+import { shouldPublishOfflineProgress } from "@/features/music/offline/offline-progress";
 import type {
   AlbumRelease,
   ApiTrack,
@@ -170,6 +172,7 @@ import {
   forkListenerProfileForDevice,
   getListenerDeviceId,
   activateListenerProfile,
+  clearActiveListenerSession,
   compressAvatarFile,
   createListenerProfile,
   hasLegacyListenerData,
@@ -180,10 +183,12 @@ import {
   saveListenerProfile,
   removeListenerProfileLocal,
   markListenerProfileSynced,
+  restoreAuthenticatedGoogleProfileIds,
   replaceListenerProfiles,
   hasActiveListenerSession,
   writeListenerIdentity,
   LISTENER_ID_KEY,
+  LISTENER_PROFILES_KEY,
   LISTENER_SESSION_KEY,
   SYNC_BRAND_ACCENT_KEY,
 } from "@/features/music/lib/listener-identity";
@@ -202,10 +207,13 @@ import {
   type TrackRowCallbacks,
 } from "@/components/luma/studio/studio-catalog-views";
 import { StudioPlayerBar } from "@/components/luma/studio/studio-player-bar";
+import { StudioMobileNavigation } from "@/components/luma/studio/studio-mobile-navigation";
 import { StudioFounderView } from "@/components/luma/studio/studio-founder-view";
 import { IosInstallDialog } from "@/components/luma/studio/ios-install-dialog";
-import { googleSignInAvailable, googleSignInErrorMessage, signInWithGoogle } from "@/features/music/lib/google-sign-in";
-import { incrementDevicePlay, mergeSavedProfiles, normalizeListeningHistory } from "@/features/music/lib/profile-merge";
+import { googleSignInAvailable, googleSignInErrorMessage, preloadGoogleSignIn, signInWithGoogle } from "@/features/music/lib/google-sign-in";
+import { editPlaylistTracks, incrementDevicePlay, mergeSavedProfiles, normalizeListeningHistory } from "@/features/music/lib/profile-merge";
+import { advancePlaybackHistory, canAdvancePlayback, collectionContinuation, orderAutoplaySuggestions, recordPlayback, resolvePlaybackQueueMode, shuffleCollectionTracks, upcomingPlayback } from "@/features/music/lib/playback-sequence";
+import { playbackRecoveryMessage } from "@/features/music/lib/playback-recovery-message";
 import { buildAppRouteUrl, parseAppRouteUrl, type AppRoute, type AppView } from "@/features/music/lib/app-route";
 import type { ImportedPlaylist } from "@/features/music/data/playlist-import";
 import { readLocalAudioFiles, saveLocalAudioFiles, type LocalAudioRecord } from "@/features/music/local-files/local-audio-library";
@@ -278,7 +286,7 @@ type RemoteSearchPayload = {
 };
 
 type SearchCategory = "all" | "songs" | "artists" | "albums";
-type AlbumReturnContext = { activeNav: string; query: string; searchCategory: SearchCategory; scrollTop: number };
+type AlbumReturnContext = { activeNav: string; query: string; searchCategory: SearchCategory; scrollTop: number; fromPlayer: boolean };
 type PlaybackReturnContext = {
   activeNav: string;
   songsCollection: "for-you" | "recent" | "liked";
@@ -292,9 +300,35 @@ type PlaybackReturnContext = {
   albumRelease: AlbumRelease | null;
   albumReturnContext: AlbumReturnContext | null;
   selectedPlaylistId: string | null;
+  communityPlaylistId: string | null;
+  communityQuery: string;
+  publicProfileId: string | null;
+  playlistAddMode: boolean;
   playlistTrackQuery: string;
   playlistTrackFilter: "all" | "liked" | "downloaded";
 };
+
+type PlaybackNavigationState = {
+  lumaPlaybackSource?: string;
+  lumaPlaybackPlayer?: string;
+  lumaPlaybackSourcePosition?: Pick<PlaybackReturnContext, "scrollTop" | "searchCategory" | "searchPage">;
+};
+
+function playbackSourceRoute(context: PlaybackReturnContext): AppRoute {
+  return {
+    view: context.selectedAlbum ? "Albums" : context.selectedArtist ? "Artists" : context.activeNav as AppView,
+    query: context.query.trim() || undefined,
+    albumId: context.selectedAlbum?.id,
+    albumTitle: context.selectedAlbum?.title,
+    albumArtist: context.selectedAlbum?.artist,
+    albumCover: context.selectedAlbum?.cover,
+    artistId: context.selectedArtistId || undefined,
+    artistName: context.selectedArtist || undefined,
+    playlistId: (context.activeNav === "Community playlists" ? context.communityPlaylistId : context.selectedPlaylistId) || undefined,
+    publicProfileId: context.activeNav === "Listener profile" ? context.publicProfileId || undefined : undefined,
+    songsCollection: context.activeNav === "Songs" ? context.songsCollection : undefined,
+  };
+}
 
 const tracks = seedTracks;
 const profileMascots = [
@@ -309,6 +343,9 @@ const profileMascots = [
 const AUTOPLAY_BATCH_SIZE = 7;
 const AUTOPLAY_SEQUENCE_LIMIT = 60;
 const DJ_MIX_CROSSFADE_SECONDS = 5;
+const PLAYBACK_START_TIMEOUT_MS = 30_000;
+const PLAYBACK_SOURCE_REFRESH_TIMEOUT_MS = 45_000;
+const TRACK_PREPARE_TIMEOUT_MS = 30_000;
 const RELEASE_VERSION = "2026.11.09";
 
 function localRecordToTrack(record: LocalAudioRecord, localUrl: string, index: number): Track {
@@ -377,6 +414,7 @@ const communityNotificationKey = (item: import("@/features/music/domain/models")
 const maintenanceNotificationKey = (notice: { enabled: boolean; updatedAt: string }) => `${notice.updatedAt}:${notice.enabled ? "active" : "complete"}`;
 const PENDING_LIBRARY_SYNC_PREFIX = "luma-pending-library-sync-v1:";
 const LIBRARY_SYNC_DEBOUNCE_MS = 750;
+const LIBRARY_SYNC_TIMEOUT_MS = 12_000;
 const librarySyncFingerprint = (profile: SavedProfile) => JSON.stringify({
   liked: profile.liked || [],
   removedLikedIds: profile.removedLikedIds || [],
@@ -397,6 +435,9 @@ const librarySyncFingerprint = (profile: SavedProfile) => JSON.stringify({
   profileAccent: profile.profileAccent || "",
   notificationsRead: profile.notificationsRead ?? false,
   upNext: profile.upNext || [],
+  manualQueueVideoIds: profile.manualQueueVideoIds || [],
+  queueIsFixedSelection: profile.queueIsFixedSelection ?? false,
+  queueManuallyCleared: profile.queueManuallyCleared ?? false,
 });
 
 export default function HomePage() {
@@ -423,6 +464,29 @@ export default function HomePage() {
   const isIosDeviceRef = useRef(false);
   const [profileReady, setProfileReady] = useState(false);
   const [profileSelectionRequired, setProfileSelectionRequired] = useState(false);
+  const [disconnectedGoogleProfiles, setDisconnectedGoogleProfiles] = useState<string[]>([]);
+  useEffect(() => {
+    let active = true;
+    try {
+      const saved = JSON.parse(localStorage.getItem("luma-disconnected-google-profiles") || "[]");
+      if (Array.isArray(saved)) {
+        const profileIds = saved.filter((id): id is string => typeof id === "string");
+        queueMicrotask(() => { if (active) setDisconnectedGoogleProfiles(profileIds); });
+      }
+    } catch { /* A damaged list must not prevent the app from starting. */ }
+    return () => { active = false; };
+  }, []);
+  const restoreGoogleProfilesForSession = (authenticatedProfiles: ReturnType<typeof readListenerProfiles>) => {
+    let disconnected: string[] = [];
+    try {
+      const saved = JSON.parse(localStorage.getItem("luma-disconnected-google-profiles") || "[]");
+      if (Array.isArray(saved)) disconnected = saved.filter((id): id is string => typeof id === "string");
+    } catch { /* Keep the current state if local storage is malformed. */ }
+    const restored = restoreAuthenticatedGoogleProfileIds(disconnected, authenticatedProfiles);
+    try { localStorage.setItem("luma-disconnected-google-profiles", JSON.stringify(restored)); } catch { /* The authenticated session still remains usable in memory. */ }
+    setDisconnectedGoogleProfiles(restored);
+    setListenerProfiles(readListenerProfiles().filter((profile) => !restored.includes(profile.id)));
+  };
   const [startupResolved, setStartupResolved] = useState(false);
   const [startupStatus, setStartupStatus] = useState("Starting…");
   const [profileOpen, setProfileOpen] = useState(false);
@@ -472,7 +536,11 @@ export default function HomePage() {
   const [publicProfileEnabled, setPublicProfileEnabled] = useState(false);
   const [googleEmail, setGoogleEmail] = useState("");
   const [googleSessionEmail, setGoogleSessionEmail] = useState("");
+  const [googleReconnectBusy, setGoogleReconnectBusy] = useState(false);
+  const googleReconnectInFlightRef = useRef(false);
+  const googleSessionRevisionRef = useRef(0);
   const [isFounder, setIsFounder] = useState(false);
+  const [entitlementResolved, setEntitlementResolved] = useState(false);
   const [googleSessionExpired, setGoogleSessionExpired] = useState(false);
   const [googleSyncNoticeRead, setGoogleSyncNoticeRead] = useState(false);
   const googleSessionExpiredToastRef = useRef(false);
@@ -828,17 +896,17 @@ export default function HomePage() {
     const savedGain = localStorage.getItem("luma:visualizer-gain");
     queueMicrotask(() => {
       if (!active) return;
-      if (savedMode === "standard" || savedMode === "spectrum" || savedMode === "radial" || savedMode === "horizon") setVisualizerMode(savedMode);
-      if (savedGain === "calm" || savedGain === "balanced" || savedGain === "overdrive") setVisualizerGain(savedGain);
+      if (savedMode === "standard" || savedMode === "spectrum") setVisualizerMode(savedMode);
+      if (savedGain === "calm" || savedGain === "balanced") setVisualizerGain(savedGain);
       setVisualizerPreferencesReady(true);
     });
     return () => { active = false; };
   }, []);
   useEffect(() => {
-    if (!visualizerPreferencesReady) return;
+    if (!visualizerPreferencesReady || !entitlementResolved) return;
     localStorage.setItem("luma:visualizer-mode", visualizerMode);
     localStorage.setItem("luma:visualizer-gain", visualizerGain);
-  }, [visualizerGain, visualizerMode, visualizerPreferencesReady]);
+  }, [entitlementResolved, visualizerGain, visualizerMode, visualizerPreferencesReady]);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [darkMode, setDarkMode] = useState(true);
   const [themeReady, setThemeReady] = useState(false);
@@ -855,10 +923,14 @@ export default function HomePage() {
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const [removedPlaylistIds, setRemovedPlaylistIds] = useState<string[]>([]);
   const [publishingPlaylistId, setPublishingPlaylistId] = useState<string | null>(null);
+  const [playlistVisibilityAction, setPlaylistVisibilityAction] = useState<{ id: string; action: "publish" | "unpublish" | "delete" } | null>(null);
+  const playlistActionInFlightRef = useRef(false);
+  const playlistActionTriggerRef = useRef<HTMLElement | null>(null);
   const [communityPlaylistNotice, setCommunityPlaylistNotice] = useState("");
   const [communityPlaylistNeedsProfileSetup, setCommunityPlaylistNeedsProfileSetup] = useState(false);
   const [communityPlaylistRefresh, setCommunityPlaylistRefresh] = useState(0);
   const [communityPlaylistId, setCommunityPlaylistId] = useState<string | null>(null);
+  const [communityQuery, setCommunityQuery] = useState("");
   const [publicProfileId, setPublicProfileId] = useState<string | null>(null);
   const publishedPlaylistSyncRef = useRef<Map<string, string>>(new Map());
   const [playlistOpen, setPlaylistOpen] = useState(false);
@@ -883,9 +955,14 @@ export default function HomePage() {
   const [lyricsFollowEnabled, setLyricsFollowEnabled] = useState(true);
   const [trackSuggestions, setTrackSuggestions] = useState<Track[]>([]);
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
+  const [suggestionsError, setSuggestionsError] = useState(false);
+  const [autoplayRefillLoading, setAutoplayRefillLoading] = useState(false);
   const [autoplayPageLoading, setAutoplayPageLoading] = useState(false);
   const [autoplayPageExhaustedFor, setAutoplayPageExhaustedFor] = useState<string | null>(null);
   const [upNext, setUpNext] = useState<Track[]>([]);
+  const [queueMode, setQueueMode] = useState<"collection" | "discovery" | "manual">("discovery");
+  const [manualQueueVideoIds, setManualQueueVideoIds] = useState<string[]>([]);
+  const [queueNotice, setQueueNotice] = useState("");
   const [draggedQueueTrack, setDraggedQueueTrack] = useState<Track | null>(null);
   const [queueDropTarget, setQueueDropTarget] = useState<{ videoId: string; position: "before" | "after" } | null>(null);
   const [autoplaySequence, setAutoplaySequence] = useState<Track[]>([]);
@@ -895,7 +972,7 @@ export default function HomePage() {
   const [djMode, setDjMode] = useState(false);
   const [djTransitioning, setDjTransitioning] = useState(false);
   const [backendReady, setBackendReady] = useState(false);
-  const [playerError, setPlayerError] = useState(false);
+  const [playerError, setPlayerError] = useState("");
   const [trackLoading, setTrackLoading] = useState(false);
   const [durationSeconds, setDurationSeconds] = useState(0);
   const [viewer, setViewer] = useState<Viewer | null>(null);
@@ -918,11 +995,13 @@ export default function HomePage() {
   const [selectedAlbum, setSelectedAlbum] = useState<SearchEntity | null>(null);
   const [albumReturnContext, setAlbumReturnContext] = useState<AlbumReturnContext | null>(null);
   const [playbackReturnContext, setPlaybackReturnContext] = useState<PlaybackReturnContext | null>(null);
+  const [scrollRestore, setScrollRestore] = useState<{ top: number; focusHeading?: boolean } | null>(null);
   const [albumRelease, setAlbumRelease] = useState<AlbumRelease | null>(null);
   const [albumLoading, setAlbumLoading] = useState(false);
   const [albumError, setAlbumError] = useState<string | null>(null);
   const [recommendations, setRecommendations] = useState<Track[]>([]);
   const [recommendationsLoading, setRecommendationsLoading] = useState(true);
+  const [recommendationsError, setRecommendationsError] = useState("");
   const [moreRecommendationsLoading, setMoreRecommendationsLoading] = useState(false);
   const [recommendationsExhausted, setRecommendationsExhausted] = useState(false);
   const [dashboardSuggestionLimit, setDashboardSuggestionLimit] = useState(8);
@@ -945,7 +1024,7 @@ export default function HomePage() {
   const [catalogSections, setCatalogSections] = useState<CatalogSection[]>([]);
   const [offlineEntries, setOfflineEntries] = useState<OfflineEntry[]>([]);
   const [offlineTransfer, setOfflineTransfer] = useState<string | null>(null);
-  const [offlineProgress, setOfflineProgress] = useState<{ completed: number; total: number; trackTitle: string; bytesLoaded: number; bytesTotal: number } | null>(null);
+  const offlineProgressGateRef = useRef({ trackId: "", lastPublishedAt: 0 });
   const [downloadingTrackIds, setDownloadingTrackIds] = useState<Set<string>>(() => new Set());
   const [offlineCollectionBusy, setOfflineCollectionBusy] = useState(false);
   const offlineDownloadLocksRef = useRef<Set<string>>(new Set());
@@ -995,9 +1074,9 @@ export default function HomePage() {
   const profileIdentitySyncInFlightRef = useRef<Promise<void> | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchResultScope, setSearchResultScope] = useState("all");
   const [searchFocused, setSearchFocused] = useState(false);
   const [searchActiveIndex, setSearchActiveIndex] = useState(-1);
-  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [playerRecovery, setPlayerRecovery] = useState(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const primaryAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -1025,6 +1104,9 @@ export default function HomePage() {
   const moodRequestIdRef = useRef(0);
   const moodCacheRef = useRef<Map<string, Track[]>>(new Map());
   const scrollAreaRef = useRef<HTMLDivElement | null>(null);
+  const viewContentRef = useRef<HTMLDivElement | null>(null);
+  const playbackOriginsRef = useRef(new Map<string, PlaybackReturnContext>());
+  const playbackBackPendingRef = useRef(false);
   const suggestionListRef = useRef<HTMLDivElement | null>(null);
   const suggestionEndRef = useRef<HTMLDivElement | null>(null);
   const artistCarouselRef = useRef<HTMLDivElement | null>(null);
@@ -1032,10 +1114,17 @@ export default function HomePage() {
   const searchShellRef = useRef<HTMLDivElement | null>(null);
   const [artistScroll, setArtistScroll] = useState({ progress: 0, canPrev: false, canNext: true });
   const currentRef = useRef<Track>(current);
-  const queueRef = useRef<Track[]>(tracks);
+  const playbackRequestRef = useRef(0);
+  const playbackWantedRef = useRef(false);
+  const queueModeRef = useRef<typeof queueMode>("discovery");
+  const manualQueueVideoIdsRef = useRef<string[]>([]);
   const availableTracksRef = useRef<Track[]>(tracks);
-  const warmedTracksRef = useRef<Set<string>>(new Set());
-  const recoveryAttemptedRef = useRef<Set<string>>(new Set());
+  const warmedTracksRef = useRef(new Map<string, number>());
+  const recoveryAttemptedRef = useRef(false);
+  const recoveryControllerRef = useRef<AbortController | null>(null);
+  const playbackDeadlineRef = useRef<number | undefined>(undefined);
+  const retryPositionRef = useRef<{ request: number; source: string; position: number } | null>(null);
+  const recoverPlaybackRef = useRef<() => void>(() => undefined);
   const sessionPlayedRef = useRef(sessionPlayedIds);
   const suggestionCacheRef = useRef<Map<string, Track[]>>(new Map());
   const recommendationRequestRef = useRef<Map<string, Promise<Track[]>>>(new Map());
@@ -1046,13 +1135,36 @@ export default function HomePage() {
   const autoplayChainVersionRef = useRef(0);
   const autoplayRefillRequestsRef = useRef<Map<string, Promise<void>>>(new Map());
   const autoplayPageLoadingRef = useRef(false);
-  const warmTrackRef = useRef<(track: Track) => void>(() => undefined);
   const refillAutoplayBufferRef = useRef<(seedTrack: Track, chainVersion: number) => void>(() => undefined);
   const playbackHistoryRef = useRef<Track[]>([tracks[0]]);
   const historyCursorRef = useRef(0);
-  const selectTrackRef = useRef<(track: Track, historyMode?: "push" | "history", autoplayContinuation?: Track[] | "keep", viewMode?: "open" | "preserve", refillAutoplay?: boolean) => void>(() => undefined);
+  const selectTrackRef = useRef<(track: Track) => void>(() => undefined);
   const togglePlaybackRef = useRef<() => void>(() => undefined);
   const playingRef = useRef(false);
+  const clearPlaybackDeadline = useCallback(() => {
+    window.clearTimeout(playbackDeadlineRef.current);
+    playbackDeadlineRef.current = undefined;
+  }, []);
+  const watchPlayback = useCallback((audio: HTMLAudioElement) => {
+    if (playbackDeadlineRef.current !== undefined) return;
+    const request = playbackRequestRef.current;
+    playbackDeadlineRef.current = window.setTimeout(() => {
+      playbackDeadlineRef.current = undefined;
+      if (playbackWantedRef.current && audioRef.current === audio && request === playbackRequestRef.current && !audio.paused && !audio.ended) {
+        recoverPlaybackRef.current();
+      }
+    }, PLAYBACK_START_TIMEOUT_MS);
+  }, []);
+  const failPlayback = useCallback((audio: HTMLAudioElement, message = "Couldn’t play this song.") => {
+    clearPlaybackDeadline();
+    playbackWantedRef.current = false;
+    audio.pause();
+    playingRef.current = false;
+    setPlaying(false);
+    setTrackLoading(false);
+    setPlayerRecovery(false);
+    setPlayerError(message);
+  }, [clearPlaybackDeadline]);
   const markTracksPlayed = useCallback((videoIds: string[]) => {
     const next = new Set(sessionPlayedRef.current);
     let changed = false;
@@ -1070,16 +1182,31 @@ export default function HomePage() {
     autoplaySequenceRef.current = unique;
     setAutoplaySequence(unique);
   }, []);
-  const commitUpNext = useCallback((items: Track[]) => {
+  const commitQueueMode = useCallback((mode: typeof queueMode) => {
+    queueModeRef.current = mode;
+    setQueueMode(mode);
+    setSuggestionsError(false);
+    if (mode !== "discovery") setAutoplayRefillLoading(false);
+  }, []);
+  const commitUpNext = useCallback((items: Track[], manualIds = manualQueueVideoIdsRef.current) => {
     const activeTrack = currentRef.current;
     const unique = uniqueRecordingTracks(items, [activeTrack])
       .filter((track) => track.videoId !== activeTrack.videoId);
+    const manualSet = new Set(manualIds);
+    const nextManualIds = unique.filter((track) => manualSet.has(track.videoId)).map((track) => track.videoId);
     upNextRef.current = unique;
+    manualQueueVideoIdsRef.current = nextManualIds;
     setUpNext(unique);
+    setManualQueueVideoIds(nextManualIds);
   }, []);
   const viewerName = profileName || viewer?.displayName || "";
   const viewerAvatar = profileAvatar;
   const googleConfigured = googleSignInAvailable();
+  useEffect(() => {
+    if (googleConfigured && (profileOpen || settingsOpen || profileSelectionRequired || googleEmail || googleSessionExpired)) {
+      void preloadGoogleSignIn().catch(() => undefined);
+    }
+  }, [googleConfigured, googleEmail, googleSessionExpired, profileOpen, profileSelectionRequired, settingsOpen]);
   const [fallbackMinutes = 0, fallbackSeconds = 0] = (typeof current.duration === "string" ? current.duration : "0:00")
     .split(":")
     .map((part) => Number(part) || 0);
@@ -1184,6 +1311,7 @@ export default function HomePage() {
     return uniqueRecordingTracks(catalogTracks.length ? catalogTracks : tracks, [current]);
   }, [activeNav, catalogSections, current, libraryTracks, likedTracks, listeningHistory, localFiles, offlineEntries, query, recommendations, remoteResults, searchResultQuery, songsCollection]);
   const searchResultsCurrent = searchResultQuery === query.trim();
+  const searchScope = searchCategory === "artists" || searchCategory === "albums" ? searchCategory : "all";
   const recentTracks = listeningHistory.length ? listeningHistory.map((item) => item.track) : tracks;
   const dashboardRecentTracks = useMemo(() => {
     const unique = new Map<string, Track>();
@@ -1287,15 +1415,59 @@ export default function HomePage() {
   };
   const cycleVisualizerMode = useCallback(() => {
     setVisualizerMode((mode) => {
-      const index = VISUALIZER_MODES.findIndex((item) => item.id === mode);
-      return VISUALIZER_MODES[(index + 1) % VISUALIZER_MODES.length].id;
+      const availableModes = VISUALIZER_MODES.filter(({ id }) => isFounder || id === "standard" || id === "spectrum");
+      const index = availableModes.findIndex((item) => item.id === mode);
+      return availableModes[(index + 1) % availableModes.length].id;
     });
-  }, []);
-  const updateBrowserRoute = useCallback((route: AppRoute, replace = false) => {
+  }, [isFounder]);
+  const selectVisualizerMode = useCallback((mode: VisualizerMode) => {
+    if (!isFounder && (mode === "radial" || mode === "horizon")) return;
+    setVisualizerMode(mode);
+  }, [isFounder]);
+  const selectVisualizerGain = useCallback((gain: VisualizerGain) => {
+    if (!isFounder && gain === "overdrive") return;
+    setVisualizerGain(gain);
+  }, [isFounder]);
+  const updateBrowserRoute = useCallback((route: AppRoute, replace = false, playbackHistory?: PlaybackNavigationState) => {
     if (typeof window === "undefined") return;
+    const url = buildAppRouteUrl(route);
+    if (!replace && !playbackHistory && url === window.location.pathname + window.location.search) return;
     const method = replace ? "replaceState" : "pushState";
-    window.history[method]({ ...window.history.state, lumaRoute: true }, "", buildAppRouteUrl(route));
+    window.history[method]({ ...window.history.state, lumaRoute: true, lumaPlaybackSource: null, lumaPlaybackPlayer: null, lumaPlaybackSourcePosition: null, ...playbackHistory }, "", url);
   }, []);
+
+  useLayoutEffect(() => {
+    const scroller = scrollAreaRef.current;
+    const content = viewContentRef.current;
+    if (!scrollRestore || !scroller || !content) return;
+    const { top } = scrollRestore;
+    const heading = scrollRestore.focusHeading ? content.querySelector<HTMLElement>("h1, h2") : null;
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+    }
+    const restore = () => {
+      scroller.scrollTop = top;
+      if (scroller.scrollTop >= top - 1) setScrollRestore(null);
+    };
+    restore();
+    if (scroller.scrollTop >= top - 1) return;
+    // Search results and playlists may finish loading after the view mounts.
+    const observer = new ResizeObserver(restore);
+    observer.observe(content);
+    const timeout = window.setTimeout(() => setScrollRestore(null), 5_000);
+    const cancel = () => setScrollRestore(null);
+    scroller.addEventListener("wheel", cancel, { once: true, passive: true });
+    scroller.addEventListener("touchstart", cancel, { once: true, passive: true });
+    scroller.addEventListener("keydown", cancel, { once: true });
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(timeout);
+      scroller.removeEventListener("wheel", cancel);
+      scroller.removeEventListener("touchstart", cancel);
+      scroller.removeEventListener("keydown", cancel);
+    };
+  }, [scrollRestore]);
   const startSearch = useCallback((term: string) => {
     if (maintenanceMode.enabled && term.trim()) {
       toast.info("Maintenance in progress", {
@@ -1305,6 +1477,7 @@ export default function HomePage() {
       return;
     }
     setAlbumReturnContext(null);
+    setScrollRestore({ top: 0 });
     setPlaybackReturnContext(null);
     setDetailOpen(false);
     setLyricsFocus(false);
@@ -1325,6 +1498,14 @@ export default function HomePage() {
     setSearching(true);
     setSearchError(null);
     setSearchPage((page) => Math.min(3, page + 1));
+  };
+  const retrySearch = () => {
+    const term = query.trim();
+    const cacheKey = `${term.toLocaleLowerCase()}|${searchPage}|${searchScope}`;
+    searchCacheRef.current.delete(cacheKey);
+    setSearchError(null);
+    setSearching(true);
+    setSearchRequestId((id) => id + 1);
   };
   const mostPlayedTracks = useMemo(
     () => [...listeningHistory].sort((a, b) => b.plays - a.plays || b.lastPlayed - a.lastPlayed).slice(0, 4),
@@ -1468,15 +1649,17 @@ export default function HomePage() {
     const queuedIds = new Set([current.videoId, ...upNext.map((track) => track.videoId)]);
     const blockedRecordings = new Set([current, ...upNext, ...playbackHistory].map(trackRecordingKey));
     const unique: Track[] = [];
-    for (const track of [...trackSuggestions, ...recommendations, ...results]) {
+    for (const track of [...trackSuggestions, ...recommendations]) {
+      if (track.localUrl) continue;
       const identity = trackRecordingKey(track);
       if (queuedIds.has(track.videoId) || sessionPlayedIds.has(track.videoId) || blockedRecordings.has(identity)) continue;
       blockedRecordings.add(identity);
       unique.push(track);
     }
     return unique.slice(0, AUTOPLAY_BATCH_SIZE);
-  }, [current, playbackHistory, recommendations, results, sessionPlayedIds, trackSuggestions, upNext]);
+  }, [current, playbackHistory, recommendations, sessionPlayedIds, trackSuggestions, upNext]);
   const autoplayTracks = useMemo(() => {
+    if (queueMode !== "discovery" || !networkOnline || maintenanceMode.enabled) return [];
     const queuedIds = new Set([current.videoId, ...upNext.map((track) => track.videoId)]);
     const blockedRecordings = new Set([current, ...upNext, ...playbackHistory].map(trackRecordingKey));
     const source = autoplaySequence.length ? autoplaySequence : freshAutoplayTracks;
@@ -1486,25 +1669,33 @@ export default function HomePage() {
       blockedRecordings.add(identity);
       return true;
     });
-    return available.slice(0, AUTOPLAY_SEQUENCE_LIMIT);
-  }, [autoplaySequence, current, freshAutoplayTracks, playbackHistory, sessionPlayedIds, upNext]);
+    return orderAutoplaySuggestions(available, shuffleEnabled, discoverySalt).slice(0, AUTOPLAY_SEQUENCE_LIMIT);
+  }, [autoplaySequence, queueMode, current, discoverySalt, freshAutoplayTracks, maintenanceMode.enabled, networkOnline, playbackHistory, sessionPlayedIds, shuffleEnabled, upNext]);
+  const pendingPlayback = useMemo(() => upcomingPlayback(current, upNext, manualQueueVideoIds, playbackHistory, historyCursor), [current, upNext, manualQueueVideoIds, playbackHistory, historyCursor]);
+  const pendingHistory = useMemo(() => new Map(pendingPlayback.flatMap(({ track, historyIndex }) => historyIndex === undefined ? [] : [[track.videoId, historyIndex] as const])), [pendingPlayback]);
+  const playableWithoutNetwork = useCallback((track: Track) => Boolean(track.localUrl || downloadedIds.has(track.videoId)), [downloadedIds]);
+  const canStartTrack = useCallback((track: Track) => (!maintenanceMode.enabled && navigator.onLine) || playableWithoutNetwork(track), [maintenanceMode.enabled, playableWithoutNetwork]);
   const djNextTrack = useMemo(() => {
     if (repeatEnabled) return null;
-    const currentRecording = trackRecordingKey(current);
-    if (upNext[0] && trackRecordingKey(upNext[0]) !== currentRecording) return upNext[0];
-    const forward = playbackHistory.slice(historyCursor + 1).find((track) => trackRecordingKey(track) !== currentRecording);
-    if (forward) return forward;
-    const available = autoplayTracks.filter((track) => !sessionPlayedIds.has(track.videoId) && trackRecordingKey(track) !== currentRecording);
-    if (available.length) {
-      const stableIndex = [...current.videoId].reduce((sum, char) => sum + char.charCodeAt(0), 0) % available.length;
-      return shuffleEnabled ? available[stableIndex] : available[0];
-    }
-    const sourceQueue = results.length ? results : tracks;
-    return sourceQueue.find((track) => !sessionPlayedIds.has(track.videoId) && trackRecordingKey(track) !== currentRecording) || null;
-  }, [autoplayTracks, current, historyCursor, playbackHistory, repeatEnabled, results, sessionPlayedIds, shuffleEnabled, upNext]);
+    const next = pendingPlayback.find(({ track }) => (networkOnline && !maintenanceMode.enabled) || playableWithoutNetwork(track));
+    return next?.track ?? autoplayTracks[0] ?? null;
+  }, [autoplayTracks, maintenanceMode.enabled, networkOnline, pendingPlayback, playableWithoutNetwork, repeatEnabled]);
   const listeningSequence = useMemo(() => {
-    return uniqueRecordingTracks([...upNext, ...autoplayTracks], [current]);
-  }, [autoplayTracks, current, upNext]);
+    return [...pendingPlayback.map(({ track }) => track), ...autoplayTracks];
+  }, [autoplayTracks, pendingPlayback]);
+  const canStepForward = canAdvancePlayback(
+    pendingPlayback.length,
+    queueMode,
+    networkOnline,
+    maintenanceMode.enabled,
+    autoplayTracks.length > 0,
+  );
+  const nextTrackLoading = pendingPlayback.length === 0
+    && queueMode === "discovery"
+    && networkOnline
+    && !maintenanceMode.enabled
+    && autoplayTracks.length === 0
+    && (suggestionsLoading || autoplayPageLoading || autoplayRefillLoading);
   const previousSessionTracks = useMemo(() => {
     const seen = new Set<string>();
     return playbackHistory
@@ -1519,8 +1710,8 @@ export default function HomePage() {
       })
       .slice(0, 6);
   }, [current, historyCursor, playbackHistory]);
-  const capturePlaybackReturnContext = useCallback(() => {
-    setPlaybackReturnContext({
+  const capturePlaybackReturnContext = useCallback((): PlaybackReturnContext => {
+    return {
       activeNav,
       songsCollection,
       query,
@@ -1533,10 +1724,47 @@ export default function HomePage() {
       albumRelease,
       albumReturnContext,
       selectedPlaylistId,
+      communityPlaylistId,
+      communityQuery,
+      publicProfileId,
+      playlistAddMode,
       playlistTrackQuery,
       playlistTrackFilter,
-    });
-  }, [activeNav, albumRelease, albumReturnContext, playlistTrackFilter, playlistTrackQuery, query, searchCategory, searchPage, selectedAlbum, selectedArtist, selectedArtistId, selectedPlaylistId, songsCollection]);
+    };
+  }, [activeNav, albumRelease, albumReturnContext, communityPlaylistId, communityQuery, playlistAddMode, playlistTrackFilter, playlistTrackQuery, publicProfileId, query, searchCategory, searchPage, selectedAlbum, selectedArtist, selectedArtistId, selectedPlaylistId, songsCollection]);
+
+  const showPlaybackView = useCallback((lyrics = false) => {
+    const playerRoute: AppRoute = { view: "Browse", screen: "player", lyrics };
+    const currentRoute = parseAppRouteUrl(window.location.search);
+    if (currentRoute.screen === "player") {
+      const sameTrack = !currentRoute.trackId || currentRoute.trackId === currentRef.current.videoId;
+      updateBrowserRoute(sameTrack ? { ...currentRoute, lyrics } : playerRoute, true, { lumaPlaybackPlayer: window.history.state?.lumaPlaybackPlayer });
+    } else {
+      const context = capturePlaybackReturnContext();
+      const originId = createUiId();
+      const origins = playbackOriginsRef.current;
+      origins.set(originId, context);
+      if (origins.size > 24) origins.delete(origins.keys().next().value!);
+      setPlaybackReturnContext(context);
+      updateBrowserRoute(playbackSourceRoute(context), true, {
+        lumaPlaybackSource: originId,
+        lumaPlaybackSourcePosition: { scrollTop: context.scrollTop, searchCategory: context.searchCategory, searchPage: context.searchPage },
+      });
+      updateBrowserRoute(playerRoute, false, { lumaPlaybackPlayer: originId });
+    }
+    setAlbumReturnContext(null);
+    setSearchFocused(false);
+    setQuery("");
+    setSelectedArtist(null);
+    setSelectedArtistId(null);
+    setSelectedAlbum(null);
+    setAlbumRelease(null);
+    setPlaylistAddMode(false);
+    setActiveNav("Browse");
+    setDetailOpen(true);
+    setLyricsFocus(lyrics);
+    setScrollRestore({ top: 0 });
+  }, [capturePlaybackReturnContext, updateBrowserRoute]);
 
   const requestTrackRecommendations = useCallback((track: Track, excludedVideoIds: string[] = []) => {
     const excluded = [...new Set([track.videoId, ...excludedVideoIds])].sort();
@@ -1550,7 +1778,9 @@ export default function HomePage() {
       seedId: track.videoId,
       exclude: excluded.join(","),
     });
-    const request = fetch(`${localAudioApi()}/recommend?${params.toString()}`)
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 12_000);
+    const request = fetch(`${localAudioApi()}/recommend?${params.toString()}`, { signal: controller.signal })
       .then(async (response) => {
         const payload = await response.json() as { tracks?: ApiTrack[]; error?: string };
         if (!response.ok) throw new Error(payload.error || "Suggestions unavailable.");
@@ -1564,6 +1794,7 @@ export default function HomePage() {
         return contextual;
       })
       .finally(() => {
+        window.clearTimeout(timeout);
         if (recommendationRequestRef.current.get(requestKey) === request) {
           recommendationRequestRef.current.delete(requestKey);
         }
@@ -1619,7 +1850,7 @@ export default function HomePage() {
   }, [findLocalSimilarTracks, maintenanceMode.enabled, networkOnline, requestTrackRecommendations]);
 
   const refillAutoplayBuffer = useCallback((seedTrack: Track, chainVersion: number) => {
-    if (!backendReady || chainVersion !== autoplayChainVersionRef.current) return;
+    if (!backendReady || maintenanceMode.enabled || queueModeRef.current !== "discovery" || !navigator.onLine || chainVersion !== autoplayChainVersionRef.current) return;
     const sequenceBeforePrune = autoplaySequenceRef.current;
     const unavailable = new Set([
       currentRef.current.videoId,
@@ -1653,6 +1884,7 @@ export default function HomePage() {
     const request = requestTrackRecommendations(seedTrack, excluded)
       .then((candidates) => {
         if (chainVersion !== autoplayChainVersionRef.current) return;
+        setSuggestionsError(false);
         const unavailableNow = new Set([
           currentRef.current.videoId,
           ...sessionPlayedRef.current,
@@ -1685,11 +1917,18 @@ export default function HomePage() {
           commitAutoplaySequence([...latest, ...additions]);
         }
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (chainVersion === autoplayChainVersionRef.current && queueModeRef.current === "discovery" && navigator.onLine) {
+          setSuggestionsError(true);
+        }
+      })
       .finally(() => {
         if (autoplayRefillRequestsRef.current.get(requestKey) === request) {
           autoplayRefillRequestsRef.current.delete(requestKey);
         }
+        const activeCurrentChain = [...autoplayRefillRequestsRef.current.keys()]
+          .some((key) => key.startsWith(`${autoplayChainVersionRef.current}:`));
+        setAutoplayRefillLoading(activeCurrentChain);
         // A fast skip can move playback while this request is in flight. Use
         // the newest track as a seed if the response did not restore the buffer.
         if (
@@ -1701,21 +1940,26 @@ export default function HomePage() {
         }
       });
     autoplayRefillRequestsRef.current.set(requestKey, request);
-  }, [backendReady, commitAutoplaySequence, requestTrackRecommendations]);
+    setSuggestionsError(false);
+    setAutoplayRefillLoading(true);
+  }, [backendReady, commitAutoplaySequence, maintenanceMode.enabled, requestTrackRecommendations]);
 
-  const loadMoreAutoplay = useCallback(async () => {
+  const loadMoreAutoplay = useCallback(async (force = false) => {
     const seedTrack = currentRef.current;
     const chainVersion = autoplayChainVersionRef.current;
     if (
       maintenanceMode.enabled
+      || queueModeRef.current !== "discovery"
+      || !navigator.onLine
       || !backendReady
       || autoplayPageLoadingRef.current
       || autoplaySequenceRef.current.length >= AUTOPLAY_SEQUENCE_LIMIT
-      || autoplayPageExhaustedFor === seedTrack.videoId
+      || (!force && autoplayPageExhaustedFor === seedTrack.videoId)
     ) return;
 
     autoplayPageLoadingRef.current = true;
     setAutoplayPageLoading(true);
+    setSuggestionsError(false);
     const excluded = [
       ...sessionPlayedRef.current,
       seedTrack.videoId,
@@ -1748,21 +1992,29 @@ export default function HomePage() {
         if (additions.length >= Math.min(AUTOPLAY_BATCH_SIZE, room)) break;
       }
       if (!additions.length) {
+        setSuggestionsError(false);
         setAutoplayPageExhaustedFor(seedTrack.videoId);
         return;
       }
+      setSuggestionsError(false);
       setAutoplayPageExhaustedFor(null);
       commitAutoplaySequence([...latest, ...additions]);
-      warmTrackRef.current(additions[0]);
-    } catch (error) {
-      if (chainVersion === autoplayChainVersionRef.current) {
-        toast.error(error instanceof Error ? error.message : "Couldn’t load more suggestions.");
+    } catch {
+      if (chainVersion === autoplayChainVersionRef.current && queueModeRef.current === "discovery") {
+        setSuggestionsError(true);
+        toast.error("Couldn’t load more suggestions. Try again.");
       }
     } finally {
       autoplayPageLoadingRef.current = false;
       setAutoplayPageLoading(false);
     }
   }, [autoplayPageExhaustedFor, backendReady, commitAutoplaySequence, maintenanceMode.enabled, requestTrackRecommendations]);
+
+  const retryAutoplaySuggestions = useCallback(() => {
+    setSuggestionsError(false);
+    setAutoplayPageExhaustedFor(null);
+    void loadMoreAutoplay(true);
+  }, [loadMoreAutoplay]);
 
   useEffect(() => {
     refillAutoplayBufferRef.current = refillAutoplayBuffer;
@@ -1951,14 +2203,27 @@ export default function HomePage() {
     return () => observer.disconnect();
   }, [autoplayPageExhaustedFor, autoplayPageLoading, autoplayTracks.length, backendReady, current.videoId, detailOpen, loadMoreAutoplay]);
 
-  const selectTrack = useCallback(async (track: Track, historyMode: "push" | "history" = "push", autoplayContinuation: Track[] | "keep" = [], viewMode: "open" | "preserve" = "open", refillAutoplay = false) => {
+  const selectTrack = useCallback(async (track: Track, historyMode: "push" | "history" | "insert" = "push", autoplayContinuation: Track[] | "keep" = [], viewMode: "open" | "preserve" = "open", refillAutoplay = false, collectionTail?: Track[], queueModeOverride?: "collection" | "discovery") => {
     if (!audioRef.current) return;
-    if (maintenanceMode.enabled && !track.localUrl && !downloadedIds.has(track.videoId)) {
-      toast.info("Maintenance in progress", {
-        description: "Please wait before starting another online track. Current playback can continue while its audio source is available.",
-        id: "luma-maintenance-action",
+    if (!canStartTrack(track)) {
+      toast.info(maintenanceMode.enabled ? "Maintenance in progress" : "This song needs a connection", {
+        description: "Choose a downloaded song or a local file to keep listening.",
+        id: "luma-track-unavailable",
       });
       return;
+    }
+    const request = ++playbackRequestRef.current;
+    playbackWantedRef.current = false;
+    setAutoplayRefillLoading(false);
+    recoveryControllerRef.current?.abort();
+    recoveryControllerRef.current = null;
+    clearPlaybackDeadline();
+    retryPositionRef.current = null;
+    recoveryAttemptedRef.current = false;
+    const resetContext = collectionTail !== undefined || (autoplayContinuation !== "keep" && !refillAutoplay);
+    if (resetContext) {
+      commitQueueMode(resolvePlaybackQueueMode(collectionTail, queueModeOverride));
+      setQueueNotice("");
     }
     progressSeekRef.current = false;
     const crossfadeRequested = djCrossfadeTrackRef.current === track.videoId;
@@ -1979,43 +2244,37 @@ export default function HomePage() {
       }
       commitAutoplaySequence(continuation);
     }
-    if (upNextRef.current.some((item) => trackRecordingKey(item) === selectedRecordingKey)) {
-      commitUpNext(upNextRef.current.filter((item) => trackRecordingKey(item) !== selectedRecordingKey));
-    }
     markTracksPlayed([track.videoId]);
-    if (historyMode === "push" && selectedRecordingKey !== trackRecordingKey(currentRef.current)) {
-      const branch = playbackHistoryRef.current.slice(0, historyCursorRef.current + 1);
-      const next = [...branch, track].slice(-50);
-      playbackHistoryRef.current = next;
-      historyCursorRef.current = next.length - 1;
-      setPlaybackHistory(next);
-      setHistoryCursor(next.length - 1);
+    if (historyMode !== "history") {
+      const next = recordPlayback(playbackHistoryRef.current, historyCursorRef.current, track, historyMode === "insert");
+      playbackHistoryRef.current = next.history;
+      historyCursorRef.current = next.cursor;
+      setPlaybackHistory(next.history);
+      setHistoryCursor(next.cursor);
     }
-    recoveryAttemptedRef.current.delete(track.videoId);
     const selectedTrack = { ...track, ...normalizeTrackAudioMetadata(track) };
     setCurrent(selectedTrack);
     currentRef.current = selectedTrack;
-    refillAutoplayBuffer(track, autoplayChainVersionRef.current);
+    if (resetContext) {
+      const manualIds = new Set(manualQueueVideoIdsRef.current);
+      const manual = upNextRef.current.filter((item) => manualIds.has(item.videoId));
+      commitUpNext([...manual, ...(collectionTail ?? [])]);
+    }
+    else if (upNextRef.current.some((item) => trackRecordingKey(item) === selectedRecordingKey)) {
+      commitUpNext(upNextRef.current);
+    }
+    if (!maintenanceMode.enabled) refillAutoplayBuffer(track, autoplayChainVersionRef.current);
     setTrackSuggestions(suggestionCacheRef.current.get(track.videoId) || []);
-    setSuggestionsLoading(true);
+    setSuggestionsLoading(false);
+    setSuggestionsError(false);
     playbackClock.setPosition(0);
     setDurationSeconds(0);
     setTrackLoading(true);
-    setPlayerError(false);
+    setPlayerError("");
     setPlayerRecovery(false);
     setLyricsFollowEnabled(true);
     if (viewMode === "open") {
-      if (!detailOpen) capturePlaybackReturnContext();
-      setLyricsFocus(false);
-      setPlaylistAddMode(false);
-      setDetailOpen(true);
-      setActiveNav("Browse");
-      setQuery("");
-      setSelectedArtist(null);
-      setSelectedArtistId(null);
-      setSelectedAlbum(null);
-      setAlbumRelease(null);
-      requestAnimationFrame(() => scrollAreaRef.current?.scrollTo({ top: 0, behavior: "smooth" }));
+      showPlaybackView();
     }
     setListeningHistory((items) => {
       const existing = items.find((item) => trackRecordingKey(item.track) === selectedRecordingKey);
@@ -2030,28 +2289,33 @@ export default function HomePage() {
       URL.revokeObjectURL(offlineObjectUrlRef.current);
       offlineObjectUrlRef.current = null;
     }
-    if (maintenanceMode.enabled && !track.localUrl) {
-      source = await offlinePlaybackUrl(track) || "";
-      if (!source) {
-        setTrackLoading(false);
-        setPlayerError(true);
+    if (!track.localUrl && (downloadedIds.has(track.videoId) || maintenanceMode.enabled || !navigator.onLine)) {
+      const previousAudio = audioRef.current;
+      previousAudio.pause();
+      previousAudio.removeAttribute("src");
+      previousAudio.load();
+      const cachedSource = await offlinePlaybackUrl(track).catch(() => null);
+      if (request !== playbackRequestRef.current) {
+        if (cachedSource) URL.revokeObjectURL(cachedSource);
         return;
       }
-      offlineObjectUrlRef.current = source;
-    } else if (!navigator.onLine && !track.localUrl) {
-      source = await offlinePlaybackUrl(track) || "";
-      if (!source) {
+      if (cachedSource) {
+        source = cachedSource;
+        offlineObjectUrlRef.current = cachedSource;
+      } else if (maintenanceMode.enabled || !navigator.onLine) {
+        setPlaying(false);
+        playingRef.current = false;
         setTrackLoading(false);
-        setPlayerError(true);
+        setPlayerError(navigator.onLine ? "Online playback is paused for maintenance." : "This song isn’t saved for offline playback.");
         return;
       }
-      offlineObjectUrlRef.current = source;
     }
     let audio = audioRef.current;
     if (!audio) return;
     const standby = standbyAudioRef.current;
     const usePreparedAudio = Boolean(
       djMode
+      && !offlineObjectUrlRef.current
       && !isIosDeviceRef.current
       && standby
       && djPreparedTrackRef.current === track.videoId
@@ -2094,50 +2358,100 @@ export default function HomePage() {
       audio.load();
     }
     audio.volume = crossfadeOutgoing ? 0 : volume / 100;
+    const requestedSource = audio.getAttribute("src");
+    playbackWantedRef.current = true;
     const playRequest = audio.play();
+    watchPlayback(audio);
     if (crossfadeOutgoing) {
       const outgoing = crossfadeOutgoing;
       void playRequest.then(() => {
-        if (audioRef.current === audio && djTransitionInProgressRef.current) {
+        if (request === playbackRequestRef.current && audioRef.current === audio && djTransitionInProgressRef.current) {
           startDjMixTransition(audio, outgoing, djCrossfadeDurationRef.current);
         }
       }).catch(() => {
+        if (request !== playbackRequestRef.current || audioRef.current !== audio || audio.getAttribute("src") !== requestedSource) return;
         finishDjMixTransition();
-        setTrackLoading(false);
-        setPlayerError(true);
+        if (audio.error) recoverPlaybackRef.current();
+        else failPlayback(audio);
       });
     } else {
-      void playRequest.catch(() => { setTrackLoading(false); setPlayerError(true); });
+      void playRequest.catch(() => {
+        if (request !== playbackRequestRef.current || audioRef.current !== audio || audio.getAttribute("src") !== requestedSource) return;
+        if (audio.error) recoverPlaybackRef.current();
+        else failPlayback(audio);
+      });
     }
-  }, [capturePlaybackReturnContext, commitAutoplaySequence, commitUpNext, detailOpen, djMode, downloadedIds, finishDjMixTransition, maintenanceMode.enabled, markTracksPlayed, playbackClock, refillAutoplayBuffer, startDjMixTransition, volume]);
+  }, [canStartTrack, clearPlaybackDeadline, commitAutoplaySequence, commitQueueMode, commitUpNext, djMode, downloadedIds, failPlayback, finishDjMixTransition, maintenanceMode.enabled, markTracksPlayed, playbackClock, refillAutoplayBuffer, showPlaybackView, startDjMixTransition, volume, watchPlayback]);
+
+  const announceQueueChange = useCallback((message: string) => {
+    setQueueNotice(message);
+    toast.info(message, { id: "luma-queue-feedback" });
+  }, []);
+
+  const toggleQueueShuffle = () => {
+    if (!shuffleEnabled && queueModeRef.current === "collection") {
+      commitUpNext(shuffleCollectionTracks(upNextRef.current, manualQueueVideoIdsRef.current));
+    }
+    setShuffleEnabled(!shuffleEnabled);
+    announceQueueChange(shuffleEnabled ? "Shuffle is off. The upcoming order is kept." : "Shuffle is on.");
+  };
 
   const playNext = useCallback((track: Track) => {
-    if (trackRecordingKey(track) === trackRecordingKey(currentRef.current)) return;
     const identity = trackRecordingKey(track);
-    commitUpNext([track, ...upNextRef.current.filter((item) => trackRecordingKey(item) !== identity)]);
-  }, [commitUpNext]);
+    if (identity === trackRecordingKey(currentRef.current)) {
+      announceQueueChange("This song is already playing.");
+      return;
+    }
+    commitUpNext([track, ...upNextRef.current.filter((item) => trackRecordingKey(item) !== identity)], [...manualQueueVideoIdsRef.current, track.videoId]);
+    announceQueueChange(`Queued to play next: ${track.title}`);
+  }, [announceQueueChange, commitUpNext]);
 
-  const addToQueue = useCallback((track: Track) => {
-    const identity = trackRecordingKey(track);
-    if (identity === trackRecordingKey(currentRef.current) || upNextRef.current.some((item) => trackRecordingKey(item) === identity)) return;
-    commitUpNext([...upNextRef.current, track]);
-  }, [commitUpNext]);
+  const addTracksToQueue = useCallback((candidates: Track[]) => {
+    const additions = uniqueRecordingTracks(candidates, [currentRef.current, ...upNextRef.current]);
+    if (!additions.length) {
+      announceQueueChange(candidates.length === 1 ? "This song is already in the playback sequence." : "No new songs to add.");
+      return;
+    }
+    commitUpNext([...upNextRef.current, ...additions], [...manualQueueVideoIdsRef.current, ...additions.map((track) => track.videoId)]);
+    announceQueueChange(additions.length === 1 ? `Added to queue: ${additions[0].title}` : `Added ${additions.length} songs to the queue.`);
+  }, [announceQueueChange, commitUpNext]);
+
+  const addToQueue = useCallback((track: Track) => addTracksToQueue([track]), [addTracksToQueue]);
+
+  function clearUpcoming() {
+    const history = playbackHistoryRef.current.slice(0, historyCursorRef.current + 1);
+    playbackHistoryRef.current = history;
+    setPlaybackHistory(history);
+    autoplayChainVersionRef.current += 1;
+    commitAutoplaySequence([]);
+    commitUpNext([], []);
+    commitQueueMode("manual");
+    if (audioRef.current?.ended) {
+      playingRef.current = false;
+      setPlaying(false);
+      setTrackLoading(false);
+    }
+    announceQueueChange("Upcoming queue cleared. Autoplay is off.");
+  }
+
+  function resumeQueueAutoplay() {
+    commitQueueMode("discovery");
+    setAutoplayPageExhaustedFor(null);
+    refillAutoplayBuffer(currentRef.current, autoplayChainVersionRef.current);
+    announceQueueChange("Autoplay is on.");
+  }
 
   const playAlbumTrack = useCallback((index: number) => {
     const albumTracks = albumRelease?.tracks || [];
     const track = albumTracks[index];
     if (!track) return;
 
-    const identity = trackRecordingKey(track);
-    commitUpNext(albumTracks.slice(index + 1).filter((item) => trackRecordingKey(item) !== identity));
-    selectTrack(track);
-  }, [albumRelease, commitUpNext, selectTrack]);
+    void selectTrack(track, "push", [], "open", false, collectionContinuation(albumTracks, index, shuffleEnabled));
+  }, [albumRelease, selectTrack, shuffleEnabled]);
 
   const playFromQueue = useCallback((track: Track) => {
-    const identity = trackRecordingKey(track);
-    commitUpNext(upNextRef.current.filter((item) => trackRecordingKey(item) !== identity));
-    selectTrack(track, "push", "keep");
-  }, [commitUpNext, selectTrack]);
+    void selectTrack(track, "insert", "keep");
+  }, [selectTrack]);
 
   const playFromAutoplay = useCallback((track: Track) => {
     const index = autoplayTracks.findIndex((item) => item.videoId === track.videoId);
@@ -2146,41 +2460,43 @@ export default function HomePage() {
   }, [autoplayTracks, selectTrack]);
 
   const playSimilarTrack = useCallback((track: Track) => {
-    selectTrack(track, "push", "keep");
+    void selectTrack(track);
   }, [selectTrack]);
 
   const removeFromQueue = useCallback((videoId: string) => {
+    const track = upNextRef.current.find((item) => item.videoId === videoId);
+    if (!track) return;
     commitUpNext(upNextRef.current.filter((item) => item.videoId !== videoId));
-  }, [commitUpNext]);
+    announceQueueChange(`Removed from queue: ${track.title}`);
+  }, [announceQueueChange, commitUpNext]);
 
   const moveInQueue = useCallback((videoId: string, direction: number) => {
     const next = [...upNextRef.current];
     const index = next.findIndex((item) => item.videoId === videoId);
     const target = index + direction;
     if (index < 0 || target < 0 || target >= next.length) return;
-    [next[index], next[target]] = [next[target], next[index]];
+    const moved = next[index];
+    [next[index], next[target]] = [next[target], moved];
     commitUpNext(next);
-  }, [commitUpNext]);
+    announceQueueChange(`Moved ${moved.title} to position ${target + 1}.`);
+  }, [announceQueueChange, commitUpNext]);
 
   const reorderSequenceDrop = useCallback((source: Track, target: Track, after: boolean) => {
-    if (source.videoId === target.videoId) return;
-    const next = [...upNextRef.current];
-    const sourceIndex = next.findIndex((item) => item.videoId === source.videoId);
-    let targetIndex = next.findIndex((item) => item.videoId === target.videoId);
-    if (targetIndex < 0) {
-      next.push(target);
-      targetIndex = next.length - 1;
-    }
-    if (sourceIndex >= 0) {
-      next.splice(sourceIndex, 1);
-      targetIndex = next.findIndex((item) => item.videoId === target.videoId);
-    }
+    const sourceKey = trackRecordingKey(source);
+    const targetKey = trackRecordingKey(target);
+    if (sourceKey === targetKey || sourceKey === trackRecordingKey(currentRef.current)) return;
+    const existing = upNextRef.current;
+    const reordered = existing.filter((item) => trackRecordingKey(item) !== sourceKey);
+    const targetIndex = reordered.findIndex((item) => trackRecordingKey(item) === targetKey);
     if (targetIndex < 0) return;
-    next.splice(targetIndex + (after ? 1 : 0), 0, source);
-    commitUpNext(next);
-  }, [commitUpNext]);
+    const position = targetIndex + (after ? 1 : 0);
+    reordered.splice(position, 0, source);
+    const wasQueued = existing.some((item) => trackRecordingKey(item) === sourceKey);
+    commitUpNext(reordered, wasQueued ? manualQueueVideoIdsRef.current : [...manualQueueVideoIdsRef.current, source.videoId]);
+    announceQueueChange(`${wasQueued ? "Moved" : "Added"} ${source.title} at position ${position + 1}.`);
+  }, [announceQueueChange, commitUpNext]);
 
-  const beginQueueDrag = (event: React.DragEvent<HTMLButtonElement>, track: Track) => {
+  const beginQueueDrag = (event: React.DragEvent<HTMLElement>, track: Track) => {
     event.dataTransfer.effectAllowed = "move";
     event.dataTransfer.setData("text/plain", track.videoId);
     setDraggedQueueTrack(track);
@@ -2213,155 +2529,220 @@ export default function HomePage() {
     setQueueDropTarget(null);
   };
 
-  const stepTrack = useCallback((direction: number): boolean => {
+  const stepTrack = useCallback((direction: number, userAction = false): boolean => {
+    const currentRecording = trackRecordingKey(currentRef.current);
+    const history = playbackHistoryRef.current;
     if (direction < 0) {
-      const currentRecording = trackRecordingKey(currentRef.current);
       let previousIndex = historyCursorRef.current - 1;
-      while (previousIndex >= 0 && trackRecordingKey(playbackHistoryRef.current[previousIndex]) === currentRecording) previousIndex -= 1;
-      const previous = playbackHistoryRef.current[previousIndex];
+      while (previousIndex >= 0 && (trackRecordingKey(history[previousIndex]) === currentRecording || !canStartTrack(history[previousIndex]))) previousIndex -= 1;
+      const previous = history[previousIndex];
       if (previous) {
         historyCursorRef.current = previousIndex;
         setHistoryCursor(previousIndex);
         selectTrack(previous, "history", "keep", "preserve");
       }
+      if (!previous && userAction) announceQueueChange("No previous song available.");
       return Boolean(previous);
     }
-    const currentRecording = trackRecordingKey(currentRef.current);
-    const djNext = djMode ? djNextTrackRef.current : null;
-    if (djNext && trackRecordingKey(djNext) !== currentRecording) {
-      const djNextRecording = trackRecordingKey(djNext);
-      if (upNextRef.current[0] && trackRecordingKey(upNextRef.current[0]) === djNextRecording) {
-        commitUpNext(upNextRef.current.slice(1).filter((track) => trackRecordingKey(track) !== djNextRecording));
-        selectTrack(djNext, "push", "keep", "preserve");
-        return true;
+    const pending = upcomingPlayback(currentRef.current, upNextRef.current, manualQueueVideoIdsRef.current, history, historyCursorRef.current);
+    const nextPosition = pending.findIndex(({ track }) => canStartTrack(track));
+    const nextItem = pending[nextPosition];
+    if (nextItem) {
+      if (nextItem.historyIndex !== undefined) {
+        const skippedHistory = pending.slice(0, nextPosition).some(({ historyIndex }) => historyIndex !== undefined);
+        const next = advancePlaybackHistory(history, historyCursorRef.current, nextItem.historyIndex, skippedHistory);
+        if (next.history !== history) {
+          playbackHistoryRef.current = next.history;
+          setPlaybackHistory(next.history);
+        }
+        historyCursorRef.current = next.cursor;
+        setHistoryCursor(next.cursor);
       }
-      const djForwardIndex = playbackHistoryRef.current.findIndex((track, index) => index > historyCursorRef.current && trackRecordingKey(track) === djNextRecording);
-      if (djForwardIndex >= 0) {
-        historyCursorRef.current = djForwardIndex;
-        setHistoryCursor(djForwardIndex);
-        selectTrack(djNext, "history", "keep", "preserve");
-        return true;
-      }
-      if (autoplayTracks.some((track) => trackRecordingKey(track) === djNextRecording)) {
-        selectTrack(djNext, "push", autoplayTracks.filter((track) => trackRecordingKey(track) !== djNextRecording), "preserve", true);
-        return true;
-      }
-      selectTrack(djNext, "push", "keep", "preserve");
+      void selectTrack(nextItem.track, nextItem.historyIndex === undefined ? "insert" : "history", "keep", "preserve");
       return true;
     }
-    // Explicit queue entries (including the remainder of an album) define the
-    // next-track order. Playback history is only a fallback after that queue.
-    if (upNextRef.current.length) {
-      const [next, ...rest] = upNextRef.current;
-      const nextRecording = trackRecordingKey(next);
-      commitUpNext(rest.filter((track) => trackRecordingKey(track) !== nextRecording));
-      selectTrack(next, "push", "keep", "preserve");
-      return true;
+    if (queueModeRef.current !== "discovery" || !navigator.onLine || maintenanceMode.enabled) {
+      if (userAction) announceQueueChange(pending.length ? "The remaining songs need a connection. Your queue is saved." : "No songs are coming up.");
+      return false;
     }
-    let forwardIndex = historyCursorRef.current + 1;
-    while (forwardIndex < playbackHistoryRef.current.length && trackRecordingKey(playbackHistoryRef.current[forwardIndex]) === currentRecording) forwardIndex += 1;
-    const forward = playbackHistoryRef.current[forwardIndex];
-    if (forward) {
-      historyCursorRef.current = forwardIndex;
-      setHistoryCursor(forwardIndex);
-      selectTrack(forward, "history", "keep", "preserve");
-      return true;
+    const source = autoplaySequenceRef.current.length ? autoplaySequenceRef.current : freshAutoplayTracks;
+    const blocked = new Set(playbackHistoryRef.current.map(trackRecordingKey));
+    const available = source.filter((track) =>
+      !sessionPlayedRef.current.has(track.videoId) && !blocked.has(trackRecordingKey(track))
+      && trackRecordingKey(track) !== currentRecording,
+    );
+    if (!available.length) {
+      if (userAction) announceQueueChange("No suggestions ready yet. Try again in a moment.");
+      return false;
     }
-    if (direction > 0 && autoplayTracks.length) {
-      const available = autoplayTracks.filter((track) => !sessionPlayedRef.current.has(track.videoId) && trackRecordingKey(track) !== currentRecording);
-      if (available.length) {
-        const next = shuffleEnabled
-          ? available[Math.floor(Math.random() * available.length)]
-          : available[0];
-        const nextRecording = trackRecordingKey(next);
-        selectTrack(next, "push", autoplayTracks.filter((track) => trackRecordingKey(track) !== nextRecording), "preserve", true);
-        return true;
-      }
-    }
-    const sourceQueue = queueRef.current.length ? queueRef.current : tracks;
-    const queue = uniqueRecordingTracks(sourceQueue, [currentRef.current])
-      .filter((track) => !sessionPlayedRef.current.has(track.videoId));
-    if (!queue.length) return false;
-    const nextIndex = shuffleEnabled && direction > 0
-      ? Math.floor(Math.random() * queue.length)
-      : 0;
-    selectTrack(queue[nextIndex], "push", "keep", "preserve");
+    const prepared = djMode ? available.find((track) => track.videoId === djNextTrackRef.current?.videoId) : undefined;
+    const next = prepared ?? orderAutoplaySuggestions(available, shuffleEnabled, discoverySalt)[0];
+    const nextRecording = trackRecordingKey(next);
+    void selectTrack(next, "push", available.filter((track) => trackRecordingKey(track) !== nextRecording), "preserve", true);
     return true;
-  }, [autoplayTracks, commitUpNext, djMode, selectTrack, shuffleEnabled]);
+  }, [announceQueueChange, canStartTrack, discoverySalt, djMode, freshAutoplayTracks, maintenanceMode.enabled, selectTrack, shuffleEnabled]);
 
   const jumpToHistory = useCallback((track: Track, index: number) => {
+    if (!canStartTrack(track)) {
+      void selectTrack(track, "history", "keep");
+      return;
+    }
     historyCursorRef.current = index;
     setHistoryCursor(index);
     selectTrack(track, "history", "keep");
-  }, [selectTrack]);
+  }, [canStartTrack, selectTrack]);
 
-  const togglePlayback = useCallback(() => {
+  const recoverPlayback = useCallback(async (manual = false) => {
+    const track = currentRef.current;
     const audio = audioRef.current;
-    if (!audio) return;
-    if (!audio.src) {
-      selectTrack(currentRef.current);
+    if (!audio || recoveryControllerRef.current || (!manual && !playbackWantedRef.current)) return;
+    clearPlaybackDeadline();
+    if (!manual && recoveryAttemptedRef.current) {
+      failPlayback(audio);
       return;
     }
-    if (playingRef.current) audio.pause();
-    else void audio.play().catch(() => { setTrackLoading(false); setPlayerError(true); });
-  }, [selectTrack]);
 
-  const recoverPlayback = useCallback(async () => {
-    const failed = currentRef.current;
-    const audio = audioRef.current;
-    const resumeAt = audio?.currentTime || 0;
+    recoveryAttemptedRef.current = true;
+    playbackWantedRef.current = true;
+    if (djTransitionInProgressRef.current) finishDjMixTransition();
+    const request = ++playbackRequestRef.current;
+    const position = retryPositionRef.current?.position || audio.currentTime || playbackClock.getPosition();
+    const controller = new AbortController();
+    recoveryControllerRef.current = controller;
+    const isCurrent = () => request === playbackRequestRef.current && audio === audioRef.current && !controller.signal.aborted;
+    audio.pause();
     playingRef.current = false;
     setPlaying(false);
-    setTrackLoading(true);
-    if (failed.localUrl) {
-      setPlayerRecovery(false);
-      setTrackLoading(false);
-      setPlayerError(true);
-      return;
-    }
-    if (!navigator.onLine) {
-      const cachedSource = await offlinePlaybackUrl(failed);
-      if (cachedSource && audio) {
-        if (offlineObjectUrlRef.current) URL.revokeObjectURL(offlineObjectUrlRef.current);
-        offlineObjectUrlRef.current = cachedSource;
-        audio.src = cachedSource;
-        audio.load();
-        void audio.play().catch(() => { setTrackLoading(false); setPlayerError(true); });
-      } else {
-        setTrackLoading(false);
-        setPlayerError(true);
-      }
-      return;
-    }
-    if (recoveryAttemptedRef.current.has(failed.videoId)) {
-      setPlayerRecovery(false);
-      setTrackLoading(false);
-      setPlayerError(true);
-      return;
-    }
-    recoveryAttemptedRef.current.add(failed.videoId);
     setPlayerRecovery(true);
-    setPlayerError(false);
+    setPlayerError("");
+    setTrackLoading(true);
+    let source = manual ? track.localUrl || "" : "";
+    let cachedSource: string | null = null;
+
     try {
-      const response = await fetch(audioTrackActionUrl("refresh", failed));
-      if (!response.ok || !audio) throw new Error("The selected recording is unavailable");
-      audio.addEventListener("loadedmetadata", () => {
-        if (resumeAt > 0 && Number.isFinite(audio.duration)) {
-          audio.currentTime = Math.min(resumeAt, Math.max(0, audio.duration - 1));
+      if (!source && !track.localUrl && (downloadedIds.has(track.videoId) || !navigator.onLine) && (manual || !offlineObjectUrlRef.current)) {
+        cachedSource = await offlinePlaybackUrl(track).catch(() => null);
+        source = cachedSource || "";
+      }
+      if (!isCurrent()) return;
+      if (!source) {
+        if (track.localUrl || !navigator.onLine || maintenanceMode.enabled) {
+          failPlayback(audio, track.localUrl ? "The local audio couldn’t be read."
+            : !navigator.onLine ? "This song isn’t available offline."
+            : "Online playback is paused for maintenance.");
+          return;
         }
-      }, { once: true });
-      audio.src = `${streamUrl(failed.videoId, failed)}&retry=${Date.now()}`;
+        const timeout = window.setTimeout(() => controller.abort(), PLAYBACK_SOURCE_REFRESH_TIMEOUT_MS);
+        try {
+          const response = await fetch(audioTrackActionUrl("refresh", track), { signal: controller.signal });
+          if (!response.ok) {
+            const result = await response.json().catch((error: unknown) => {
+              if (controller.signal.aborted) throw error;
+              return null;
+            }) as { code?: string } | null;
+            if (isCurrent()) failPlayback(audio, playbackRecoveryMessage(result?.code));
+            return;
+          }
+        } catch {
+          if (request === playbackRequestRef.current && audio === audioRef.current) {
+            failPlayback(audio, controller.signal.aborted ? "The audio source took too long to respond."
+              : !navigator.onLine ? "Connection lost. Reconnect to retry."
+              : "Couldn’t reach Luma’s audio service.");
+          }
+          return;
+        } finally {
+          window.clearTimeout(timeout);
+        }
+        if (!isCurrent()) return;
+        source = streamUrl(track.videoId, track) + "&retry=" + Date.now();
+      }
+      const oldSource = offlineObjectUrlRef.current;
+      offlineObjectUrlRef.current = cachedSource;
+      cachedSource = null;
+      audio.src = source;
+      retryPositionRef.current = { request, source, position };
       audio.load();
-      await audio.play();
-      setTrackLoading(false);
-      setPlayerRecovery(false);
-      setPlayerError(false);
+      if (oldSource) URL.revokeObjectURL(oldSource);
+      recoveryControllerRef.current = null;
+      const play = audio.play();
+      watchPlayback(audio);
+      await play;
     } catch {
-      setTrackLoading(false);
-      setPlayerRecovery(false);
-      setPlayerError(true);
+      if (request === playbackRequestRef.current && audio === audioRef.current) failPlayback(audio);
+    } finally {
+      if (cachedSource) URL.revokeObjectURL(cachedSource);
+      if (recoveryControllerRef.current === controller) recoveryControllerRef.current = null;
     }
-  }, []);
+  }, [clearPlaybackDeadline, downloadedIds, failPlayback, finishDjMixTransition, maintenanceMode.enabled, playbackClock, watchPlayback]);
+
+  useEffect(() => {
+    recoverPlaybackRef.current = () => { void recoverPlayback(); };
+  }, [recoverPlayback]);
+
+  useEffect(() => () => {
+    clearPlaybackDeadline();
+    playbackWantedRef.current = false;
+    playbackRequestRef.current += 1;
+    recoveryControllerRef.current?.abort();
+  }, [clearPlaybackDeadline]);
+
+  const pausePlayback = useCallback(() => {
+    playbackRequestRef.current += 1;
+    playbackWantedRef.current = false;
+    if (retryPositionRef.current) retryPositionRef.current.request = playbackRequestRef.current;
+    recoveryControllerRef.current?.abort();
+    recoveryControllerRef.current = null;
+    clearPlaybackDeadline();
+    audioRef.current?.pause();
+    playingRef.current = false;
+    setPlaying(false);
+    setTrackLoading(false);
+    setPlayerRecovery(false);
+  }, [clearPlaybackDeadline]);
+
+  useEffect(() => {
+    if (!profileReady) return;
+    const checkRemovedListener = (event: StorageEvent) => {
+      if (event.storageArea !== localStorage || event.key !== LISTENER_PROFILES_KEY) return;
+      const listenerId = sessionStorage.getItem(LISTENER_SESSION_KEY);
+      if (!listenerId || readListenerProfiles().some((profile) => profile.id === listenerId)) return;
+      pausePlayback();
+      clearActiveListenerSession();
+      setProfileReady(false);
+      setProfileOpen(false);
+      setSettingsOpen(false);
+      setListenerProfiles(readListenerProfiles());
+      setProfileSelectionNotice("This listener is no longer available. Choose another listener to continue.");
+      setProfileSelectionRequired(true);
+    };
+    window.addEventListener("storage", checkRemovedListener);
+    return () => window.removeEventListener("storage", checkRemovedListener);
+  }, [pausePlayback, profileReady]);
+
+  const resumePlayback = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio || playerRecovery || !audio.paused) return;
+    if (playerError || audio.error) {
+      void recoverPlayback(true);
+    } else if (!audio.getAttribute("src")) {
+      void selectTrack(currentRef.current, "history", "keep", "preserve");
+    } else {
+      const request = playbackRequestRef.current;
+      playbackWantedRef.current = true;
+      const play = audio.play();
+      watchPlayback(audio);
+      void play.catch(() => {
+        if (request !== playbackRequestRef.current || audio !== audioRef.current) return;
+        if (audio.error) recoverPlaybackRef.current();
+        else failPlayback(audio);
+      });
+    }
+  }, [failPlayback, playerError, playerRecovery, recoverPlayback, selectTrack, watchPlayback]);
+
+  const togglePlayback = useCallback(() => {
+    if (playingRef.current || playerRecovery || trackLoading) pausePlayback();
+    else resumePlayback();
+  }, [pausePlayback, playerRecovery, resumePlayback, trackLoading]);
 
   const isTrackLiked = (track: Track) => liked.includes(track.id) || liked.includes(track.videoId);
 
@@ -2387,24 +2768,19 @@ export default function HomePage() {
   };
 
   const warmTrack = useCallback((track: Track) => {
-    if (track.localUrl) return;
-    if (warmedTracksRef.current.has(track.videoId)) return;
-    warmedTracksRef.current.add(track.videoId);
-    void fetch(audioTrackActionUrl("prepare", track))
-      .then((response) => { if (!response.ok) warmedTracksRef.current.delete(track.videoId); })
-      .catch(() => warmedTracksRef.current.delete(track.videoId));
+    const warmed = warmedTracksRef.current;
+    const now = Date.now();
+    if ((warmed.get(track.videoId) || 0) > now) return;
+    warmed.delete(track.videoId);
+    warmed.set(track.videoId, now + 5 * 60_000);
+    if (warmed.size > 128) {
+      const oldest = warmed.keys().next().value;
+      if (oldest !== undefined) warmed.delete(oldest);
+    }
+    void fetch(audioTrackActionUrl("prepare", track), { signal: AbortSignal.timeout(TRACK_PREPARE_TIMEOUT_MS) })
+      .then((response) => { if (!response.ok) warmed.delete(track.videoId); })
+      .catch(() => warmed.delete(track.videoId));
   }, []);
-
-  useEffect(() => {
-    warmTrackRef.current = warmTrack;
-  }, [warmTrack]);
-
-  useEffect(() => {
-    if (!djMode || !playing || !djNextTrack) return;
-    // Prime the audio service as well as the browser's standby element. This
-    // gives the next stream time to resolve before the crossfade window starts.
-    warmTrack(djNextTrack);
-  }, [djMode, djNextTrack, playing, warmTrack]);
 
   const openPlaylistEditor = (playlist?: Playlist, trackToAdd?: Track) => {
     setPlaylistEditorId(playlist?.id || null);
@@ -2433,11 +2809,13 @@ export default function HomePage() {
     if (!name) return;
     const description = playlistDescription.trim().slice(0, 180) || undefined;
     if (playlistEditorId) {
+      const editedAt = Date.now();
       setPlaylists((items) => items.map((playlist) => playlist.id !== playlistEditorId ? playlist : {
         ...playlist,
         name,
         description,
         coverUrl: playlistCoverUrl || undefined,
+        detailsUpdatedAt: Math.max(editedAt, (playlist.detailsUpdatedAt || 0) + 1),
       }));
       setSelectedPlaylistId(playlistEditorId);
     } else {
@@ -2468,6 +2846,7 @@ export default function HomePage() {
     setPlaylistPendingTrack(null);
     setPlaylistEditorError("");
     setPlaylistOpen(false);
+    toast.success(playlistEditorId ? "Playlist updated" : "Playlist created", { description: name });
   };
 
   const focusSearchForPlaylist = () => {
@@ -2489,15 +2868,15 @@ export default function HomePage() {
 
   const playPlaylistTracks = (tracksToPlay: Track[], shuffleFirst = false) => {
     if (!tracksToPlay.length) return;
-    const sequence = [...tracksToPlay];
-    if (shuffleFirst) {
-      for (let index = sequence.length - 1; index > 0; index -= 1) {
-        const swap = Math.floor(Math.random() * (index + 1));
-        [sequence[index], sequence[swap]] = [sequence[swap], sequence[index]];
-      }
-    }
-    commitUpNext(sequence.slice(1));
-    void selectTrack(sequence[0]);
+    const sequence = shuffleFirst || shuffleEnabled ? shuffleCollectionTracks(tracksToPlay) : tracksToPlay;
+    if (shuffleFirst) setShuffleEnabled(true);
+    void selectTrack(sequence[0], "push", [], "open", false, sequence.slice(1));
+  };
+
+  const playFromCollection = (track: Track, collection: Track[]) => {
+    const index = collection.findIndex((item) => item.videoId === track.videoId);
+    if (index < 0) return;
+    void selectTrack(track, "push", [], "open", false, collectionContinuation(collection, index, shuffleEnabled));
   };
 
   const playSelectedPlaylist = () => {
@@ -2509,8 +2888,7 @@ export default function HomePage() {
     if (!mix.tracks.length) return;
     const startTrack = mix.tracks[startIndex] || mix.tracks[0];
     setDashboardMixId(mix.id);
-    commitUpNext(mix.tracks.slice(startIndex + 1));
-    void selectTrack(startTrack);
+    void selectTrack(startTrack, "push", [], "open", false, collectionContinuation(mix.tracks, mix.tracks.indexOf(startTrack), shuffleEnabled), "discovery");
   };
 
   const toggleDashboardMix = (mixId: DashboardMix["id"]) => {
@@ -2519,12 +2897,18 @@ export default function HomePage() {
   };
 
   const togglePlaylistTrack = (playlistId: string, track: Track) => {
-    setPlaylists((items) => items.map((playlist) => playlist.id !== playlistId ? playlist : {
-      ...playlist,
-      tracks: playlist.tracks.some((item) => item.videoId === track.videoId)
-        ? playlist.tracks.filter((item) => item.videoId !== track.videoId)
-        : [...playlist.tracks, track],
+    const playlist = playlists.find((item) => item.id === playlistId);
+    if (!playlist) return;
+    const removing = playlist.tracks.some((item) => item.videoId === track.videoId);
+    const editedAt = Date.now();
+    setPlaylists((items) => items.map((item) => {
+      if (item.id !== playlistId) return item;
+      return editPlaylistTracks(item, [track], !removing, editedAt);
     }));
+    toast.success(removing ? "Removed from playlist" : "Added to playlist", {
+      description: `${track.title} · ${playlist.name}`,
+      id: `playlist-track-${playlistId}-${track.videoId}`,
+    });
   };
 
   const addTrackToPlaylist = (playlistId: string, track: Track) => {
@@ -2534,14 +2918,16 @@ export default function HomePage() {
       setPlaylistAddFeedback(`${track.title} is already in ${playlist.name}.`);
       return;
     }
-    setPlaylists((items) => items.map((item) => item.id !== playlistId ? item : { ...item, tracks: [...item.tracks, track] }));
+    const editedAt = Date.now();
+    setPlaylists((items) => items.map((item) => item.id !== playlistId ? item : editPlaylistTracks(item, [track], true, editedAt)));
     setPlaylistAddFeedback(`Added ${track.title} to ${playlist.name}.`);
   };
 
   const saveTrackToPlaylist = (playlistId: string, track: Track): boolean => {
     const playlist = playlists.find((item) => item.id === playlistId);
     if (!playlist || playlist.tracks.some((item) => item.videoId === track.videoId)) return false;
-    setPlaylists((items) => items.map((item) => item.id !== playlistId ? item : { ...item, tracks: [...item.tracks, track] }));
+    const editedAt = Date.now();
+    setPlaylists((items) => items.map((item) => item.id !== playlistId ? item : editPlaylistTracks(item, [track], true, editedAt)));
     return true;
   };
 
@@ -2660,7 +3046,7 @@ export default function HomePage() {
   };
 
   const shareOwnPlaylist = async (playlist: Playlist) => {
-    if (!playlist.published && !await publishOwnPlaylist(playlist)) return;
+    if (!playlist.published) return;
     const url = new URL(buildAppRouteUrl({ view: "Community playlists", playlistId: playlist.id }), window.location.origin).toString();
     await shareLink(playlist.name, `Listen to ${playlist.name} on Luma.`, url);
   };
@@ -2682,7 +3068,7 @@ export default function HomePage() {
       return true;
     });
     const playlist: Playlist = existing
-      ? { ...existing, tracks: [...existing.tracks, ...additions] }
+      ? editPlaylistTracks(existing, additions, true, Date.now())
       : {
           id: createUiId(),
           name: imported.name.slice(0, 60),
@@ -2775,7 +3161,7 @@ export default function HomePage() {
   const unpublishOwnPlaylist = async (playlist: Playlist) => {
     if (!backendReady) {
       setCommunityPlaylistNotice("Reconnect to Luma before changing this playlist.");
-      return;
+      return false;
     }
     setPublishingPlaylistId(playlist.id);
     setCommunityPlaylistNotice("");
@@ -2786,15 +3172,16 @@ export default function HomePage() {
       setPlaylists((items) => items.map((item) => item.id === playlist.id ? { ...item, published: false } : item));
       setCommunityPlaylistRefresh((value) => value + 1);
       setCommunityPlaylistNotice("Playlist unpublished. It is private again.");
+      return true;
     } catch (error) {
       setCommunityPlaylistNotice(error instanceof Error ? error.message : "This playlist could not be unpublished.");
+      return false;
     } finally {
       setPublishingPlaylistId(null);
     }
   };
 
   const deleteOwnPlaylist = async (playlist: Playlist) => {
-    if (!window.confirm(`Delete “${playlist.name}” and all its saved tracks? This cannot be undone.`)) return;
     setPublishingPlaylistId(playlist.id);
     setCommunityPlaylistNotice("");
     try {
@@ -2814,12 +3201,40 @@ export default function HomePage() {
       }
       setCommunityPlaylistNotice(`“${playlist.name}” was deleted.`);
       toast.success("Playlist deleted", { description: playlist.name });
+      return true;
     } catch (error) {
       const message = error instanceof Error ? error.message : "This playlist could not be deleted.";
       setCommunityPlaylistNotice(message);
       toast.error("Playlist not deleted", { description: message });
+      return false;
     } finally {
       setPublishingPlaylistId(null);
+    }
+  };
+
+  const requestPlaylistVisibility = (playlist: Playlist, action: "publish" | "unpublish" | "delete") => {
+    if (playlistActionInFlightRef.current) return;
+    playlistActionTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setCommunityPlaylistNotice("");
+    setPlaylistVisibilityAction({ id: playlist.id, action });
+  };
+
+  const playlistForVisibilityAction = playlists.find((playlist) => playlist.id === playlistVisibilityAction?.id);
+
+  const confirmPlaylistVisibility = async () => {
+    if (!playlistVisibilityAction || !playlistForVisibilityAction || playlistActionInFlightRef.current) return;
+    playlistActionInFlightRef.current = true;
+    try {
+      const { action } = playlistVisibilityAction;
+      const success = action === "publish" ? await publishOwnPlaylist(playlistForVisibilityAction)
+        : action === "unpublish" ? await unpublishOwnPlaylist(playlistForVisibilityAction)
+        : await deleteOwnPlaylist(playlistForVisibilityAction);
+      if (success) {
+        setPlaylistVisibilityAction(null);
+        if (action !== "delete") toast.success(action === "publish" ? "Playlist is public" : "Playlist is private", { description: playlistForVisibilityAction.name });
+      }
+    } finally {
+      playlistActionInFlightRef.current = false;
     }
   };
 
@@ -2851,11 +3266,17 @@ export default function HomePage() {
           const signature = publicPlaylistSignature(playlist, profileName);
           if (publishedPlaylistSyncRef.current.get(playlist.id) === signature) continue;
           try {
-            await publishPlaylistRemote(profileId, playlist);
+            await publishPlaylistRemote(profileId, playlist, "update");
             publishedPlaylistSyncRef.current.set(playlist.id, signature);
             if (active) setCommunityPlaylistRefresh((value) => value + 1);
           } catch (error) {
-            if (isPublishedPlaylistConflict(error)) {
+            if (error instanceof PublicPlaylistRequestError && error.status === 404) {
+              if (!active || playlistActionInFlightRef.current) continue;
+              publishedPlaylistSyncRef.current.delete(playlist.id);
+              setPlaylists((items) => items.map((item) => item.id === playlist.id ? { ...item, published: false } : item));
+              setCommunityPlaylistRefresh((value) => value + 1);
+              setCommunityPlaylistNotice("The public copy was removed. This playlist is private.");
+            } else if (isPublishedPlaylistConflict(error)) {
               rememberPublishedPlaylistConflict(profileId, playlist.id);
               blockedPlaylistIds.add(playlist.id);
             } else if (active) {
@@ -2873,27 +3294,22 @@ export default function HomePage() {
   }, [backendReady, googleSessionEmail, listenerProfiles, playlists, profileName, profileReady]);
 
   const playCommunityPlaylist = (playlist: PublicPlaylist, startIndex: number) => {
-    const selection = playlist.tracks.slice(startIndex);
-    if (!selection.length) return;
-    commitUpNext(selection.slice(1));
-    selectTrack(selection[0]);
+    const startTrack = playlist.tracks[startIndex];
+    if (!startTrack) return;
+    void selectTrack(startTrack, "push", [], "open", false, collectionContinuation(playlist.tracks, startIndex, shuffleEnabled));
   };
 
-  const addCommunityPlaylistToLibrary = (playlist: PublicPlaylist) => {
+  const addCommunityPlaylistToLibrary = (playlist: PublicPlaylist, createdAt: number) => {
     const copy: Playlist = {
       id: createUiId(),
       name: playlist.name,
       description: playlist.description,
       coverUrl: playlist.coverUrl || undefined,
       tracks: playlist.tracks.map((track) => ({ ...track, localUrl: undefined })),
-      createdAt: Date.now(),
+      createdAt,
     };
     setPlaylists((items) => [...items, copy]);
-    setSelectedPlaylistId(copy.id);
-    setPlaylistTrackQuery("");
-    setPlaylistTrackFilter("all");
-    setActiveNav("Library");
-    setQuery("");
+    openPlaylist(copy.id);
     setCommunityPlaylistNotice("Playlist added to your library.");
   };
 
@@ -2939,6 +3355,7 @@ export default function HomePage() {
     setPlaylistAddMode(false);
     updateBrowserRoute({ view: destination as AppView });
     setCommunityPlaylistId(null);
+    setCommunityQuery("");
     setAlbumReturnContext(null);
     setPlaybackReturnContext(null);
     if (destination !== "Library") setSelectedPlaylistId(null);
@@ -2951,9 +3368,7 @@ export default function HomePage() {
     if (destination === "Songs") setSongsCollection("for-you");
     setDetailOpen(false);
     setLyricsFocus(false);
-    if (destination === "Downloads" || destination === "Library" || destination === "Favorite Songs" || destination === "Playlists" || destination === "Profile") {
-      requestAnimationFrame(() => scrollAreaRef.current?.scrollTo({ top: 0, behavior: "smooth" }));
-    }
+    setScrollRestore({ top: 0 });
     if (destination === "Albums") setAlbumLimit(17);
     if (destination === "Songs") setSongsLimit(60);
     if (destination === "Artists") setArtistLimit(12);
@@ -2966,23 +3381,17 @@ export default function HomePage() {
     if (destination === "Library" || destination === "Favorite Songs") setSelectedPlaylistId(null);
   };
 
-  const returnFromPlayback = () => {
-    const context = playbackReturnContext;
+  const restorePlaybackSource = useCallback((context: PlaybackReturnContext) => {
     setDetailOpen(false);
     setLyricsFocus(false);
     setPlaybackReturnContext(null);
     setSearchFocused(false);
-    if (!context) {
-      setActiveNav("Browse");
-      setQuery("");
-      updateBrowserRoute({ view: "Browse" }, true);
-      requestAnimationFrame(() => scrollAreaRef.current?.scrollTo({ top: 0, behavior: "smooth" }));
-      return;
-    }
     setActiveNav(context.activeNav);
     setSongsCollection(context.songsCollection);
     setQuery(context.query);
     setSearching(Boolean(context.query.trim()));
+    setSearchRequestId((id) => id + 1);
+    setSearchError(null);
     setSearchCategory(context.searchCategory);
     setSearchPage(context.searchPage);
     setSelectedArtist(context.selectedArtist);
@@ -2991,51 +3400,39 @@ export default function HomePage() {
     setAlbumRelease(context.albumRelease);
     setAlbumReturnContext(context.albumReturnContext);
     setSelectedPlaylistId(context.selectedPlaylistId);
+    setCommunityPlaylistId(context.communityPlaylistId);
+    setCommunityQuery(context.communityQuery);
+    setPublicProfileId(context.publicProfileId);
+    setPlaylistAddMode(context.playlistAddMode);
     setPlaylistTrackQuery(context.playlistTrackQuery);
     setPlaylistTrackFilter(context.playlistTrackFilter);
-    updateBrowserRoute({
-      view: context.selectedAlbum ? "Albums" : context.selectedArtist ? "Artists" : context.selectedPlaylistId ? "Library" : context.activeNav as AppView,
-      query: context.query || undefined,
-      albumId: context.selectedAlbum?.id,
-      albumTitle: context.selectedAlbum?.title,
-      albumArtist: context.selectedAlbum?.artist,
-      albumCover: context.selectedAlbum?.cover,
-      artistId: context.selectedArtistId || undefined,
-      artistName: context.selectedArtist || undefined,
-      playlistId: context.selectedPlaylistId || undefined,
-      songsCollection: context.activeNav === "Songs" ? context.songsCollection : undefined,
-    }, true);
-    requestAnimationFrame(() => scrollAreaRef.current?.scrollTo({ top: context.scrollTop, behavior: "smooth" }));
-  };
+    setScrollRestore({ top: context.scrollTop, focusHeading: true });
+  }, []);
 
-  const openNowPlaying = () => {
-    if (!detailOpen) capturePlaybackReturnContext();
-    updateBrowserRoute({ view: "Browse", screen: "player" });
-    setAlbumReturnContext(null);
-    setQuery("");
-    setSelectedArtist(null);
-    setSelectedArtistId(null);
-    setSelectedAlbum(null);
-    setAlbumRelease(null);
-    setActiveNav("Browse");
-    setDetailOpen(true);
+  const returnFromPlayback = () => {
+    if (playbackBackPendingRef.current) return;
+    const sourceId = window.history.state?.lumaPlaybackPlayer;
+    if (typeof sourceId === "string" && sourceId && window.history.length > 1) {
+      playbackBackPendingRef.current = true;
+      window.history.back();
+      return;
+    }
+    if (playbackReturnContext) {
+      restorePlaybackSource(playbackReturnContext);
+      updateBrowserRoute(playbackSourceRoute(playbackReturnContext), true);
+      return;
+    }
+    setDetailOpen(false);
     setLyricsFocus(false);
-    requestAnimationFrame(() => scrollAreaRef.current?.scrollTo({ top: 0, behavior: "smooth" }));
+    setSearchFocused(false);
+    setActiveNav("Browse");
+    setQuery("");
+    setScrollRestore({ top: 0 });
+    updateBrowserRoute({ view: "Browse" }, true);
   };
 
-  const openLyrics = () => {
-    if (!detailOpen) capturePlaybackReturnContext();
-    updateBrowserRoute({ view: "Browse", screen: "player", lyrics: true });
-    setAlbumReturnContext(null);
-    setQuery("");
-    setSelectedArtist(null);
-    setSelectedArtistId(null);
-    setSelectedAlbum(null);
-    setAlbumRelease(null);
-    setActiveNav("Browse");
-    setDetailOpen(true);
-    setLyricsFocus(true);
-  };
+  const openNowPlaying = () => showPlaybackView();
+  const openLyrics = () => showPlaybackView(true);
 
   const openArtist = (artist: string, artistId?: string) => {
     setSelectedArtist(artist);
@@ -3049,11 +3446,23 @@ export default function HomePage() {
     setAlbumRelease(null);
     setAlbumLoading(false);
     setActiveNav("Artists");
-    startSearch(artist);
+    setDetailOpen(false);
+    setLyricsFocus(false);
+    setPlaylistAddMode(false);
+    setPlaybackReturnContext(null);
+    setSearchFocused(false);
+    setSearchPage(1);
+    setSearchCategory("all");
+    setSearchError(null);
+    setSearchRequestId((id) => id + 1);
+    setSearching(true);
+    setQuery(artist);
+    setScrollRestore({ top: 0 });
     updateBrowserRoute({ view: "Artists", query: artist, artistName: artist, artistId });
   };
 
   const openAlbum = (album: SearchEntity) => {
+    const fromPlayer = parseAppRouteUrl(window.location.search).screen === "player";
     updateBrowserRoute({
       view: "Albums",
       query: query.trim() || undefined,
@@ -3067,7 +3476,10 @@ export default function HomePage() {
       query,
       searchCategory,
       scrollTop: scrollAreaRef.current?.scrollTop || 0,
+      fromPlayer,
     });
+    setDetailOpen(false);
+    setLyricsFocus(false);
     setSelectedAlbum(album);
     const cachedRelease = albumCacheRef.current.get(album.id);
     setAlbumRelease(cachedRelease || null);
@@ -3075,11 +3487,15 @@ export default function HomePage() {
     setAlbumError(null);
     setActiveNav("Albums");
     setSearchFocused(false);
-    requestAnimationFrame(() => scrollAreaRef.current?.scrollTo({ top: 0, behavior: "smooth" }));
+    setScrollRestore({ top: 0 });
   };
 
   const returnFromAlbum = () => {
     const context = albumReturnContext;
+    if (context?.fromPlayer) {
+      window.history.back();
+      return;
+    }
     setSelectedAlbum(null);
     setAlbumRelease(null);
     setAlbumLoading(false);
@@ -3093,14 +3509,22 @@ export default function HomePage() {
     setQuery(context.query);
     setSearchCategory(context.searchCategory);
     updateBrowserRoute({ view: context.activeNav as AppView, query: context.query || undefined }, true);
-    requestAnimationFrame(() => scrollAreaRef.current?.scrollTo({ top: context.scrollTop, behavior: "smooth" }));
+    setScrollRestore({ top: context.scrollTop });
   };
 
   useEffect(() => {
     const restoreRoute = () => {
+      playbackBackPendingRef.current = false;
       const route = parseAppRouteUrl(window.location.search);
+      const history = window.history.state;
+      const sourcePosition = !route.screen && history?.lumaPlaybackSourcePosition;
+      const source = !route.screen && playbackOriginsRef.current.get(history?.lumaPlaybackSource);
+      if (source) {
+        restorePlaybackSource(source);
+        return;
+      }
       setSongsCollection(route.songsCollection || "for-you");
-      if (route.trackId) {
+      if (route.trackId && !audioRef.current?.getAttribute("src")) {
         const sharedTrack = availableTracksRef.current.find((track) => track.videoId === route.trackId) || {
           id: route.trackId,
           videoId: route.trackId,
@@ -3126,8 +3550,11 @@ export default function HomePage() {
       const cachedAlbum = album ? albumCacheRef.current.get(album.id) || null : null;
       setActiveNav(route.screen ? "Browse" : route.view);
       setQuery(route.query || "");
-      setSearchCategory("all");
-      setSearchPage(1);
+      const category = sourcePosition?.searchCategory;
+      setSearchCategory(category === "songs" || category === "artists" || category === "albums" ? category : "all");
+      const page = sourcePosition?.searchPage;
+      setSearchPage(Number.isInteger(page) && page >= 1 && page <= 3 ? page : 1);
+      setSearching(Boolean(route.query?.trim()));
       setSearchRequestId((id) => id + 1);
       setSearchFocused(false);
       setSearchResultQuery("");
@@ -3140,14 +3567,16 @@ export default function HomePage() {
       setAlbumError(null);
       setAlbumReturnContext(null);
       setPlaylistAddMode(false);
-      setSelectedPlaylistId(route.playlistId || null);
+      setSelectedPlaylistId(route.view === "Community playlists" ? null : route.playlistId || null);
       setCommunityPlaylistId(route.view === "Community playlists" ? route.playlistId || null : null);
       setPublicProfileId(route.view === "Listener profile" ? route.publicProfileId || null : null);
       setDetailOpen(route.screen === "player");
       setLyricsFocus(Boolean(route.screen === "player" && route.lyrics));
-      setPlaybackReturnContext(null);
+      setPlaybackReturnContext(route.screen ? playbackOriginsRef.current.get(history?.lumaPlaybackPlayer) ?? null : null);
       setPlaylistTrackQuery("");
       setPlaylistTrackFilter("all");
+      const top = sourcePosition?.scrollTop;
+      setScrollRestore({ top: Number.isFinite(top) && top >= 0 ? top : 0, focusHeading: Boolean(sourcePosition) });
       if (route.artistName) {
         setArtistReleases([]);
         setArtistCover("");
@@ -3163,7 +3592,7 @@ export default function HomePage() {
     }
     window.addEventListener("popstate", restoreRoute);
     return () => window.removeEventListener("popstate", restoreRoute);
-  }, [updateBrowserRoute]);
+  }, [restorePlaybackSource, updateBrowserRoute]);
 
   const openTrackAlbum = (track: Track) => {
     if (track.albumId) {
@@ -3331,15 +3760,26 @@ export default function HomePage() {
     }
   };
 
-  const refreshFeed = () => {
-    if (maintenanceMode.enabled) return;
+  const refreshFeed = async () => {
+    if (maintenanceMode.enabled || !navigator.onLine || recommendationsLoading) return;
+    setRecommendationsError("");
+    setRecommendationsLoading(true);
+    if (!backendReady) {
+      try {
+        const response = await fetch(`${localAudioApi()}/health`, { cache: "no-store", signal: AbortSignal.timeout(4_000) });
+        if (!response.ok) throw new Error("Music service unavailable");
+        setBackendReady(true);
+      } catch {
+        setRecommendationsError("Couldn’t reach the music service. Try again in a moment.");
+        setRecommendationsLoading(false);
+        return;
+      }
+    }
     setDiscoverySalt(createUiId());
-    setDetailOpen(false);
-    navigate("Browse");
   };
 
   const loadMoreRecommendations = async () => {
-    if (maintenanceMode.enabled || moreRecommendationsLoading || !backendReady) return;
+    if (maintenanceMode.enabled || moreRecommendationsLoading || !backendReady || !navigator.onLine) return;
     setMoreRecommendationsLoading(true);
     const seed = tasteSeeds.length ? tasteSeeds.join("|") : current.artist;
     const seedIds = tasteSeedTracks.map((track) => track.videoId).join(",") || current.videoId;
@@ -3356,7 +3796,7 @@ export default function HomePage() {
       ...playbackHistory,
     ].map(trackRecordingKey));
     try {
-      const response = await fetch(`${localAudioApi()}/recommend?seed=${encodeURIComponent(seed)}&seedId=${encodeURIComponent(seedIds)}&exclude=${encodeURIComponent(excluded)}`);
+      const response = await fetch(`${localAudioApi()}/recommend?seed=${encodeURIComponent(seed)}&seedId=${encodeURIComponent(seedIds)}&exclude=${encodeURIComponent(excluded)}`, { signal: AbortSignal.timeout(12_000) });
       const payload = await response.json() as { tracks?: ApiTrack[] };
       if (!response.ok) throw new Error("Recommendations unavailable");
       const incoming = mapApiTracks(payload.tracks || []);
@@ -3374,7 +3814,7 @@ export default function HomePage() {
         setRecommendations((previous) => uniqueRecordingTracks([...previous, ...freshTracks]).slice(0, 120));
       }
     } catch {
-      // Keep the current carousel intact when the local service is briefly unavailable.
+      toast.error("Couldn’t load more songs", { description: "Try Show more songs again when you’re connected.", id: "luma-more-recommendations" });
     } finally {
       setMoreRecommendationsLoading(false);
     }
@@ -3443,7 +3883,7 @@ export default function HomePage() {
       }
       const category = categories.find((item) => item.title.localeCompare(targetTitle, undefined, { sensitivity: "accent" }) === 0);
       if (!category) throw new Error(`${style} radio is unavailable right now.`);
-      const response = await fetch(`${localAudioApi()}/mood-playlists?params=${encodeURIComponent(category.id)}`);
+      const response = await fetch(`${localAudioApi()}/mood-playlists?params=${encodeURIComponent(category.id)}`, { signal: AbortSignal.timeout(12_000) });
       const payload = await response.json() as { tracks?: ApiTrack[]; error?: string };
       if (!response.ok) throw new Error(payload.error || `${style} radio is unavailable right now.`);
       const styledTracks = mapApiTracks(payload.tracks || []).slice(0, 40);
@@ -3489,25 +3929,31 @@ export default function HomePage() {
 
   const startRadio = async (seedTrack: Track) => {
     setShuffleEnabled(true);
+    const request = ++playbackRequestRef.current;
     try {
       const response = await fetch(`${localAudioApi()}/recommend?seed=${encodeURIComponent(seedTrack.artist)}&seedId=${encodeURIComponent(seedTrack.videoId)}&exclude=${encodeURIComponent(seedTrack.videoId)}`);
       const payload = await response.json() as { tracks?: ApiTrack[] };
+      if (request !== playbackRequestRef.current) return;
       if (response.ok) {
         const stationTracks = mapApiTracks(payload.tracks || []).filter((track) => track.videoId !== seedTrack.videoId);
-        commitUpNext(stationTracks);
-        stationTracks.slice(0, 4).forEach(warmTrack);
+        await selectTrack(seedTrack, "push", stationTracks, "open");
+        return;
       }
     } catch {
       // Start the seed even if the station cannot be expanded immediately.
     }
-    selectTrack(seedTrack);
+    if (request === playbackRequestRef.current) void selectTrack(seedTrack);
   };
 
   const playShuffle = () => {
     const pool = results.length ? results : catalog;
     if (!pool.length) return;
+    if (activeNav === "Songs" && songsCollection !== "for-you") {
+      playPlaylistTracks(pool, true);
+      return;
+    }
     setShuffleEnabled(true);
-    selectTrack(pool[Math.floor(Math.random() * pool.length)]);
+    void selectTrack(pool[Math.floor(Math.random() * pool.length)]);
   };
 
   const importLocalFiles = async (files: FileList | null) => {
@@ -3562,7 +4008,7 @@ export default function HomePage() {
       if (!response.ok) throw new Error(payload.error || "Could not load this mood.");
       const loadedTracks = mapApiTracks(payload.tracks || []);
       if (requestId !== moodRequestIdRef.current) return;
-      moodCacheRef.current.set(category.id, loadedTracks);
+      if (loadedTracks.length) moodCacheRef.current.set(category.id, loadedTracks);
       setMoodTracks(loadedTracks);
       if (!loadedTracks.length) setMoodError("No tracks are available for this mood yet.");
     } catch (error) {
@@ -3576,6 +4022,14 @@ export default function HomePage() {
 
   const refreshOfflineLibrary = useCallback(() => setOfflineEntries(readOfflineIndex()), []);
 
+  const publishOfflineTransferProgress = useCallback((trackId: string, message: string) => {
+    const now = performance.now();
+    const previous = offlineProgressGateRef.current;
+    if (!shouldPublishOfflineProgress(previous, trackId, now)) return;
+    offlineProgressGateRef.current = { trackId, lastPublishedAt: now };
+    setOfflineTransfer(message);
+  }, []);
+
   const saveTrackOffline = useCallback(async (track: Track) => {
     if (track.localUrl || hasOfflineTrack(track.videoId) || offlineDownloadLocksRef.current.has(track.videoId)) return;
     if (!navigator.onLine) {
@@ -3584,12 +4038,11 @@ export default function HomePage() {
     }
     offlineDownloadLocksRef.current.add(track.videoId);
     setDownloadingTrackIds((currentIds) => new Set(currentIds).add(track.videoId));
-    setOfflineProgress({ completed: 0, total: 1, trackTitle: track.title, bytesLoaded: 0, bytesTotal: 0 });
+    offlineProgressGateRef.current = { trackId: track.videoId, lastPublishedAt: performance.now() };
     setOfflineTransfer(`Saving ${track.title}…`);
     try {
       await downloadTrack(track, (bytesLoaded, bytesTotal) => {
-        setOfflineProgress({ completed: 0, total: 1, trackTitle: track.title, bytesLoaded, bytesTotal });
-        setOfflineTransfer(bytesTotal > 0
+        publishOfflineTransferProgress(track.videoId, bytesTotal > 0
           ? `Saving ${track.title} · ${offlineStorageLabel(bytesLoaded)} of ${offlineStorageLabel(bytesTotal)}`
           : `Saving ${track.title} · ${offlineStorageLabel(bytesLoaded)} received`);
       });
@@ -3604,9 +4057,8 @@ export default function HomePage() {
         next.delete(track.videoId);
         return next;
       });
-      setOfflineProgress(null);
     }
-  }, [refreshOfflineLibrary]);
+  }, [publishOfflineTransferProgress, refreshOfflineLibrary]);
 
   const saveLibraryOffline = useCallback(async () => {
     if (offlineCollectionBusyRef.current) return;
@@ -3628,13 +4080,12 @@ export default function HomePage() {
     setOfflineCollectionBusy(true);
     pendingTracks.forEach((track) => offlineDownloadLocksRef.current.add(track.videoId));
     setDownloadingTrackIds((currentIds) => new Set([...currentIds, ...pendingTracks.map((track) => track.videoId)]));
-    setOfflineProgress({ completed: 0, total: pendingTracks.length, trackTitle: pendingTracks[0].title, bytesLoaded: 0, bytesTotal: 0 });
+    offlineProgressGateRef.current = { trackId: pendingTracks[0].videoId, lastPublishedAt: performance.now() };
     try {
       await downloadTracks(pendingTracks, (completed, total, track, bytesLoaded, bytesTotal) => {
-        setOfflineProgress({ completed, total, trackTitle: track.title, bytesLoaded, bytesTotal });
         const progress = `${Math.min(completed + (bytesLoaded && bytesTotal ? bytesLoaded / bytesTotal : 0), total).toFixed(bytesLoaded && bytesTotal ? 1 : 0)} of ${total}`;
         const size = bytesLoaded > 0 ? ` · ${offlineStorageLabel(bytesLoaded)}${bytesTotal > 0 ? ` of ${offlineStorageLabel(bytesTotal)}` : " received"}` : "";
-        setOfflineTransfer(`Saving ${progress} · ${track.title}${size}`);
+        publishOfflineTransferProgress(track.videoId, `Saving ${progress} · ${track.title}${size}`);
       });
       refreshOfflineLibrary();
       setOfflineTransfer(`${selectedPlaylist?.name || "Liked songs"} is ready offline.`);
@@ -3648,11 +4099,10 @@ export default function HomePage() {
         pendingTracks.forEach((track) => next.delete(track.videoId));
         return next;
       });
-      setOfflineProgress(null);
       offlineCollectionBusyRef.current = false;
       setOfflineCollectionBusy(false);
     }
-  }, [likedTracks, refreshOfflineLibrary, selectedPlaylist]);
+  }, [likedTracks, publishOfflineTransferProgress, refreshOfflineLibrary, selectedPlaylist]);
 
   const removeSavedTrack = useCallback(async (track: Track) => {
     await removeOfflineTrack(track.videoId);
@@ -3665,17 +4115,19 @@ export default function HomePage() {
     let active = true;
     let inFlight = false;
     const checkSession = async () => {
-      if (!active || inFlight || document.visibilityState === "hidden") return;
+      if (!active || inFlight || googleReconnectInFlightRef.current || document.visibilityState === "hidden") return;
       inFlight = true;
+      const revision = googleSessionRevisionRef.current;
       try {
         const session = await fetchGoogleSession(controller.signal);
-        if (!active) return;
+        if (!active || revision !== googleSessionRevisionRef.current || googleReconnectInFlightRef.current) return;
         const email = session.authenticated ? session.email || "" : "";
         setGoogleSessionEmail((current) => current === email ? current : email);
+        if (email) clearGoogleSessionExpired();
       } catch (error) {
         // Keep the last known account state on transient failures. Authentication
         // errors are surfaced once and only checked again on an explicit browser event.
-        if (!active || controller.signal.aborted) return;
+        if (!active || controller.signal.aborted || revision !== googleSessionRevisionRef.current || googleReconnectInFlightRef.current) return;
         if (error instanceof ListenerProfileRequestError && isGoogleSessionExpired(error.status, error.code, error.message)) markGoogleSessionExpired();
       } finally {
         inFlight = false;
@@ -3700,6 +4152,28 @@ export default function HomePage() {
       document.removeEventListener("visibilitychange", refreshWhenAvailable);
     };
   }, [clearGoogleSessionExpired, markGoogleSessionExpired]);
+
+  useEffect(() => {
+    if (!profileOpen && !settingsOpen) return;
+    const controller = new AbortController();
+    const revision = googleSessionRevisionRef.current;
+    let active = true;
+    void fetchGoogleSession(controller.signal)
+      .then((session) => {
+        if (!active || revision !== googleSessionRevisionRef.current || googleReconnectInFlightRef.current) return;
+        const email = session.authenticated ? session.email || "" : "";
+        setGoogleSessionEmail(email);
+        if (email) clearGoogleSessionExpired();
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted || revision !== googleSessionRevisionRef.current) return;
+        if (error instanceof ListenerProfileRequestError && isGoogleSessionExpired(error.status, error.code, error.message)) markGoogleSessionExpired();
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [clearGoogleSessionExpired, markGoogleSessionExpired, profileOpen, settingsOpen]);
 
   useEffect(() => {
     selectTrackRef.current = selectTrack;
@@ -3752,7 +4226,9 @@ export default function HomePage() {
             .filter((item) => item?.track?.videoId && item?.track?.title && !item.track.localUrl && Number.isFinite(item.lastPlayed))
             .sort((left, right) => right.lastPlayed - left.lastPlayed)[0];
           const currentPlay = history.find((item) => item?.track?.videoId === saved.current?.videoId);
-          const savedCurrentIsStale = Boolean(latestPlay && latestPlay.track.videoId !== saved.current.videoId
+          const savedCursorMatches = Number.isInteger(saved.historyCursor)
+            && saved.playbackHistory?.[Number(saved.historyCursor)]?.videoId === saved.current.videoId;
+          const savedCurrentIsStale = Boolean(!savedCursorMatches && latestPlay && latestPlay.track.videoId !== saved.current.videoId
             && latestPlay.lastPlayed > (currentPlay?.lastPlayed || 0));
           restoredFromRecent = savedCurrentIsStale;
           restoredCurrent = normalizeSavedTrack(savedCurrentIsStale ? latestPlay.track : saved.current);
@@ -3790,9 +4266,13 @@ export default function HomePage() {
           const restoredQueue = uniqueRecordingTracks(
             saved.upNext.filter((track) => track?.videoId && track?.title).map(normalizeSavedTrack),
             [restoredCurrent],
-          ).slice(0, 100);
-          upNextRef.current = restoredQueue;
-          setUpNext(restoredQueue);
+          ).slice(0, 1000);
+          const fixed = saved.queueIsFixedSelection === true || saved.queueIsLikedCollection === true;
+          commitQueueMode(saved.queueManuallyCleared === true ? "manual" : fixed ? "collection" : "discovery");
+          const savedManualIds = Array.isArray(saved.manualQueueVideoIds)
+            ? saved.manualQueueVideoIds.filter((value): value is string => typeof value === "string")
+            : fixed ? [] : restoredQueue.map((track) => track.videoId);
+          commitUpNext(restoredQueue, savedManualIds);
         }
         if (Array.isArray(saved?.listeningHistory)) {
           const restoredListeningHistory = normalizeListeningHistory(
@@ -3813,7 +4293,7 @@ export default function HomePage() {
         }
         const sessionCursor = restoredFromRecent
           ? sessionHistory.length - 1
-          : Math.min(Math.max(0, Number(saved.historyCursor) || sessionHistory.length - 1), sessionHistory.length - 1);
+          : Math.min(Math.max(0, Number.isInteger(saved.historyCursor) ? Number(saved.historyCursor) : sessionHistory.length - 1), sessionHistory.length - 1);
         playbackHistoryRef.current = sessionHistory;
         historyCursorRef.current = sessionCursor;
         setHistoryCursor(sessionCursor);
@@ -3826,11 +4306,18 @@ export default function HomePage() {
     try {
       const deviceId = getListenerDeviceId();
       const selectedId = readSelectedListenerProfileId();
-      const profiles = readListenerProfiles().filter((profile) => profile.deviceId === deviceId || profile.syncPending || profile.id === selectedId);
+      let disconnectedIds: string[] = [];
+      try {
+        const stored = JSON.parse(localStorage.getItem("luma-disconnected-google-profiles") || "[]");
+        if (Array.isArray(stored)) disconnectedIds = stored.filter((id): id is string => typeof id === "string");
+      } catch { /* Continue with the locally available profiles. */ }
+      const profiles = readListenerProfiles().filter((profile) =>
+        !disconnectedIds.includes(profile.id) && (profile.deviceId === deviceId || profile.syncPending || profile.id === selectedId),
+      );
       queueMicrotask(() => { if (mounted) setListenerProfiles(profiles); });
       let selectedListenerId = selectedId;
-      if (!selectedListenerId && hasLegacyListenerData()) selectedListenerId = getListenerProfileId();
-      if (!selectedListenerId && profiles.length <= 1) {
+      if (!selectedListenerId && disconnectedIds.length === 0 && hasLegacyListenerData()) selectedListenerId = getListenerProfileId();
+      if (!selectedListenerId && profiles.length <= 1 && disconnectedIds.length === 0) {
         selectedListenerId = profiles[0]?.id || getListenerProfileId();
       }
       if (selectedListenerId && !hasActiveListenerSession(selectedListenerId) && profiles.length <= 1) {
@@ -3933,7 +4420,7 @@ export default function HomePage() {
           ...remoteProfiles.map((remote) => {
             const local = localById.get(remote.id);
             return local?.syncPending
-              ? local
+              ? { ...local, googleLinked: remote.googleLinked, familySynced: remote.familySynced }
               // A remote profile is authoritative even when its photo is
               // intentionally empty. Falling back to stale device data can
               // make two family listeners display the same avatar.
@@ -4008,8 +4495,11 @@ export default function HomePage() {
     const iosDetected = /iPad|iPhone|iPod/.test(ua) || (window.navigator.platform === "MacIntel" && window.navigator.maxTouchPoints > 1);
     const standaloneDetected = window.matchMedia("(display-mode: standalone)").matches || Boolean((window.navigator as Navigator & { standalone?: boolean }).standalone);
     isIosDeviceRef.current = iosDetected;
-    setIsIosDevice(iosDetected);
-    setIsStandalonePwa(standaloneDetected);
+    queueMicrotask(() => {
+      if (!mounted) return;
+      setIsIosDevice(iosDetected);
+      setIsStandalonePwa(standaloneDetected);
+    });
     window.addEventListener("beforeinstallprompt", captureInstall);
     window.addEventListener("keydown", focusSearch);
     return () => {
@@ -4019,7 +4509,7 @@ export default function HomePage() {
       window.removeEventListener("beforeinstallprompt", captureInstall);
       window.removeEventListener("keydown", focusSearch);
     };
-  }, [markTracksPlayed]);
+  }, [commitQueueMode, commitUpNext, markTracksPlayed]);
 
   useEffect(() => {
     playerVolumeRef.current = volume;
@@ -4052,55 +4542,71 @@ export default function HomePage() {
 
     const trackLimit = Math.min(72, searchPage * 24);
     const entityLimit = Math.min(36, searchPage * 12);
-    const searchScope = searchCategory === "artists" || searchCategory === "albums" ? searchCategory : "all";
     const cacheKey = `${term.toLocaleLowerCase()}|${searchPage}|${searchScope}`;
     const cached = searchCacheRef.current.get(cacheKey);
-    if (cached) {
+    const applyResult = (payload: RemoteSearchPayload) => {
+      setRemoteResults(mapApiTracks(payload.tracks || []));
+      setSearchArtists(Array.isArray(payload.artists) ? payload.artists : []);
+      setSearchAlbums(Array.isArray(payload.albums) ? payload.albums : []);
+      setSearchHasMore({ tracks: Boolean(payload.hasMore?.tracks), artists: Boolean(payload.hasMore?.artists), albums: Boolean(payload.hasMore?.albums) });
+      setSearchResultQuery(term);
+      setSearchResultScope(searchScope);
+      setSearchError(null);
+      setSearching(false);
+    };
+    if (!networkOnline || cached) {
       queueMicrotask(() => {
         if (controller.signal.aborted) return;
-        setRemoteResults(mapApiTracks(cached.tracks || []));
-        setSearchArtists(Array.isArray(cached.artists) ? cached.artists : []);
-        setSearchAlbums(Array.isArray(cached.albums) ? cached.albums : []);
-        setSearchHasMore({ tracks: Boolean(cached.hasMore?.tracks), artists: Boolean(cached.hasMore?.artists), albums: Boolean(cached.hasMore?.albums) });
-        setSearchResultQuery(term);
-        setSearchError(null);
-        setBackendReady(true);
-        setSearching(false);
+        if (cached) applyResult(cached);
+        else {
+          setSearching(false);
+          setSearchError(null);
+        }
       });
       return () => controller.abort();
     }
 
+    let requestTimeout: number | undefined;
     const timer = window.setTimeout(() => {
       setSearching(true);
       setSearchError(null);
+      requestTimeout = window.setTimeout(() => {
+        controller.abort();
+        setSearchError("The catalog took too long to respond.");
+        setSearching(false);
+      }, 20_000);
       void fetch(`${localAudioApi()}/search?q=${encodeURIComponent(term)}&limit=${trackLimit}&entityLimit=${entityLimit}&scope=${searchScope}`, { signal: controller.signal })
         .then(async (response) => {
-          const payload = await response.json() as RemoteSearchPayload;
-          if (!response.ok) throw new Error(payload.error || "Search failed.");
-          searchCacheRef.current.delete(cacheKey);
-          searchCacheRef.current.set(cacheKey, payload);
-          if (searchCacheRef.current.size > 48) searchCacheRef.current.delete(searchCacheRef.current.keys().next().value as string);
-          setRemoteResults(mapApiTracks(payload.tracks || []));
-          setSearchArtists(Array.isArray(payload.artists) ? payload.artists : []);
-          setSearchAlbums(Array.isArray(payload.albums) ? payload.albums : []);
-          setSearchHasMore({ tracks: Boolean(payload.hasMore?.tracks), artists: Boolean(payload.hasMore?.artists), albums: Boolean(payload.hasMore?.albums) });
-          setSearchResultQuery(term);
+          if (!response.ok) throw new Error("Search failed.");
+          const payload = await response.json() as RemoteSearchPayload | null;
+          if (!payload || !Array.isArray(payload.tracks) || !Array.isArray(payload.artists) || !Array.isArray(payload.albums)) {
+            throw new Error("The catalog returned an incomplete search response.");
+          }
+          if (controller.signal.aborted) return;
+          const hasMatches = payload.tracks.length > 0 || payload.artists.length > 0 || payload.albums.length > 0;
+          if (hasMatches) {
+            searchCacheRef.current.delete(cacheKey);
+            searchCacheRef.current.set(cacheKey, payload);
+            if (searchCacheRef.current.size > 48) searchCacheRef.current.delete(searchCacheRef.current.keys().next().value as string);
+          }
+          applyResult(payload);
           setBackendReady(true);
         })
-        .catch((error: unknown) => {
+        .catch(() => {
           if (controller.signal.aborted) return;
-          setSearchError(error instanceof Error ? error.message : "Search failed.");
-          setBackendReady(false);
+          setSearchError("Try again to reconnect to the catalog.");
         })
         .finally(() => {
+          window.clearTimeout(requestTimeout);
           if (!controller.signal.aborted) setSearching(false);
         });
-    }, term ? 180 : 0);
+    }, 180);
     return () => {
       controller.abort();
       window.clearTimeout(timer);
+      window.clearTimeout(requestTimeout);
     };
-  }, [query, searchCategory, searchPage, searchRequestId]);
+  }, [networkOnline, query, searchPage, searchRequestId, searchScope]);
 
   useEffect(() => {
     if (!selectedArtist) return;
@@ -4221,7 +4727,7 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
-    if (!profileReady || !backendReady || moodCategories.length) return;
+    if (!profileReady || !backendReady || !networkOnline || moodCategories.length) return;
     const controller = new AbortController();
     let active = true;
     queueMicrotask(() => { if (active) setMoodCategoriesLoading(true); });
@@ -4241,7 +4747,7 @@ export default function HomePage() {
       })
       .finally(() => { if (active) setMoodCategoriesLoading(false); });
     return () => { active = false; controller.abort(); };
-  }, [backendReady, loadMoodCategory, moodCategories.length, profileReady, selectedMoodId]);
+  }, [backendReady, discoverySalt, loadMoodCategory, moodCategories.length, networkOnline, profileReady, selectedMoodId]);
 
   useEffect(() => {
     if (!selectedAlbum?.id) return;
@@ -4289,6 +4795,34 @@ export default function HomePage() {
   }, [backendReady, selectedAlbum]);
 
   const lyricsVisible = detailOpen || visualizerOpen;
+  useEffect(() => {
+    let id = sessionStorage.getItem("luma-presence-id") || "";
+    if (!/^[0-9a-f]{32}$/.test(id)) {
+      const bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      id = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+      sessionStorage.setItem("luma-presence-id", id);
+    }
+    let lastSent = 0;
+    const send = () => {
+      const now = Date.now();
+      if (now - lastSent < 60_000) return;
+      lastSent = now;
+      void fetch("/api/luma/presence", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, profileId: profileReady ? getListenerProfileId() : "" }), cache: "no-store",
+      }).then((response) => {
+        if (!response.ok && lastSent === now) lastSent = 0;
+      }).catch(() => { if (lastSent === now) lastSent = 0; });
+    };
+    send();
+    const interval = window.setInterval(send, 60_000);
+    document.addEventListener("visibilitychange", send);
+    // Browsers may throttle timers in background tabs while media events
+    // continue; use those events as another opportunity for the same signal.
+    document.addEventListener("timeupdate", send, true);
+    return () => { window.clearInterval(interval); document.removeEventListener("visibilitychange", send); document.removeEventListener("timeupdate", send, true); };
+  }, [profileReady, profileName, playing]);
   const lyricsDuration = fallbackMinutes * 60 + fallbackSeconds || timelineDuration;
   useEffect(() => {
     if (!lyricsVisible) return;
@@ -4310,38 +4844,47 @@ export default function HomePage() {
         if (!controller.signal.aborted) setLyricsLoading(false);
       });
     return () => controller.abort();
-  }, [current.album, current.artist, current.title, current.videoId, lyricsDuration, lyricsVisible]);
+  }, [current, lyricsDuration, lyricsVisible]);
 
   useEffect(() => {
-    if (!detailOpen || !backendReady) return;
+    if (!detailOpen) return;
     let active = true;
+    if (!networkOnline || maintenanceMode.enabled || !backendReady) {
+      queueMicrotask(() => {
+        if (!active) return;
+        setSuggestionsLoading(false);
+        setSuggestionsError(false);
+      });
+      return () => { active = false; };
+    }
     const cachedSuggestions = suggestionCacheRef.current.get(current.videoId) || [];
+    const hasCachedSuggestions = suggestionCacheRef.current.has(current.videoId);
     const pendingRecommendations = [...recommendationRequestRef.current.entries()]
       .find(([key]) => key.startsWith(`${current.videoId}:`))?.[1];
     const suggestionsRequest = pendingRecommendations
-      || (suggestionCacheRef.current.has(current.videoId)
+      || (hasCachedSuggestions
         ? Promise.resolve(cachedSuggestions)
         : requestTrackRecommendations(current, [current.videoId]));
-    queueMicrotask(() => {
-      if (!active) return;
-      setSuggestionsLoading(true);
-      setTrackSuggestions(cachedSuggestions);
-    });
+    setTrackSuggestions(cachedSuggestions);
+    setSuggestionsLoading(!hasCachedSuggestions || Boolean(pendingRecommendations));
+    setSuggestionsError(false);
 
     void suggestionsRequest
       .then((contextual) => {
         if (!active) return;
         setTrackSuggestions(contextual);
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (active && queueModeRef.current === "discovery") setSuggestionsError(true);
+      })
       .finally(() => {
         if (active) setSuggestionsLoading(false);
       });
     return () => { active = false; };
-  }, [backendReady, current, detailOpen, requestTrackRecommendations]);
+  }, [backendReady, current, detailOpen, maintenanceMode.enabled, networkOnline, requestTrackRecommendations]);
 
   const flushPendingLibrarySync = useCallback(async (profileId: string) => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !navigator.onLine) return;
     const pendingKey = `${PENDING_LIBRARY_SYNC_PREFIX}${profileId}`;
     const syncing = profilesSyncingRef.current;
     if (syncing.has(profileId) || !localStorage.getItem(pendingKey)) return;
@@ -4356,25 +4899,36 @@ export default function HomePage() {
       const localLibrary = JSON.parse(localJson || "{}") as SavedProfile;
       const url = `${localAudioApi()}/profile?profile=${encodeURIComponent(profileId)}`;
       const headers = { "Content-Type": "application/json", "x-luma-device-id": getListenerDeviceId() };
-      const remoteResponse = await fetch(url, { cache: "no-store", credentials: "same-origin", headers });
+      const remoteResponse = await fetch(url, {
+        cache: "no-store",
+        credentials: "same-origin",
+        headers,
+        signal: AbortSignal.timeout(LIBRARY_SYNC_TIMEOUT_MS),
+      });
       const remoteResult = await remoteResponse.json().catch(() => null) as { profile?: SavedProfile; error?: string; code?: string } | null;
       if (!remoteResponse.ok) {
         if (isGoogleSessionExpired(remoteResponse.status, remoteResult?.code, remoteResult?.error)) markGoogleSessionExpired();
         throw new ListenerProfileRequestError(remoteResult?.error || "Could not read the saved library before syncing.", remoteResponse.status, remoteResult?.code);
       }
+      const remoteLibrary = remoteResult?.profile;
+      if (!remoteLibrary || typeof remoteLibrary !== "object" || Array.isArray(remoteLibrary)) {
+        throw new Error("Luma did not receive the saved library.");
+      }
       if (localStorage.getItem(pendingKey) !== revision) return;
-      const merged = mergeSavedProfiles(remoteResult?.profile || {}, localLibrary);
+      const merged = mergeSavedProfiles(remoteLibrary, localLibrary, { preferIncomingQueue: true });
       const response = await fetch(url, {
         method: "POST",
         credentials: "same-origin",
         headers,
         body: JSON.stringify(merged),
+        signal: AbortSignal.timeout(LIBRARY_SYNC_TIMEOUT_MS),
       });
-      const saveResult = await response.json().catch(() => null) as { error?: string; code?: string } | null;
+      const saveResult = await response.json().catch(() => null) as { ok?: boolean; error?: string; code?: string } | null;
       if (!response.ok) {
         if (isGoogleSessionExpired(response.status, saveResult?.code, saveResult?.error)) markGoogleSessionExpired();
         throw new ListenerProfileRequestError(saveResult?.error || "Could not sync the saved library.", response.status, saveResult?.code);
       }
+      if (saveResult?.ok !== true) throw new Error("Luma did not confirm that the library was saved.");
 
       // A newer local edit may have happened while this request was in flight.
       // Do not let its older response replace the latest offline-first snapshot.
@@ -4407,13 +4961,15 @@ export default function HomePage() {
     profileSaveInFlightRef.current = saveRequest;
     try {
       await saveRequest;
-    } catch {
+    } catch (error) {
       if (getListenerProfileId() === profileId) {
         setLibrarySyncPending(true);
         toast.error(
-          navigator.onLine
-            ? "Your favorites are saved on this device. Luma will retry syncing them when the audio service is available."
-            : "Your favorites are saved on this device. Luma will sync them when your connection returns.",
+          error instanceof ListenerProfileRequestError && error.status === 413
+            ? "This library snapshot is too large to sync. Your changes are saved on this device."
+            : navigator.onLine
+              ? "Your library changes are saved on this device. Luma will retry syncing them."
+              : "Your library changes are saved on this device and will sync when your connection returns.",
           { id: "luma-profile-sync" },
         );
       }
@@ -4438,8 +4994,9 @@ export default function HomePage() {
       if (!pendingIds.length || !navigator.onLine || document.visibilityState === "hidden" || checking || profileSaveTimeoutRef.current !== null) return;
       checking = true;
       try {
-        const response = await fetch(`${localAudioApi()}/health`, { cache: "no-store" });
-        if (!response.ok) return;
+        const response = await fetch(`${localAudioApi()}/health`, { cache: "no-store", signal: AbortSignal.timeout(4_000) });
+        const health = response.ok ? await response.json() as { ok?: boolean } | null : null;
+        if (!active || health?.ok !== true) return;
         setBackendReady(true);
         for (const profileId of pendingIds) {
           if (!active) break;
@@ -4470,13 +5027,22 @@ export default function HomePage() {
 
   useEffect(() => {
     if (!profileReady || !startupResolved) return;
-    if (!backendReady || query.trim()) {
+    if (!backendReady || !networkOnline || maintenanceMode.enabled || query.trim()) {
       let active = true;
       queueMicrotask(() => { if (active) setRecommendationsLoading(false); });
       return () => { active = false; };
     }
     const controller = new AbortController();
-    queueMicrotask(() => { if (!controller.signal.aborted) setRecommendationsLoading(true); });
+    const timeout = window.setTimeout(() => {
+      controller.abort();
+      setRecommendationsError("Recommendations took too long to load.");
+      setRecommendationsLoading(false);
+    }, 12_000);
+    queueMicrotask(() => {
+      if (controller.signal.aborted) return;
+      setRecommendationsError("");
+      setRecommendationsLoading(true);
+    });
     const storedSeeds = JSON.parse(tasteTrackKey) as Array<{ videoId: string; title: string; artist: string }>;
     const seedTracks = storedSeeds.length ? storedSeeds : [{ videoId: current.videoId, title: current.title, artist: current.artist }];
     const seed = seedTracks.map((track) => track.artist).join("|") || tasteSeedKey || current.artist;
@@ -4493,6 +5059,7 @@ export default function HomePage() {
       .then(async (response) => {
         const payload = await response.json() as { tracks?: ApiTrack[]; error?: string };
         if (!response.ok) throw new Error(payload.error || "Recommendations failed.");
+        if (controller.signal.aborted) return;
         const incoming = mapApiTracks(payload.tracks || []);
         const seedRecordingKeys = new Set([
           current,
@@ -4505,28 +5072,39 @@ export default function HomePage() {
         setRecommendationsExhausted(freshRecommendations.length === 0);
         setBackendReady(true);
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (!controller.signal.aborted) setRecommendationsError("Couldn’t refresh recommendations.");
+      })
       .finally(() => {
+        window.clearTimeout(timeout);
         if (!controller.signal.aborted) setRecommendationsLoading(false);
       });
-    return () => controller.abort();
-  }, [backendReady, current, discoverySalt, listeningHistory, playbackHistory, profileReady, query, startupResolved, tasteSeedKey, tasteTrackKey]);
+    return () => {
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [backendReady, current, discoverySalt, listeningHistory, maintenanceMode.enabled, networkOnline, playbackHistory, profileReady, query, startupResolved, tasteSeedKey, tasteTrackKey]);
 
   useEffect(() => {
-    queueRef.current = results;
     availableTracksRef.current = catalog;
-  }, [catalog, results]);
+  }, [catalog]);
 
   useEffect(() => {
-    if (!backendReady || !playing || maintenanceMode.enabled || !upNext[0]) return;
-    warmTrack(upNext[0]);
-  }, [backendReady, maintenanceMode.enabled, playing, upNext, warmTrack]);
+    if (!backendReady || !networkOnline || !playing || maintenanceMode.enabled || !djNextTrack || playableWithoutNetwork(djNextTrack)) return;
+    warmTrack(djNextTrack);
+  }, [backendReady, djNextTrack, maintenanceMode.enabled, networkOnline, playableWithoutNetwork, playing, warmTrack]);
 
   useEffect(() => {
     if (!profileReady || !startupResolved) return;
+    const listenerId = readSelectedListenerProfileId();
+    if (!listenerId || !hasActiveListenerSession(listenerId)) return;
+    if (!readListenerProfiles().some((profile) => profile.id === listenerId)) return;
     currentRef.current = current;
     const persistentCurrent = current.localUrl ? tracks[0] : current;
     const persistentHistory = listeningHistory.filter((item) => !item.track.localUrl);
+    const persistentPlaybackHistory = playbackHistory.filter((track) => !track.localUrl);
+    const persistentQueue = upNext.filter((track) => !track.localUrl).slice(0, 1000);
+    const persistedIds = new Set(persistentQueue.map((track) => track.videoId));
     const payload: SavedProfile = {
       liked,
       removedLikedIds,
@@ -4535,8 +5113,8 @@ export default function HomePage() {
       current: persistentCurrent,
       volume,
       listeningHistory: persistentHistory,
-      playbackHistory: playbackHistory.filter((track) => !track.localUrl),
-      historyCursor,
+      playbackHistory: persistentPlaybackHistory,
+      historyCursor: Math.max(0, playbackHistory.slice(0, historyCursor + 1).filter((track) => !track.localUrl).length - 1),
       playlists: playlists.map((playlist) => ({ ...playlist, tracks: playlist.tracks.filter((track) => !track.localUrl) })),
       removedPlaylistIds,
       profileName,
@@ -4548,9 +5126,12 @@ export default function HomePage() {
       profileAccent,
       notificationsRead,
       darkMode,
-      upNext: upNext.filter((track) => !track.localUrl),
+      upNext: persistentQueue,
+      manualQueueVideoIds: manualQueueVideoIds.filter((id) => persistedIds.has(id)),
+      queueIsLikedCollection: false,
+      queueIsFixedSelection: queueMode === "collection",
+      queueManuallyCleared: queueMode === "manual",
     };
-    const listenerId = getListenerProfileId();
     localStorage.setItem(`luma-profile:${listenerId}`, JSON.stringify(payload));
     const pendingKey = `${PENDING_LIBRARY_SYNC_PREFIX}${listenerId}`;
     const revision = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -4584,7 +5165,7 @@ export default function HomePage() {
       if (profileSaveTimeoutRef.current !== null) window.clearTimeout(profileSaveTimeoutRef.current);
       profileSaveTimeoutRef.current = null;
     };
-  }, [current, darkMode, flushPendingLibrarySync, googleEmail, historyCursor, liked, likedChanges, likedTracks, listeningHistory, notificationsRead, playbackHistory, playlists, profileAccent, profileAvatar, profileEmail, profileName, profileReady, publicProfileEnabled, removedLikedIds, removedPlaylistIds, startupResolved, upNext, volume]);
+  }, [current, darkMode, flushPendingLibrarySync, googleEmail, historyCursor, liked, likedChanges, likedTracks, listeningHistory, notificationsRead, playbackHistory, playlists, profileAccent, profileAvatar, profileEmail, profileName, profileReady, publicProfileEnabled, removedLikedIds, removedPlaylistIds, startupResolved, manualQueueVideoIds, queueMode, upNext, volume]);
 
   useEffect(() => {
     if (!themeReady) return;
@@ -4597,9 +5178,10 @@ export default function HomePage() {
   }, [darkMode, themeReady]);
 
   useEffect(() => {
-    if (!("mediaSession" in navigator)) return;
+    if (!profileReady || !("mediaSession" in navigator)) return;
+    const mediaSession = navigator.mediaSession;
     const coverSrc = current.cover ? artworkUrl(current.cover, 720) : "/icon-512.png";
-    navigator.mediaSession.metadata = new MediaMetadata({
+    if (typeof MediaMetadata === "function") mediaSession.metadata = new MediaMetadata({
       title: current.title,
       artist: current.artist,
       album: current.album,
@@ -4608,28 +5190,33 @@ export default function HomePage() {
         { src: "/icon-192.png", sizes: "192x192", type: "image/png" },
       ],
     });
-    navigator.mediaSession.playbackState = playing ? "playing" : "paused";
-    navigator.mediaSession.setActionHandler("play", () => void audioRef.current?.play());
-    navigator.mediaSession.setActionHandler("pause", () => audioRef.current?.pause());
-    navigator.mediaSession.setActionHandler("previoustrack", () => stepTrack(-1));
-    navigator.mediaSession.setActionHandler("nexttrack", () => stepTrack(1));
-    try {
-      navigator.mediaSession.setActionHandler("seekto", (details) => {
+    mediaSession.playbackState = playing ? "playing" : "paused";
+    const actions: [MediaSessionAction, MediaSessionActionHandler][] = [
+      ["play", resumePlayback],
+      ["pause", pausePlayback],
+      ["previoustrack", () => stepTrack(-1, true)],
+      ["nexttrack", () => stepTrack(1, true)],
+      ["seekto", (details) => {
         if (typeof details.seekTime === "number" && audioRef.current) {
           audioRef.current.currentTime = details.seekTime;
         }
-      });
-    } catch {
-      // Older WebKit versions may not support seekto.
+      }],
+    ];
+    const registered: MediaSessionAction[] = [];
+    for (const [action, handler] of actions) {
+      try {
+        mediaSession.setActionHandler(action, handler);
+        registered.push(action);
+      } catch {
+        // Media Session can expose only a subset of the available actions.
+      }
     }
     return () => {
-      navigator.mediaSession.setActionHandler("play", null);
-      navigator.mediaSession.setActionHandler("pause", null);
-      navigator.mediaSession.setActionHandler("previoustrack", null);
-      navigator.mediaSession.setActionHandler("nexttrack", null);
-      try { navigator.mediaSession.setActionHandler("seekto", null); } catch {}
+      for (const action of registered) mediaSession.setActionHandler(action, null);
+      mediaSession.metadata = null;
+      mediaSession.playbackState = "none";
     };
-  }, [current, playing, stepTrack]);
+  }, [current, pausePlayback, playing, profileReady, resumePlayback, stepTrack]);
 
   useEffect(() => {
     const context = (document as Document & { modelContext?: ModelContext }).modelContext;
@@ -4654,17 +5241,42 @@ export default function HomePage() {
   };
 
   useEffect(() => {
-    if (!backendReady) return;
     let active = true;
+    if (!backendReady) {
+      queueMicrotask(() => {
+        if (!active) return;
+        setEntitlementResolved(true);
+        setIsFounder(false);
+        setVisualizerMode((mode) => mode === "radial" || mode === "horizon" ? "standard" : mode);
+        setVisualizerGain((gain) => gain === "overdrive" ? "balanced" : gain);
+      });
+      return () => { active = false; };
+    }
+    queueMicrotask(() => {
+      if (!active) return;
+      setEntitlementResolved(false);
+      setIsFounder(false);
+      setVisualizerMode((mode) => mode === "radial" || mode === "horizon" ? "standard" : mode);
+      setVisualizerGain((gain) => gain === "overdrive" ? "balanced" : gain);
+    });
     fetch("/api/luma/entitlement", { cache: "no-store" })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: { founder?: boolean } | null) => {
-        if (active && data && typeof data.founder === "boolean") {
-          setIsFounder(data.founder);
+      .then((res) => (res.ok ? (res.json() as Promise<{ founder?: boolean } | null>) : null))
+      .then((data) => {
+        if (!active) return;
+        const founder = data?.founder === true;
+        setIsFounder(founder);
+        if (founder) {
+          const savedMode = localStorage.getItem("luma:visualizer-mode");
+          const savedGain = localStorage.getItem("luma:visualizer-gain");
+          if (savedMode === "standard" || savedMode === "spectrum" || savedMode === "radial" || savedMode === "horizon") setVisualizerMode(savedMode);
+          if (savedGain === "calm" || savedGain === "balanced" || savedGain === "overdrive") setVisualizerGain(savedGain);
         }
       })
       .catch(() => {
         if (active) setIsFounder(false);
+      })
+      .finally(() => {
+        if (active) setEntitlementResolved(true);
       });
     return () => {
       active = false;
@@ -4672,14 +5284,48 @@ export default function HomePage() {
   }, [backendReady, googleEmail, googleSessionEmail]);
 
   const disconnectGoogleAccount = useCallback(async () => {
+    const response = await fetch("/api/auth/google", { method: "DELETE", cache: "no-store", credentials: "same-origin" }).catch(() => null);
+    if (!response?.ok) {
+      toast.warning("Couldn’t disconnect Google", {
+        description: "Check your connection and try again.",
+      });
+      return;
+    }
+    pausePlayback();
+    setProfileReady(false);
+    if (profileSaveTimeoutRef.current !== null) {
+      window.clearTimeout(profileSaveTimeoutRef.current);
+      profileSaveTimeoutRef.current = null;
+    }
+    if (profileIdentitySyncTimeoutRef.current !== null) {
+      window.clearTimeout(profileIdentitySyncTimeoutRef.current);
+      profileIdentitySyncTimeoutRef.current = null;
+    }
+    profileIdentityDirtyRef.current = false;
     googleAccessTokenRef.current = "";
+    googleSessionRevisionRef.current += 1;
     setGoogleSessionEmail("");
     setGoogleEmail("");
     setProfileEmail("");
+    setIsFounder(false);
     setGoogleSessionExpired(false);
+    setProfileOpen(false);
+    const profiles = readListenerProfiles();
+    const googleProfiles = profiles.filter((profile) => profile.familySynced || profile.googleLinked || Boolean(readListenerIdentity(profile.id).googleEmail));
+    const previouslyHidden = (() => {
+      try {
+        const ids = JSON.parse(localStorage.getItem("luma-disconnected-google-profiles") || "[]");
+        return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+      } catch { return []; }
+    })();
+    const hidden = [...new Set([...previouslyHidden, ...googleProfiles.map((profile) => profile.id)])];
+    try { localStorage.setItem("luma-disconnected-google-profiles", JSON.stringify(hidden)); } catch { /* Keep the current screen correct even if storage is full. */ }
+    setDisconnectedGoogleProfiles(hidden);
+    setListenerProfiles(profiles.filter((profile) => !hidden.includes(profile.id)));
     try {
       const profileId = readSelectedListenerProfileId();
-      if (profileId) {
+      const activeProfile = profileId ? readListenerProfiles().find((item) => item.id === profileId) : undefined;
+      if (profileId && !activeProfile?.familySynced) {
         const identity = readListenerIdentity(profileId);
         writeListenerIdentity({ ...identity, email: "", googleEmail: "", googleName: "" }, profileId);
         const raw = localStorage.getItem(`luma-profile:${profileId}`);
@@ -4688,15 +5334,15 @@ export default function HomePage() {
           localStorage.setItem(`luma-profile:${profileId}`, JSON.stringify({ ...parsed, profileEmail: "", googleEmail: "", googleName: "" }));
         }
       }
-      await fetch("/api/auth/google", { method: "DELETE" }).catch(() => undefined);
+      clearActiveListenerSession();
     } catch {
-      /* Local state is already cleared */
+      clearActiveListenerSession();
     }
     toast.success("Google account disconnected", {
-      description: "You can now connect another Google account or switch listener.",
+      description: "Choose a listener or sign in with another Google account.",
     });
     setProfileSelectionRequired(true);
-  }, []);
+  }, [pausePlayback, setListenerProfiles, setProfileOpen]);
 
   const markProfileIdentityEdited = useCallback(() => {
     profileIdentityDirtyRef.current = true;
@@ -4764,7 +5410,7 @@ export default function HomePage() {
     } finally {
       if (profileIdentitySyncInFlightRef.current === request) profileIdentitySyncInFlightRef.current = null;
     }
-  }, [backendReady, googleEmail, profileAccent, profileAvatar, profileEmail, profileName]);
+  }, [backendReady, googleEmail, profileAccent, profileAvatar, profileEmail, profileName, setListenerProfiles]);
 
   useEffect(() => {
     if (!profileReady || !startupResolved || !profileIdentityDirtyRef.current) return;
@@ -4793,62 +5439,64 @@ export default function HomePage() {
     }
   };
 
-  const connectGoogleProfile = async (): Promise<{ status: "linked" | "connected"; email: string } | null> => {
+  const connectGoogleProfile = async (expectedEmail = "", keepListener = false): Promise<{ status: "linked" | "connected"; email: string } | null> => {
     if (!googleConfigured) {
       setIdentityNotice("Google needs a web Client ID before it can connect. Add NEXT_PUBLIC_GOOGLE_CLIENT_ID to .env, then rebuild the app.");
       return null;
     }
     setIdentityNotice("Opening Google…");
     try {
-      const googleProfile = await signInWithGoogle();
-      if (googleEmail && googleEmail.toLocaleLowerCase() !== googleProfile.email.toLocaleLowerCase()) {
-        setGoogleSessionEmail(googleProfile.email);
-        setIdentityNotice("Use the same Google account already linked to this listener. Luma left its library unchanged.");
-        return null;
+      const googleProfile = await signInWithGoogle(expectedEmail);
+      const session = await fetchGoogleSession(AbortSignal.timeout(12_000));
+      if (!session.authenticated || session.email?.toLowerCase() !== googleProfile.email.toLowerCase()) {
+        throw new Error("Google verified your account, but this browser did not keep the Luma session. Check that first-party cookies are allowed for this address, then reconnect.");
       }
+      googleSessionRevisionRef.current += 1;
       clearGoogleSessionExpired();
       setGoogleSessionEmail(googleProfile.email);
-      const activeProfileId = getListenerProfileId();
+      setBackendReady(true);
+      const activeProfileId = readSelectedListenerProfileId() || getListenerProfileId();
+      const activeProfile = readListenerProfiles().find((profile) => profile.id === activeProfileId);
+      const activeIdentity = readListenerIdentity(activeProfileId);
+      if (keepListener && activeProfile) {
+        const remoteProfiles = await fetchListenerProfiles();
+        restoreGoogleProfilesForSession(remoteProfiles);
+        const synced = remoteProfiles.find((entry) => entry.id === activeProfileId && entry.familySynced);
+        if (synced) {
+          const remoteIds = new Set(remoteProfiles.map((entry) => entry.id));
+          const deviceProfiles = readListenerProfiles().filter((entry) => !entry.familySynced && !remoteIds.has(entry.id));
+          replaceListenerProfiles([...deviceProfiles, ...remoteProfiles]);
+          writeListenerIdentity({ ...activeIdentity, email: googleProfile.email, googleEmail: googleProfile.email, googleName: googleProfile.name }, activeProfileId);
+          setListenerProfiles(readListenerProfiles());
+          setGoogleEmail(googleProfile.email);
+          setProfileEmail(googleProfile.email);
+          googleAccessTokenRef.current = "";
+          setIdentityNotice(`${synced.name} is connected. This listener will keep syncing across devices.`);
+          toast.success("Google sync is on", { description: synced.name, id: "luma-google-reconnect" });
+          return { status: "linked", email: googleProfile.email };
+        }
+        if (activeProfile.familySynced) throw new Error("This listener wasn’t found in the connected Google family. Check that you chose its linked account.");
+        googleAccessTokenRef.current = googleProfile.accessToken;
+        return { status: "connected", email: googleProfile.email };
+      }
+      const existingOwnerEmail = (googleEmail || activeIdentity.googleEmail || "").trim().toLocaleLowerCase();
+      const incomingEmailLower = googleProfile.email.trim().toLocaleLowerCase();
+      const switchingFromAnotherGoogle = Boolean(
+        (existingOwnerEmail && existingOwnerEmail !== incomingEmailLower)
+        || (activeProfile?.familySynced && googleProfile.profileId !== activeProfileId && existingOwnerEmail !== incomingEmailLower),
+      );
+
       if (googleProfile.profileId) {
-        if (!backendReady) throw new Error("Google verified your account, but Luma is offline. Reconnect to merge this device's library.");
         if (profileSaveTimeoutRef.current !== null) {
           window.clearTimeout(profileSaveTimeoutRef.current);
           profileSaveTimeoutRef.current = null;
         }
+        profileIdentityDirtyRef.current = false;
         await profileSaveInFlightRef.current;
         const remoteProfiles = await fetchListenerProfiles();
+        restoreGoogleProfilesForSession(remoteProfiles);
         const googleLibraryProfile = remoteProfiles.find((profile) => profile.id === googleProfile.profileId);
         if (!googleLibraryProfile) throw new Error("Google verified this account, but its saved library could not be loaded. Your local library is unchanged.");
-
-        const activeProfile = readListenerProfiles().find((profile) => profile.id === activeProfileId);
-        if (!activeProfile) throw new Error("Luma could not find the listener profile currently open. Your library was left unchanged.");
-        const name = profileDraft.trim().slice(0, 60) || profileName.trim().slice(0, 60) || activeProfile.name;
-        // This flow resolves to the Google account's primary listener. Keep
-        // that listener's own photo instead of copying the currently selected
-        // family member's photo onto it.
-        const avatar = googleLibraryProfile.avatarDataUrl || googleProfile.picture || "";
-        const localLibrary: SavedProfile = {
-          liked,
-          removedLikedIds,
-          likedChanges,
-          likedTracks: likedTracks.filter((track) => !track.localUrl),
-          current: current.localUrl ? tracks[0] : current,
-          volume,
-          listeningHistory: listeningHistory.filter((item) => !item.track.localUrl),
-          playbackHistory: playbackHistory.filter((track) => !track.localUrl),
-          historyCursor,
-          playlists: playlists.map((playlist) => ({ ...playlist, tracks: playlist.tracks.filter((track) => !track.localUrl) })),
-          removedPlaylistIds,
-          profileName: name,
-          profileEmail: googleProfile.email,
-          profileAvatar: avatar,
-          googleEmail: googleProfile.email,
-          googleName: googleProfile.name,
-          profileAccent,
-          notificationsRead,
-          darkMode,
-          upNext: upNext.filter((track) => !track.localUrl),
-        };
 
         const remoteResponse = await fetch(`${localAudioApi()}/profile?profile=${encodeURIComponent(googleLibraryProfile.id)}`, { cache: "no-store", credentials: "same-origin", headers: { "x-luma-device-id": getListenerDeviceId() } });
         const remoteResult = await remoteResponse.json().catch(() => null) as { profile?: SavedProfile; error?: string; code?: string } | null;
@@ -4857,59 +5505,172 @@ export default function HomePage() {
           throw new ListenerProfileRequestError(remoteResult?.error || "Google's saved library could not be read. Your local library is unchanged.", remoteResponse.status, remoteResult?.code);
         }
         const targetLibrary = remoteResult?.profile || {};
-        const mergedLibrary = mergeSavedProfiles(targetLibrary, localLibrary);
-        const targetName = targetLibrary.profileName?.trim() || name;
-        const targetAvatar = targetLibrary.profileAvatar || avatar || "";
-        const syncedLibrary: SavedProfile = {
-          ...mergedLibrary,
-          profileName: targetName,
-          profileEmail: googleProfile.email,
-          profileAvatar: targetAvatar,
-          googleEmail: googleProfile.email,
-          googleName: googleProfile.name,
-        };
-        const targetProfile = { ...googleLibraryProfile, name: targetName, avatarDataUrl: targetAvatar, syncPending: true };
+        const shouldMergeActiveLibrary = Boolean(
+          activeProfile
+          && !switchingFromAnotherGoogle
+          && (activeProfileId === googleLibraryProfile.id || !activeProfile.familySynced),
+        );
+        const fallbackName = shouldMergeActiveLibrary
+          ? (profileDraft.trim().slice(0, 60) || profileName.trim().slice(0, 60) || activeProfile?.name || googleProfile.name)
+          : (googleLibraryProfile.name || googleProfile.name);
+        const avatar = googleLibraryProfile.avatarDataUrl || targetLibrary.profileAvatar || googleProfile.picture || "";
 
-        await saveListenerProfileRemote(targetProfile, googleProfile.accessToken);
-        const libraryResponse = await fetch(`${localAudioApi()}/profile?profile=${encodeURIComponent(googleLibraryProfile.id)}`, {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json", "x-luma-device-id": getListenerDeviceId() },
-          body: JSON.stringify(syncedLibrary),
-        });
-        const libraryResult = await libraryResponse.json().catch(() => null) as { error?: string; code?: string } | null;
-        if (!libraryResponse.ok) {
-          if (isGoogleSessionExpired(libraryResponse.status, libraryResult?.code, libraryResult?.error)) markGoogleSessionExpired();
-          throw new ListenerProfileRequestError(libraryResult?.error || "The merged library could not be saved. Your local copy is still available.", libraryResponse.status, libraryResult?.code);
+        let syncedLibrary: SavedProfile;
+        if (shouldMergeActiveLibrary) {
+          const localLibrary: SavedProfile = {
+            liked,
+            removedLikedIds,
+            likedChanges,
+            likedTracks: likedTracks.filter((track) => !track.localUrl),
+            current: current.localUrl ? tracks[0] : current,
+            volume,
+            listeningHistory: listeningHistory.filter((item) => !item.track.localUrl),
+            playbackHistory: playbackHistory.filter((track) => !track.localUrl),
+            historyCursor,
+            playlists: playlists.map((playlist) => ({ ...playlist, tracks: playlist.tracks.filter((track) => !track.localUrl) })),
+            removedPlaylistIds,
+            profileName: fallbackName,
+            profileEmail: googleProfile.email,
+            profileAvatar: avatar,
+            googleEmail: googleProfile.email,
+            googleName: googleProfile.name,
+            profileAccent,
+            notificationsRead,
+            darkMode,
+            upNext: upNext.filter((track) => !track.localUrl),
+          };
+          const mergedLibrary = mergeSavedProfiles(targetLibrary, localLibrary);
+          const targetName = targetLibrary.profileName?.trim() || fallbackName;
+          const targetAvatar = targetLibrary.profileAvatar || avatar || "";
+          syncedLibrary = {
+            ...mergedLibrary,
+            profileName: targetName,
+            profileEmail: googleProfile.email,
+            profileAvatar: targetAvatar,
+            googleEmail: googleProfile.email,
+            googleName: googleProfile.name,
+          };
+          const targetProfile = { ...googleLibraryProfile, name: targetName, avatarDataUrl: targetAvatar, syncPending: true };
+          await saveListenerProfileRemote(targetProfile, googleProfile.accessToken);
+          const libraryResponse = await fetch(`${localAudioApi()}/profile?profile=${encodeURIComponent(googleLibraryProfile.id)}`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "x-luma-device-id": getListenerDeviceId() },
+            body: JSON.stringify(syncedLibrary),
+          });
+          const libraryResult = await libraryResponse.json().catch(() => null) as { error?: string; code?: string } | null;
+          if (!libraryResponse.ok) {
+            if (isGoogleSessionExpired(libraryResponse.status, libraryResult?.code, libraryResult?.error)) markGoogleSessionExpired();
+            throw new ListenerProfileRequestError(libraryResult?.error || "The merged library could not be saved. Your local copy is still available.", libraryResponse.status, libraryResult?.code);
+          }
+        } else {
+          const targetName = targetLibrary.profileName?.trim() || fallbackName;
+          const targetAvatar = targetLibrary.profileAvatar || avatar || "";
+          syncedLibrary = {
+            ...targetLibrary,
+            profileName: targetName,
+            profileEmail: googleProfile.email,
+            profileAvatar: targetAvatar,
+            googleEmail: googleProfile.email,
+            googleName: googleProfile.name,
+          };
         }
 
+        const resolvedName = syncedLibrary.profileName || fallbackName;
+        const resolvedAvatar = syncedLibrary.profileAvatar || avatar || "";
+        try {
+          localStorage.setItem(`luma-profile:${googleLibraryProfile.id}`, JSON.stringify(syncedLibrary));
+        } catch {
+          /* Remote hydration still applies on reload if storage quota is full. */
+        }
         markListenerProfileSynced(googleLibraryProfile.id);
-        const refreshedProfiles = await fetchListenerProfiles().catch(() => []);
-        replaceListenerProfiles([...readListenerProfiles(), ...refreshedProfiles]);
-        const updatedTarget = readListenerProfiles().find((profile) => profile.id === googleLibraryProfile.id) || { ...targetProfile, familySynced: true, syncPending: false };
-        saveListenerProfile({ ...updatedTarget, familySynced: true, syncPending: false });
+        const refreshedProfiles = await fetchListenerProfiles().catch(() => remoteProfiles);
+        restoreGoogleProfilesForSession(refreshedProfiles);
+        const refreshedIds = new Set(refreshedProfiles.map((profile) => profile.id));
+        const localOnlyProfiles = readListenerProfiles().filter((profile) => !profile.familySynced && !refreshedIds.has(profile.id));
+        replaceListenerProfiles([...localOnlyProfiles, ...refreshedProfiles]);
+        const updatedTarget = readListenerProfiles().find((profile) => profile.id === googleLibraryProfile.id) || { ...googleLibraryProfile, name: resolvedName, avatarDataUrl: resolvedAvatar, familySynced: true, syncPending: false };
+        saveListenerProfile({ ...updatedTarget, name: resolvedName, avatarDataUrl: resolvedAvatar, familySynced: true, syncPending: false });
         const targetIdentity = readListenerIdentity(googleLibraryProfile.id);
         writeListenerIdentity({
           ...targetIdentity,
-          name: targetName,
+          name: resolvedName,
           email: googleProfile.email,
-          avatarDataUrl: targetAvatar,
+          avatarDataUrl: resolvedAvatar,
           googleEmail: googleProfile.email,
           googleName: googleProfile.name,
           createdAt: targetIdentity.createdAt || googleLibraryProfile.createdAt,
         }, googleLibraryProfile.id);
         googleAccessTokenRef.current = "";
         setGoogleEmail(googleProfile.email);
-        setProfileName(targetName);
-        setProfileDraft(targetName);
+        setProfileName(resolvedName);
+        setProfileDraft(resolvedName);
         setProfileEmail(googleProfile.email);
-        setProfileAvatar(targetAvatar);
+        setProfileAvatar(resolvedAvatar);
         setListenerProfiles(readListenerProfiles());
-        setIdentityNotice(`Google library synced. ${syncedLibrary.liked?.length || 0} liked songs and ${syncedLibrary.playlists?.length || 0} playlists are now on this account.`);
+        setIdentityNotice(`Switched to ${googleProfile.email}. ${syncedLibrary.liked?.length || 0} liked songs and ${syncedLibrary.playlists?.length || 0} playlists loaded.`);
         clearGoogleSessionExpired();
         activateListenerProfile(googleLibraryProfile.id);
         return { status: "linked", email: googleProfile.email };
       }
+
+      if (switchingFromAnotherGoogle) {
+        if (profileSaveTimeoutRef.current !== null) {
+          window.clearTimeout(profileSaveTimeoutRef.current);
+          profileSaveTimeoutRef.current = null;
+        }
+        profileIdentityDirtyRef.current = false;
+        await profileSaveInFlightRef.current;
+        const freshProfile = createListenerProfile(googleProfile.name || googleProfile.email.split("@")[0], false);
+        const linkedProfile = { ...freshProfile, avatarDataUrl: googleProfile.picture, familySynced: true, syncPending: true };
+        saveListenerProfile(linkedProfile);
+        writeListenerIdentity({
+          name: linkedProfile.name,
+          email: googleProfile.email,
+          avatarDataUrl: googleProfile.picture,
+          googleEmail: googleProfile.email,
+          googleName: googleProfile.name,
+          createdAt: linkedProfile.createdAt,
+        }, linkedProfile.id);
+        const initialLibrary: SavedProfile = {
+          liked: [],
+          likedTracks: [],
+          playlists: [],
+          listeningHistory: [],
+          playbackHistory: [],
+          upNext: [],
+          profileName: linkedProfile.name,
+          profileEmail: googleProfile.email,
+          profileAvatar: googleProfile.picture,
+          googleEmail: googleProfile.email,
+          googleName: googleProfile.name,
+          profileAccent: profileColors[0],
+          darkMode,
+        };
+        try {
+          localStorage.setItem(`luma-profile:${linkedProfile.id}`, JSON.stringify(initialLibrary));
+        } catch { /* Local identity still persists. */ }
+        if (backendReady) {
+          await saveListenerProfileRemote(linkedProfile, googleProfile.accessToken);
+          await fetch(`${localAudioApi()}/profile?profile=${encodeURIComponent(linkedProfile.id)}`, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json", "x-luma-device-id": getListenerDeviceId() },
+            body: JSON.stringify(initialLibrary),
+          }).catch(() => undefined);
+          markListenerProfileSynced(linkedProfile.id);
+          const refreshedProfiles = await fetchListenerProfiles().catch(() => []);
+          restoreGoogleProfilesForSession(refreshedProfiles);
+          const refreshedIds = new Set(refreshedProfiles.map((profile) => profile.id));
+        const localOnlyProfiles = readListenerProfiles().filter((profile) => !profile.familySynced && !refreshedIds.has(profile.id));
+        replaceListenerProfiles([...localOnlyProfiles, ...refreshedProfiles]);
+        }
+        googleAccessTokenRef.current = "";
+        setListenerProfiles(readListenerProfiles());
+        activateListenerProfile(linkedProfile.id);
+        return { status: "linked", email: googleProfile.email };
+      }
+
       googleAccessTokenRef.current = googleProfile.accessToken;
       setGoogleSessionEmail(googleProfile.email);
       if (!profileDraft.trim()) setProfileDraft(googleProfile.name);
@@ -4922,7 +5683,9 @@ export default function HomePage() {
       const responseStatus = error instanceof ListenerProfileRequestError ? error.status : undefined;
       const responseCode = error instanceof ListenerProfileRequestError ? error.code : typeof error === "object" && error && "code" in error ? String(error.code) : undefined;
       if (isGoogleSessionExpired(responseStatus, responseCode, error instanceof Error ? error.message : "")) markGoogleSessionExpired();
-      setIdentityNotice(googleSignInErrorMessage(error));
+      const message = googleSignInErrorMessage(error);
+      setIdentityNotice(message);
+      if (keepListener) toast.error("Couldn’t reconnect Google", { description: message, id: "luma-google-reconnect" });
       return null;
     }
   };
@@ -4957,6 +5720,7 @@ export default function HomePage() {
     setGoogleSessionEmail(googleProfile.email);
     if (googleProfile.profileId) {
       const remoteProfiles = await fetchListenerProfiles();
+      restoreGoogleProfilesForSession(remoteProfiles);
       const linkedProfile = remoteProfiles.find((profile) => profile.id === googleProfile.profileId);
       if (!linkedProfile) throw new Error("Luma verified this Google account but could not load its saved library. Check the connection and try again.");
 
@@ -5002,9 +5766,29 @@ export default function HomePage() {
           if (isGoogleSessionExpired(saveResponse.status, saveResult?.code, saveResult?.error)) markGoogleSessionExpired();
           throw new ListenerProfileRequestError(saveResult?.error || "The local library could not be merged. Its copy remains on this device.", saveResponse.status, saveResult?.code);
         }
+        try {
+          localStorage.setItem(`luma-profile:${linkedProfile.id}`, JSON.stringify(payload));
+        } catch { /* Remote hydration still runs on reload. */ }
+      } else {
+        const response = await fetch(`${localAudioApi()}/profile?profile=${encodeURIComponent(linkedProfile.id)}`, { cache: "no-store", credentials: "same-origin", headers: { "x-luma-device-id": getListenerDeviceId() } }).catch(() => null);
+        const remoteResult = response && response.ok ? await response.json().catch(() => null) as { profile?: SavedProfile } | null : null;
+        if (remoteResult?.profile) {
+          try {
+            localStorage.setItem(`luma-profile:${linkedProfile.id}`, JSON.stringify({
+              ...remoteResult.profile,
+              profileName: remoteResult.profile.profileName?.trim() || linkedProfile.name || googleProfile.name,
+              profileEmail: googleProfile.email,
+              profileAvatar: linkedProfile.avatarDataUrl || remoteResult.profile.profileAvatar || googleProfile.picture || "",
+              googleEmail: googleProfile.email,
+              googleName: googleProfile.name,
+            }));
+          } catch { /* Remote hydration still runs on reload. */ }
+        }
       }
 
-      replaceListenerProfiles([...readListenerProfiles(), ...remoteProfiles]);
+      const remoteIds = new Set(remoteProfiles.map((profile) => profile.id));
+      const localOnlyProfiles = readListenerProfiles().filter((profile) => !profile.familySynced && !remoteIds.has(profile.id));
+      replaceListenerProfiles([...localOnlyProfiles, ...remoteProfiles]);
       const previousIdentity = readListenerIdentity(linkedProfile.id);
       writeListenerIdentity({
         ...previousIdentity,
@@ -5015,14 +5799,14 @@ export default function HomePage() {
         googleName: googleProfile.name,
         createdAt: previousIdentity.createdAt || linkedProfile.createdAt,
       }, linkedProfile.id);
-      saveListenerProfile({ ...linkedProfile, avatarDataUrl: linkedProfile.avatarDataUrl || googleProfile.picture, syncPending: false });
+      saveListenerProfile({ ...linkedProfile, avatarDataUrl: linkedProfile.avatarDataUrl || googleProfile.picture, familySynced: true, syncPending: false });
       setListenerProfiles(readListenerProfiles());
       activateListenerProfile(linkedProfile.id);
       return;
     }
 
     const profile = createListenerProfile(googleProfile.name || googleProfile.email.split("@")[0], false);
-    const linkedProfile = { ...profile, avatarDataUrl: googleProfile.picture, syncPending: true };
+    const linkedProfile = { ...profile, avatarDataUrl: googleProfile.picture, familySynced: true, syncPending: true };
     saveListenerProfile(linkedProfile);
     writeListenerIdentity({
       name: linkedProfile.name,
@@ -5032,7 +5816,13 @@ export default function HomePage() {
       googleName: googleProfile.name,
       createdAt: linkedProfile.createdAt,
     }, linkedProfile.id);
-    localStorage.setItem(`luma-profile:${linkedProfile.id}`, JSON.stringify({
+    const freshLibrary: SavedProfile = {
+      liked: [],
+      likedTracks: [],
+      playlists: [],
+      listeningHistory: [],
+      playbackHistory: [],
+      upNext: [],
       profileName: linkedProfile.name,
       profileEmail: googleProfile.email,
       profileAvatar: googleProfile.picture,
@@ -5040,9 +5830,16 @@ export default function HomePage() {
       googleName: googleProfile.name,
       profileAccent: profileColors[0],
       darkMode,
-    }));
+    };
+    localStorage.setItem(`luma-profile:${linkedProfile.id}`, JSON.stringify(freshLibrary));
     try {
       await saveListenerProfileRemote(linkedProfile, googleProfile.accessToken);
+      await fetch(`${localAudioApi()}/profile?profile=${encodeURIComponent(linkedProfile.id)}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "x-luma-device-id": getListenerDeviceId() },
+        body: JSON.stringify(freshLibrary),
+      }).catch(() => undefined);
       markListenerProfileSynced(linkedProfile.id);
     } catch (error) {
       setProfileSelectionNotice(error instanceof Error ? `${error.message} This profile remains saved in this browser.` : "This profile remains saved in this browser and will sync when the server is available.");
@@ -5075,10 +5872,7 @@ export default function HomePage() {
           } else {
             if (!googleConfigured) throw new Error("Reconnect the Google account that owns this listener, then try deleting it again.");
             setIdentityNotice("Reconnect the Google account that owns this family listener…");
-            const googleProfile = await signInWithGoogle();
-            if (googleEmail && googleProfile.email.toLocaleLowerCase() !== googleEmail.toLocaleLowerCase()) {
-              throw new Error(`Choose ${googleEmail} to manage this Google family. No listener was deleted.`);
-            }
+            const googleProfile = await signInWithGoogle(googleEmail);
             googleAccessTokenRef.current = googleProfile.accessToken;
             setGoogleSessionEmail(googleProfile.email);
             clearGoogleSessionExpired();
@@ -5094,12 +5888,14 @@ export default function HomePage() {
         }
       }
       const wasActive = readSelectedListenerProfileId() === profileId && hasActiveListenerSession(profileId);
+      localStorage.removeItem(`${PENDING_LIBRARY_SYNC_PREFIX}${profileId}`);
       removeListenerProfileLocal(profileId);
       setListenerProfiles(readListenerProfiles());
       setProfileSelectionNotice(`${profile.name} was deleted.`);
       setIdentityNotice(`${profile.name} was deleted.`);
       setProfileDeleteCandidate(null);
       if (wasActive) {
+        pausePlayback();
         setProfileOpen(false);
         window.location.assign(window.location.pathname);
       }
@@ -5111,11 +5907,11 @@ export default function HomePage() {
   const syncProfileWithGoogleFamily = async (profile: (typeof listenerProfiles)[number], accountEmail = googleEmail, accessToken = "") => {
     if (!accountEmail) {
       setIdentityNotice("Connect Google first, then add this listener to the family.");
-      return;
+      return false;
     }
-    if (!backendReady) {
+    if (!navigator.onLine) {
       setIdentityNotice("Reconnect to Luma before syncing a family profile.");
-      return;
+      return false;
     }
     setFamilySyncBusyId(profile.id);
     setIdentityNotice("");
@@ -5139,52 +5935,94 @@ export default function HomePage() {
         }
       }
       const remoteProfiles = await fetchListenerProfiles();
-      replaceListenerProfiles([...readListenerProfiles(), ...remoteProfiles]);
+      if (!remoteProfiles.some((entry) => entry.id === profile.id && entry.familySynced)) {
+        throw new Error("Luma could not confirm that this listener is synced. Try syncing again.");
+      }
+      restoreGoogleProfilesForSession(remoteProfiles);
+      const remoteIds = new Set(remoteProfiles.map((profile) => profile.id));
+      const localOnlyProfiles = readListenerProfiles().filter((profile) => !profile.familySynced && !remoteIds.has(profile.id));
+      replaceListenerProfiles([...localOnlyProfiles, ...remoteProfiles]);
       setListenerProfiles(readListenerProfiles());
       setIdentityNotice(profile.name + " now syncs through your Google family. Their library stays separate.");
+      return true;
     } catch (error) {
-      setIdentityNotice(error instanceof Error ? error.message : "This listener could not join the Google family.");
+      const message = error instanceof Error ? error.message : "This listener could not join the Google family.";
+      setIdentityNotice(message);
+      if (googleReconnectInFlightRef.current) toast.error("Couldn’t sync this listener", { description: message, id: "luma-google-reconnect" });
+      return false;
     } finally {
       setFamilySyncBusyId(null);
     }
   };
 
   const connectAndSyncGoogleProfile = async () => {
-    const profileId = getListenerProfileId();
-    const profile = readListenerProfiles().find((item) => item.id === profileId);
-    const sessionMatchesProfile = Boolean(googleSessionEmail && (!googleEmail || googleEmail.toLocaleLowerCase() === googleSessionEmail.toLocaleLowerCase()));
-    const result = !googleSessionExpired && sessionMatchesProfile && profile && !profile.familySynced
-      ? { status: "connected" as const, email: googleSessionEmail }
-      : await connectGoogleProfile();
-    if (!result || result.status === "linked") return;
-    if (!profile) {
-      setIdentityNotice("Google is connected, but Luma could not find this listener on the device.");
-      return;
-    }
-    const targetName = profileDraft.trim().slice(0, 60) || profileName.trim().slice(0, 60) || profile.name;
-    const identity = readListenerIdentity(profileId);
-    writeListenerIdentity({
-      ...identity,
-      name: targetName,
-      email: result.email,
-      googleEmail: result.email,
-      googleName: targetName,
-      createdAt: identity.createdAt || profile.createdAt,
-    }, profileId);
-    const libraryKey = `luma-profile:${profileId}`;
+    if (googleReconnectInFlightRef.current) return;
+    googleReconnectInFlightRef.current = true;
+    googleSessionRevisionRef.current += 1;
+    setGoogleReconnectBusy(true);
+    setIdentityNotice("");
     try {
-      const savedLibrary = JSON.parse(localStorage.getItem(libraryKey) || "{}") as SavedProfile;
-      localStorage.setItem(libraryKey, JSON.stringify({ ...savedLibrary, profileName: targetName, profileEmail: result.email, googleEmail: result.email, googleName: targetName }));
-    } catch { /* The listener identity and visible account status still update locally. */ }
-    setGoogleEmail(result.email);
-    setProfileEmail(result.email);
-    setProfileName(targetName);
-    setProfileDraft(targetName);
-    await syncProfileWithGoogleFamily(profile, result.email, googleAccessTokenRef.current);
+      const profileId = getListenerProfileId();
+      const profile = readListenerProfiles().find((item) => item.id === profileId);
+      const identity = readListenerIdentity(profileId);
+      const expectedEmail = googleEmail || identity.googleEmail;
+      const sessionMatchesProfile = Boolean(googleSessionEmail && (!expectedEmail || expectedEmail.toLowerCase() === googleSessionEmail.toLowerCase()));
+      const useSession = !googleSessionExpired && sessionMatchesProfile && profile && !profile.familySynced;
+      const result = useSession
+        ? { status: "connected" as const, email: googleSessionEmail }
+        : await connectGoogleProfile(expectedEmail, Boolean(profile));
+      if (!result || result.status === "linked") return;
+      if (!profile) {
+        setIdentityNotice("Google is connected, but Luma could not find this listener on the device.");
+        return;
+      }
+      const targetName = profileDraft.trim().slice(0, 60) || profileName.trim().slice(0, 60) || profile.name;
+      const synced = await syncProfileWithGoogleFamily({ ...profile, name: targetName }, result.email, useSession ? "" : googleAccessTokenRef.current);
+      if (!synced) return;
+      // Re-read the server session after linking. A successful profile write
+      // alone does not prove this browser kept its Google session cookie, and
+      // stale local state otherwise leaves the controls showing Connect again.
+      const confirmedSession = await fetchGoogleSession(AbortSignal.timeout(12_000));
+      if (!confirmedSession.authenticated || confirmedSession.email?.toLocaleLowerCase() !== result.email.toLocaleLowerCase()) {
+        setGoogleSessionEmail(confirmedSession.authenticated ? confirmedSession.email || "" : "");
+        throw new Error("The listener synced, but this browser did not keep the Google session. Allow first-party cookies and reconnect.");
+      }
+      clearGoogleSessionExpired();
+      setGoogleSessionEmail(confirmedSession.email);
+      writeListenerIdentity({
+        ...identity,
+        name: targetName,
+        email: result.email,
+        googleEmail: result.email,
+        googleName: targetName,
+        createdAt: identity.createdAt || profile.createdAt,
+      }, profileId);
+      const libraryKey = `luma-profile:${profileId}`;
+      try {
+        const savedLibrary = JSON.parse(localStorage.getItem(libraryKey) || "{}") as SavedProfile;
+        localStorage.setItem(libraryKey, JSON.stringify({ ...savedLibrary, profileName: targetName, profileEmail: result.email, googleEmail: result.email, googleName: targetName }));
+      } catch { /* The listener identity and visible account status still update locally. */ }
+      setGoogleEmail(result.email);
+      setProfileEmail(result.email);
+      setProfileReady(true);
+      setListenerProfiles(readListenerProfiles());
+      setProfileName(targetName);
+      setProfileDraft(targetName);
+      toast.success("Google sync is on", { description: targetName, id: "luma-google-reconnect" });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Try connecting again.";
+      setIdentityNotice(message);
+      toast.error("Couldn’t sync this listener", { description: message, id: "luma-google-reconnect" });
+    } finally {
+      googleAccessTokenRef.current = "";
+      googleReconnectInFlightRef.current = false;
+      setGoogleReconnectBusy(false);
+    }
   };
 
   const activeListener = listenerProfiles.find((profile) => profile.id === readSelectedListenerProfileId());
-  const hasActiveGoogleSession = Boolean(googleSessionEmail && (!googleEmail || googleEmail.toLocaleLowerCase() === googleSessionEmail.toLocaleLowerCase()));
+  const showGoogleDisconnect = Boolean(googleEmail || googleSessionEmail || googleSessionExpired || activeListener?.familySynced || activeListener?.googleLinked);
+  const hasActiveGoogleSession = !googleSessionExpired && Boolean(googleSessionEmail && (!googleEmail || googleEmail.toLocaleLowerCase() === googleSessionEmail.toLocaleLowerCase()));
   const activeLibrarySyncedWithGoogle = hasActiveGoogleSession && Boolean(activeListener?.familySynced);
   const googleSessionMismatch = Boolean(googleSessionEmail && googleEmail && googleSessionEmail.toLocaleLowerCase() !== googleEmail.toLocaleLowerCase());
   const googleSyncNeedsAttention = !googleSessionExpired
@@ -5208,8 +6046,22 @@ export default function HomePage() {
           : googleEmail
             ? `${googleEmail} is linked to this listener, but this browser is not connected.`
             : "This listener is saved only on this device. Connect Google here to sync across devices.";
+  const googleAccountMenuStatus = googleSessionExpired
+    ? "Session expired"
+    : activeLibrarySyncedWithGoogle
+      ? "Synced on this browser"
+      : googleSessionMismatch
+        ? "Different Google account on this browser"
+        : hasActiveGoogleSession
+          ? "Connected · listener not synced"
+          : googleEmail || activeListener?.familySynced
+            ? "Linked · reconnect this browser"
+            : "Not connected on this browser";
+  const googleReconnectLabel = googleReconnectBusy ? "Checking Google…" : !googleConfigured ? "Setup required"
+    : activeLibrarySyncedWithGoogle ? "Refresh connection" : hasActiveGoogleSession ? "Sync this listener"
+    : showGoogleDisconnect ? "Reconnect Google" : "Connect Google";
   useEffect(() => {
-    setGoogleSyncNoticeRead(false);
+    queueMicrotask(() => setGoogleSyncNoticeRead(false));
   }, [activeListener?.id, googleSyncNeedsAttention]);
   const sharedLibrarySnapshotRef = useRef({ liked, likedTracks, removedLikedIds, likedChanges, playlists, removedPlaylistIds, listeningHistory, profileName, profileEmail, profileAvatar, profileAccent, darkMode, notificationsRead, publicProfileEnabled });
   const flushPendingLibrarySyncRef = useRef(flushPendingLibrarySync);
@@ -5326,16 +6178,28 @@ export default function HomePage() {
   }, [activeListener?.familySynced, activeListener?.id, backendReady, googleSessionEmail, googleSessionExpired, markGoogleSessionExpired, profileReady, startupResolved]);
 
   const handlePlayerAudioLoadStart = (audio: HTMLAudioElement) => {
-    if (audioRef.current === audio) setTrackLoading(true);
+    if (audioRef.current === audio && playbackWantedRef.current) setTrackLoading(true);
   };
   const handlePlayerAudioMetadata = (audio: HTMLAudioElement) => {
-    if (audioRef.current === audio) setDurationSeconds(Number.isFinite(audio.duration) ? audio.duration : 0);
+    if (audioRef.current !== audio) return;
+    const duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+    setDurationSeconds(duration);
+    const resume = retryPositionRef.current;
+    if (resume?.request === playbackRequestRef.current && resume.source === audio.getAttribute("src")) {
+      retryPositionRef.current = null;
+      if (resume.position > 0 && duration > 0) {
+        audio.currentTime = Math.min(resume.position, Math.max(0, duration - 1));
+        playbackClock.setPosition(audio.currentTime);
+      }
+    }
   };
   const handlePlayerAudioCanPlay = (audio: HTMLAudioElement) => {
-    if (audioRef.current === audio) setTrackLoading(false);
+    if (audioRef.current === audio && playbackWantedRef.current) setTrackLoading(false);
   };
   const handlePlayerAudioWaiting = (audio: HTMLAudioElement) => {
-    if (audioRef.current === audio) setTrackLoading(true);
+    if (audioRef.current !== audio || !playbackWantedRef.current || audio.paused || audio.ended) return;
+    setTrackLoading(true);
+    watchPlayback(audio);
   };
   const previewPlaybackPosition = (position: number) => {
     progressSeekRef.current = true;
@@ -5357,17 +6221,28 @@ export default function HomePage() {
   };
   const handlePlayerAudioPlay = (audio: HTMLAudioElement) => {
     syncPlaybackSpectrumPlayback(audio, true);
-    if (audioRef.current === audio) {
+    if (audioRef.current === audio && playbackWantedRef.current && !audio.paused) {
+      playingRef.current = true;
+      setPlaying(true);
+    }
+  };
+  const handlePlayerAudioPlaying = (audio: HTMLAudioElement) => {
+    if (audioRef.current === audio && playbackWantedRef.current && !audio.paused) {
+      clearPlaybackDeadline();
       playingRef.current = true;
       setPlaying(true);
       setTrackLoading(false);
       setPlayerRecovery(false);
-      setPlayerError(false);
+      setPlayerError("");
     }
   };
   const handlePlayerAudioPause = (audio: HTMLAudioElement) => {
     syncPlaybackSpectrumPlayback(audio, false);
     if (audioRef.current === audio) {
+      // Natural completion fires pause before ended. Keep the media session
+      // playing while ended advances the queue, especially in the background.
+      if (audio.ended || !audio.paused || recoveryControllerRef.current) return;
+      clearPlaybackDeadline();
       if (djTransitionInProgressRef.current) finishDjMixTransition();
       playingRef.current = false;
       setPlaying(false);
@@ -5375,14 +6250,24 @@ export default function HomePage() {
     }
   };
   const handlePlayerAudioEnded = (audio: HTMLAudioElement) => {
-    if (audioRef.current !== audio) return;
-    if (repeatEnabled) selectTrack(currentRef.current, "push", "keep", "preserve");
+    if (audioRef.current !== audio || !playbackWantedRef.current || !audio.ended) return;
+    playbackWantedRef.current = false;
+    clearPlaybackDeadline();
+    if (repeatEnabled && canStartTrack(currentRef.current)) selectTrack(currentRef.current, "history", "keep", "preserve");
     else if (!stepTrack(1)) {
       const endedTrack = currentRef.current;
-      if (endedTrack.localUrl || !backendReady || !navigator.onLine) {
-        toast.info("End of this queue", { description: "Add tracks or connect to Luma to keep listening." });
+      if (queueModeRef.current !== "discovery" || endedTrack.localUrl || maintenanceMode.enabled || !backendReady || !navigator.onLine) {
+        playingRef.current = false;
+        setPlaying(false);
+        setTrackLoading(false);
+        const waitingForNetwork = !navigator.onLine && (upNextRef.current.length > 0 || historyCursorRef.current < playbackHistoryRef.current.length - 1);
+        announceQueueChange(waitingForNetwork ? "The remaining songs need a connection. Your queue is saved." : "End of this queue. Add a song to keep listening.");
         return;
       }
+      const request = playbackRequestRef.current;
+      const queueVersion = autoplayChainVersionRef.current;
+      setSuggestionsError(false);
+      setAutoplayRefillLoading(true);
       setTrackLoading(true);
       void (async () => {
         const hardExclusions = [
@@ -5392,7 +6277,7 @@ export default function HomePage() {
         ];
         try {
           for (let attempt = 0; attempt < 2; attempt += 1) {
-            if (currentRef.current.videoId !== endedTrack.videoId || audioRef.current !== audio) return;
+            if (request !== playbackRequestRef.current || queueVersion !== autoplayChainVersionRef.current || audioRef.current !== audio || !navigator.onLine) return;
             const exclude = attempt === 0
               ? hardExclusions
               : [endedTrack.videoId, ...upNextRef.current.map((item) => item.videoId), ...[...sessionPlayedRef.current].slice(-18)];
@@ -5403,7 +6288,7 @@ export default function HomePage() {
               if (attempt === 0) continue;
               throw error;
             }
-            if (currentRef.current.videoId !== endedTrack.videoId || audioRef.current !== audio) return;
+            if (request !== playbackRequestRef.current || queueVersion !== autoplayChainVersionRef.current || audioRef.current !== audio || !navigator.onLine) return;
             const blocked = new Set(exclude);
             const blockedRecordings = new Set([
               endedTrack,
@@ -5420,25 +6305,39 @@ export default function HomePage() {
               blockedRecordings.add(identity);
               additions.push(item);
             }
+            if (upNextRef.current.length && stepTrack(1)) return;
             if (!additions.length) continue;
-            const next = shuffleEnabled ? additions[Math.floor(Math.random() * additions.length)] : additions[0];
+            const next = orderAutoplaySuggestions(additions, shuffleEnabled, discoverySalt)[0];
             const rest = uniqueRecordingTracks(additions, [next]);
             selectTrack(next, "push", rest, "preserve", true);
             return;
           }
           toast.info("No more suggestions right now", { description: "The rest of this queue has finished." });
         } catch {
-          toast.error("Couldn’t load the next song", { description: "Check your connection and try again." });
+          if (request === playbackRequestRef.current && queueVersion === autoplayChainVersionRef.current && navigator.onLine) {
+            setSuggestionsError(true);
+            toast.error("Couldn’t load the next song", { description: "Check your connection and try again." });
+          }
         } finally {
-          if (currentRef.current.videoId === endedTrack.videoId && audioRef.current === audio) setTrackLoading(false);
+          if (request === playbackRequestRef.current && audioRef.current === audio) {
+            setTrackLoading(false);
+            if (audio.ended) {
+              playingRef.current = false;
+              setPlaying(false);
+            }
+            const activeCurrentChain = [...autoplayRefillRequestsRef.current.keys()]
+              .some((key) => key.startsWith(`${autoplayChainVersionRef.current}:`));
+            setAutoplayRefillLoading(activeCurrentChain);
+          }
         }
       })();
     }
   };
   const handlePlayerAudioError = (audio: HTMLAudioElement) => {
+    if (!audio.error) return;
     if (audioRef.current === audio) {
+      if (!playbackWantedRef.current) return;
       if (djTransitionInProgressRef.current) finishDjMixTransition();
-      setTrackLoading(false);
       void recoverPlayback();
       return;
     }
@@ -5484,7 +6383,13 @@ export default function HomePage() {
     queuedVideoIds: new Set(upNext.map((item) => item.videoId)),
     playlistAddTarget: playlistAddMode && selectedPlaylist ? selectedPlaylist : null,
     isTrackLiked,
-    onPlayTrack: (track) => { void selectTrack(track); },
+    onPlayTrack: (track) => {
+      if (!query.trim() && activeNav === "Songs" && songsCollection !== "for-you") {
+        playFromCollection(track, results);
+      } else {
+        void selectTrack(track);
+      }
+    },
     onToggleLike: toggleLike,
     onPlayNext: playNext,
     onAddToQueue: addToQueue,
@@ -5550,10 +6455,10 @@ export default function HomePage() {
     <>
     {profileSelectionRequired ? (
       <ProfileSelectionScreen
-        profiles={listenerProfiles}
+        profiles={listenerProfiles.filter((profile) => (!profile.googleLinked && !disconnectedGoogleProfiles.includes(profile.id)) || Boolean(googleSessionEmail && profile.familySynced))}
         googleAvailable={googleConfigured}
         onGoogleContinue={continueWithGoogle}
-        notice={profileSelectionNotice || (backendReady ? "Device profiles stay on this device. Google profiles can restore their library on another device." : "The audio service is offline. New profiles stay on this device until it reconnects.")}
+        notice={profileSelectionNotice || (disconnectedGoogleProfiles.length && !googleSessionEmail ? "Google disconnected. Connect an account to see its synced listeners; device profiles remain here." : backendReady ? "Device profiles stay on this device. Google profiles can restore their library on another device." : "The audio service is offline. New profiles stay on this device until it reconnects.")}
         onSelect={activateListenerProfile}
         onDelete={deleteProfile}
         onCreate={async ({ name, avatarDataUrl, profileAccent: accent }) => {
@@ -5681,7 +6586,6 @@ export default function HomePage() {
               profileAccent={profileAccent}
               fallbackMascotId={profileMascots[0]?.id}
               viewer={viewer}
-              hasGoogleAccount={Boolean(googleEmail || googleSessionEmail)}
               canManageReports={canManageReports}
               onQueryChange={(value) => {
                 setSelectedArtist(null);
@@ -5714,6 +6618,14 @@ export default function HomePage() {
               onInstall={() => { void handleInstall(); }}
               onOpenVisualizer={() => setVisualizerOpen(true)}
               onToggleTheme={() => setDarkMode((value) => !value)}
+              googleAccountStatusLabel={googleAccountMenuStatus}
+              googleReconnectLabel={googleReconnectLabel}
+              googleReconnectBusy={googleReconnectBusy}
+              onConnectGoogle={() => {
+                if (googleConfigured) void connectAndSyncGoogleProfile();
+                else setSettingsOpen(true);
+              }}
+              onDisconnectGoogle={showGoogleDisconnect && !googleReconnectBusy ? () => void disconnectGoogleAccount() : undefined}
               onOpenProfileModal={() => {
                 setProfileDraft(viewerName);
                 setIdentityNotice("");
@@ -5721,15 +6633,13 @@ export default function HomePage() {
               }}
               onOpenSettings={() => setSettingsOpen(true)}
               onOpenReportCenter={() => setReportCenterOpen(true)}
-              onSwitchListener={() => setProfileSelectionRequired(true)}
-              onDisconnectGoogle={() => { void disconnectGoogleAccount(); }}
             />
 
             <div
               ref={scrollAreaRef}
               className="luma-scroll flex-1 min-h-0 overflow-y-auto overflow-x-clip px-4 py-5 sm:px-6 sm:py-7 lg:px-9 lg:py-8"
             >
-              <div className="mx-auto w-full max-w-[1440px]">
+              <div ref={viewContentRef} className="mx-auto w-full max-w-[1440px]">
                 {playlistAddMode && selectedPlaylist && (
                   <section
                     role="status"
@@ -5755,7 +6665,6 @@ export default function HomePage() {
                   </section>
                 )}
 
-                <AnimatePresence mode="wait" initial={false}>
                   <motion.div
                     key={`${query.trim() ? "search" : activeNav}:${
                       detailOpen
@@ -5767,7 +6676,6 @@ export default function HomePage() {
                     }`}
                     initial={prefersReducedMotion ? false : { opacity: 0, y: 6 }}
                     animate={{ opacity: 1, y: 0 }}
-                    exit={prefersReducedMotion ? undefined : { opacity: 0, y: -3 }}
                     transition={{
                       duration: prefersReducedMotion ? 0 : 0.14,
                       ease: [0.16, 1, 0.3, 1],
@@ -5781,7 +6689,7 @@ export default function HomePage() {
                         albumLoading={albumLoading}
                         albumError={albumError}
                         returnLabel={
-                          albumReturnContext?.query
+                          albumReturnContext?.fromPlayer ? "Back to player" : albumReturnContext?.query
                             ? albumReturnContext.activeNav === "Artists"
                               ? "Back to artist"
                               : "Back to search"
@@ -5819,7 +6727,8 @@ export default function HomePage() {
                       <StudioSearchResultsView
                         query={query}
                         searching={searching}
-                        searchResultsCurrent={searchResultsCurrent}
+                        searchResultsCurrent={searchResultsCurrent && searchResultScope === searchScope}
+                        online={networkOnline}
                         searchCategory={searchCategory}
                         searchArtists={searchArtists}
                         searchAlbums={searchAlbums}
@@ -5829,12 +6738,18 @@ export default function HomePage() {
                         searchError={searchError}
                         cb={studioTrackCallbacks}
                         onSetCategory={(cat) => {
-                          if (searchCategory !== cat) setSearching(true);
+                          const nextScope = cat === "artists" || cat === "albums" ? cat : "all";
+                          if (nextScope !== searchScope) {
+                            setSearchPage(1);
+                            setSearchError(null);
+                            setSearching(networkOnline);
+                          }
                           setSearchCategory(cat);
                         }}
                         onOpenArtist={openArtist}
                         onOpenAlbum={openAlbum}
                         onLoadMore={loadMoreSearchResults}
+                        onRetry={retrySearch}
                         onClearSearch={() => startSearch("")}
                       />
                     ) : /* 4. Full Now Playing */ activeNav === "Browse" && detailOpen ? (
@@ -5847,6 +6762,7 @@ export default function HomePage() {
                         duration={timelineDuration}
                         visualizerMode={visualizerMode}
                         visualizerGain={visualizerGain}
+                        isFounder={isFounder}
                         volume={volume}
                         bands={visualizerBands}
                         bandProfiles={visualizerProfiles}
@@ -5857,7 +6773,17 @@ export default function HomePage() {
                         lyricsFocus={lyricsFocus}
                         sequence={listeningSequence}
                         queueTrackIds={upNext.map((item) => item.videoId)}
-                        sequenceLoading={suggestionsLoading}
+                        pendingHistory={pendingHistory}
+                        manualQueueVideoIds={manualQueueVideoIds}
+                        queueMode={queueMode}
+                        networkOnline={networkOnline}
+                        canStepForward={canStepForward}
+                        nextTrackLoading={nextTrackLoading}
+                        onQueueSuggestions={addTracksToQueue}
+                        sequenceLoading={suggestionsLoading || autoplayPageLoading || autoplayRefillLoading}
+                        sequenceError={suggestionsError}
+                        sequenceServiceReady={backendReady && !maintenanceMode.enabled}
+                        onRetrySuggestions={retryAutoplaySuggestions}
                         albums={nowPlayingAlbums}
                         onLoadMoreSimilarTracks={loadMoreSimilarTracks}
                         onPlaySimilarTrack={playSimilarTrack}
@@ -5865,25 +6791,29 @@ export default function HomePage() {
                         playlists={playlists}
                         darkMode={darkMode}
                         loadingTrack={trackLoading}
-                        returnLabel="Back to Home"
+                        recoveringTrack={playerRecovery}
+                        playbackError={playerError}
+                        onRetryPlayback={() => void recoverPlayback(true)}
+                        returnLabel={playbackReturnContext?.selectedAlbum ? "Back to album" : playbackReturnContext?.selectedArtist ? "Back to artist" : playbackReturnContext?.query.trim() ? "Back to search" : playbackReturnContext?.selectedPlaylistId || playbackReturnContext?.communityPlaylistId ? "Back to playlist" : `Back to ${playbackReturnContext?.activeNav || "Browse"}`}
                         onBack={returnFromPlayback}
-                        onSetVisualizerMode={setVisualizerMode}
+                        onSetVisualizerMode={selectVisualizerMode}
                         onOpenFullscreenVisualizer={() => setVisualizerOpen(true)}
                         onOpenArtist={openArtist}
                         onTogglePlay={togglePlayback}
-                        onStepTrack={(delta) => stepTrack(delta)}
+                        onStepTrack={(delta) => stepTrack(delta, true)}
                         onToggleLike={() => toggleLike(current)}
                         onShareTrack={shareTrack}
                         onOpenQueue={() => setQueueOpen(true)}
                         onOpenLyrics={() =>
-                          lyricsFocus ? setLyricsFocus(false) : openLyrics()
+                          lyricsFocus ? showPlaybackView() : openLyrics()
                         }
                         onSetLyricsFollow={setLyricsFollowEnabled}
-                        onPlayTrack={(track) =>
-                          upNext.some((item) => item.videoId === track.videoId)
-                            ? playFromQueue(track)
-                            : playFromAutoplay(track)
-                        }
+                        onPlayTrack={(track) => {
+                          const index = pendingHistory.get(track.videoId);
+                          if (index !== undefined) jumpToHistory(track, index);
+                          else if (upNext.some((item) => item.videoId === track.videoId)) playFromQueue(track);
+                          else playFromAutoplay(track);
+                        }}
                         onAddToQueue={addToQueue}
                         onPlayNext={playNext}
                         onMoveQueueItem={(track, direction) =>
@@ -5920,8 +6850,8 @@ export default function HomePage() {
                         syncBrandAccent={syncBrandAccent}
                         profileAccent={profileAccent}
                         accentOptions={profileColors}
-                        onSetVisualizerMode={setVisualizerMode}
-                        onSetVisualizerGain={setVisualizerGain}
+                        onSetVisualizerMode={selectVisualizerMode}
+                        onSetVisualizerGain={selectVisualizerGain}
                         onToggleSyncBrandAccent={() =>
                           setSyncBrandAccent((prev) => !prev)
                         }
@@ -5933,22 +6863,17 @@ export default function HomePage() {
                       />
                     ) : /* 6. Home / Browse */ activeNav === "Browse" ? (
                       <StudioBrowseView
-                        viewerName={viewerName}
                         current={current}
                         playing={playing}
-                        isCurrentLiked={isTrackLiked(current)}
+                        hasPlayedCurrent={listeningHistory.some(({ track }) => track.videoId === current.videoId)}
+                        networkOnline={networkOnline}
+                        serviceReady={backendReady && !maintenanceMode.enabled}
+                        maintenanceMode={maintenanceMode.enabled}
                         playbackClock={playbackClock}
                         timelineDuration={timelineDuration}
-                        volume={volume}
-                        visualizerMode={visualizerMode}
-                        visualizerGain={visualizerGain}
-                        visualizerBands={visualizerBands}
-                        visualizerProfiles={visualizerProfiles}
-                        likedCount={likedTracks.length}
-                        recentCount={listeningHistory.length}
-                        topArtist={topArtist}
                         unreadCommunityCount={unreadCommunityCount}
                         recommendationsLoading={recommendationsLoading}
+                        recommendationsError={recommendationsError}
                         moreRecommendationsLoading={moreRecommendationsLoading}
                         canLoadMoreSuggestions={
                           dashboardSuggestedTracks.length >
@@ -5970,15 +6895,11 @@ export default function HomePage() {
                         popularArtists={popularArtists}
                         targetBpm={targetBpm}
                         liveMixTracks={liveMixTracks}
-                        onSetVisualizerMode={setVisualizerMode}
                         onTogglePlayback={togglePlayback}
-                        onToggleLike={toggleLike}
-                        onStepTrack={(delta) => stepTrack(delta)}
-                        onOpenLyrics={openLyrics}
-                        onOpenVisualizer={() => setVisualizerOpen(true)}
+                        onOpenNowPlaying={openNowPlaying}
                         onPreviewPosition={previewPlaybackPosition}
                         onSeekPosition={seekPlaybackPosition}
-                        onRefreshFeed={refreshFeed}
+                        onRefreshFeed={() => void refreshFeed()}
                         onPlayShuffle={playShuffle}
                         onNavigate={(view) => navigate(view)}
                         onSelectTrack={(track) => {
@@ -5991,9 +6912,7 @@ export default function HomePage() {
                         onSelectMoodCategory={(cat) => {
                           void loadMoodCategory(cat);
                         }}
-                        onStartRadio={(seed) => {
-                          void startRadio(seed);
-                        }}
+                        onPlayMoodMix={() => playPlaylistTracks(moodTracks)}
                         onOpenAlbumById={(albumId) => {
                           const albumTrack = albumGroups.find(
                             (t) =>
@@ -6041,36 +6960,31 @@ export default function HomePage() {
                         downloadedIds={downloadedIds}
                         onCreate={() => openPlaylistEditor()}
                         onImport={() => setPlaylistImportOpen(true)}
-                        onUpdatePlaylist={(playlistId, update) =>
+                        onUpdatePlaylist={(playlistId, update) => {
+                          const editedAt = Date.now();
                           setPlaylists((items) =>
                             items.map((playlist) =>
                               playlist.id === playlistId
-                                ? { ...playlist, ...update }
+                                ? { ...playlist, ...update, detailsUpdatedAt: Math.max(editedAt, (playlist.detailsUpdatedAt || 0) + 1) }
                                 : playlist
                             )
-                          )
-                        }
-                        onDelete={(playlist) => {
-                          void deleteOwnPlaylist(playlist);
+                          );
                         }}
-                        onTogglePublished={(playlist) => {
-                          void (playlist.published
-                            ? unpublishOwnPlaylist(playlist)
-                            : publishOwnPlaylist(playlist));
-                        }}
+                        onDelete={(playlist) => requestPlaylistVisibility(playlist, "delete")}
+                        onTogglePublished={(playlist) => requestPlaylistVisibility(playlist, playlist.published ? "unpublish" : "publish")}
+                        onShare={(playlist) => void shareOwnPlaylist(playlist)}
                         onToggleTrack={togglePlaylistTrack}
-                        onReorder={(playlistId, orderedTracks) =>
+                        onReorder={(playlistId, orderedTracks) => {
+                          const editedAt = Date.now();
                           setPlaylists((items) =>
                             items.map((playlist) =>
                               playlist.id === playlistId
-                                ? { ...playlist, tracks: orderedTracks }
+                                ? { ...playlist, tracks: orderedTracks, orderUpdatedAt: Math.max(editedAt, (playlist.orderUpdatedAt || 0) + 1) }
                                 : playlist
                             )
-                          )
-                        }
-                        onPlayTrack={(track) => {
-                          void selectTrack(track);
+                          );
                         }}
+                        onPlayTrack={playFromCollection}
                         onPlayPlaylist={playPlaylistTracks}
                         onToggleLike={toggleLike}
                       />
@@ -6082,6 +6996,7 @@ export default function HomePage() {
                           googleSyncNeedsAttention ? googleSyncNoticeMessage : ""
                         }
                         googleSessionExpired={googleSessionExpired}
+                        googleReconnectBusy={googleReconnectBusy}
                         onReconnectGoogle={() => void connectAndSyncGoogleProfile()}
                         avatar={viewerAvatar}
                         accent={profileAccent}
@@ -6160,11 +7075,13 @@ export default function HomePage() {
                       "Community playlists" ? (
                       <>
                         <CommunityPlaylistsView
-                          key={communityPlaylistId || "all-playlists"}
                           refreshKey={communityPlaylistRefresh}
                           playlistId={communityPlaylistId}
+                          online={networkOnline}
+                          query={communityQuery}
+                          onQueryChange={setCommunityQuery}
                           onPlay={playCommunityPlaylist}
-                          onAddToLibrary={addCommunityPlaylistToLibrary}
+                          onAddToLibrary={(playlist) => addCommunityPlaylistToLibrary(playlist, Date.now())}
                           onPlaylistChange={(id) => {
                             setCommunityPlaylistId(id);
                             updateBrowserRoute({
@@ -6256,6 +7173,10 @@ export default function HomePage() {
                         playlistTrackFilter={playlistTrackFilter}
                         cb={{
                           ...studioTrackCallbacks,
+                          onPlayTrack: (track) => playFromCollection(
+                            track,
+                            activeNav === "Library" && selectedPlaylist ? filteredPlaylistTracks.map(({ track: entry }) => entry) : results,
+                          ),
                           onRemoveFromPlaylist:
                             selectedPlaylist && activeNav === "Library"
                               ? (track) =>
@@ -6280,20 +7201,13 @@ export default function HomePage() {
                         onSharePlaylist={(pl) => {
                           void shareOwnPlaylist(pl);
                         }}
-                        onTogglePublishPlaylist={(pl) => {
-                          void (pl.published
-                            ? unpublishOwnPlaylist(pl)
-                            : publishOwnPlaylist(pl));
-                        }}
-                        onDeletePlaylist={(pl) => {
-                          void deleteOwnPlaylist(pl);
-                        }}
+                        onTogglePublishPlaylist={(pl) => requestPlaylistVisibility(pl, pl.published ? "unpublish" : "publish")}
+                        onDeletePlaylist={(pl) => requestPlaylistVisibility(pl, "delete")}
                         onPlaylistQueryChange={setPlaylistTrackQuery}
                         onPlaylistFilterChange={setPlaylistTrackFilter}
                       />
                     )}
                   </motion.div>
-                </AnimatePresence>
 
                 {/* Compliant Public Footer (Google OAuth + Payment Gateways) */}
                 <footer className="mt-12 flex flex-col gap-3 border-t border-[var(--luma-border)] pt-5 pb-3 text-xs text-[var(--luma-muted)] sm:flex-row sm:items-center sm:justify-between">
@@ -6346,6 +7260,7 @@ export default function HomePage() {
           onTimeUpdate={(event) => handlePlayerAudioTimeUpdate(event.currentTarget)}
           onSeeked={(event) => handlePlayerAudioSeeked(event.currentTarget)}
           onPlay={(event) => handlePlayerAudioPlay(event.currentTarget)}
+          onPlaying={(event) => handlePlayerAudioPlaying(event.currentTarget)}
           onPause={(event) => handlePlayerAudioPause(event.currentTarget)}
           onEnded={(event) => handlePlayerAudioEnded(event.currentTarget)}
           onError={(event) => handlePlayerAudioError(event.currentTarget)}
@@ -6362,6 +7277,7 @@ export default function HomePage() {
           onTimeUpdate={(event) => handlePlayerAudioTimeUpdate(event.currentTarget)}
           onSeeked={(event) => handlePlayerAudioSeeked(event.currentTarget)}
           onPlay={(event) => handlePlayerAudioPlay(event.currentTarget)}
+          onPlaying={(event) => handlePlayerAudioPlaying(event.currentTarget)}
           onPause={(event) => handlePlayerAudioPause(event.currentTarget)}
           onEnded={(event) => handlePlayerAudioEnded(event.currentTarget)}
           onError={(event) => handlePlayerAudioError(event.currentTarget)}
@@ -6379,7 +7295,9 @@ export default function HomePage() {
           backendReady={backendReady}
           lyricsFocus={lyricsFocus}
           queueOpen={queueOpen}
-          queueCount={upNext.length}
+          queueCount={pendingPlayback.length}
+          canStepForward={canStepForward}
+          nextTrackLoading={nextTrackLoading}
           shuffleEnabled={shuffleEnabled}
           repeatEnabled={repeatEnabled}
           djMode={djMode}
@@ -6391,14 +7309,9 @@ export default function HomePage() {
           visualizerGain={visualizerGain}
           visualizerBands={visualizerBands}
           visualizerProfiles={visualizerProfiles}
-          activeNav={activeNav as AppView}
-          mobileMoreOpen={mobileMoreOpen}
-          darkMode={darkMode}
-          isStandalonePwa={isStandalonePwa}
-          isIosDevice={isIosDevice}
           onOpenNowPlaying={openNowPlaying}
           onTogglePlayback={togglePlayback}
-          onStepTrack={(delta) => stepTrack(delta)}
+          onStepTrack={(delta) => stepTrack(delta, true)}
           onToggleLike={() => toggleLike(current)}
           onOpenLyrics={openLyrics}
           onToggleDownload={() =>
@@ -6407,7 +7320,7 @@ export default function HomePage() {
               : void saveTrackOffline(current)
           }
           onOpenQueue={() => setQueueOpen(true)}
-          onToggleShuffle={() => setShuffleEnabled((value) => !value)}
+          onToggleShuffle={toggleQueueShuffle}
           onToggleRepeat={() => setRepeatEnabled((value) => !value)}
           onToggleDjMode={() => setDjMode((value) => !value)}
           onPreviewPosition={previewPlaybackPosition}
@@ -6415,41 +7328,129 @@ export default function HomePage() {
           onVolumeChange={setVolume}
           onOpenVisualizer={() => setVisualizerOpen(true)}
           onCycleVisualizerMode={cycleVisualizerMode}
-          onNavigate={(view) => navigate(view)}
-          onMobileMoreChange={setMobileMoreOpen}
-          onInstall={() => {
-            void handleInstall();
-          }}
+        />
+        <StudioMobileNavigation
+          activeView={detailOpen ? null : activeNav as AppView}
+          searchActive={searchFocused || Boolean(query.trim() && !selectedArtist && !selectedAlbum && !detailOpen)}
+          inPlaylist={Boolean(selectedPlaylist)}
+          darkMode={darkMode}
+          networkOnline={networkOnline}
+          isStandalone={isStandalonePwa}
+          isIos={isIosDevice}
+          onNavigate={navigate}
+          onSearch={() => searchShellRef.current?.querySelector<HTMLInputElement>("input")?.focus()}
+          onInstall={() => { void handleInstall(); }}
         />
         <Sheet open={queueOpen} onOpenChange={setQueueOpen}>
           <SheetContent className="queue-sheet" side="right" data-theme={darkMode ? "dark" : "light"}>
             <SheetHeader className="queue-header">
               <SheetTitle>Play queue</SheetTitle>
-              <SheetDescription>{upNext.length ? `${upNext.length} ${upNext.length === 1 ? "song" : "songs"} waiting` : "Add songs or keep autoplay on."}</SheetDescription>
+              <SheetDescription>{queueMode === "manual" ? "Autoplay is off." : queueMode === "collection" ? "Playing from your selected collection." : "Suggestions follow your queued songs."}</SheetDescription>
             </SheetHeader>
             <div className="queue-current">
-              <TrackArtwork cover={current.cover} videoId={current.videoId} alt={`${current.title} cover`} width={72} height={72} />
-              <div><span>Now playing</span><strong>{current.title}</strong><small>{current.artist}</small></div>
-              {playing ? <span className="playing-bars"><i /><i /><i /></span> : <Play size={18} fill="currentColor" />}
+              <TrackArtwork cover={current.cover} videoId={current.videoId} alt="" width={72} height={72} />
+              <div><span>{playing ? "Now playing" : "Current track"}</span><strong>{current.title}</strong><small>{current.artist}</small></div>
+              {playing && <span className="playing-bars" aria-hidden="true"><i /><i /><i /></span>}
             </div>
             <div className="queue-content">
-              {previousSessionTracks.length > 0 && <><div className="queue-section-heading history-heading"><div><span>Previously played</span><small>Return to any song from this session</small></div><Clock3 size={17} /></div><div className="queue-list history-list">{previousSessionTracks.map(({ track, index }, position) => <article className="queue-row" key={`queue-history-${index}-${track.videoId}`}><button className="queue-track" onClick={() => { jumpToHistory(track, index); setQueueOpen(false); }}><span>{String(position + 1).padStart(2, "0")}</span><TrackArtwork cover={track.cover} videoId={track.videoId} alt="" width={48} height={48} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button></article>)}</div></>}
-              <div className="queue-section-heading"><div><span>Next in queue</span><small>Drag songs to reorder</small></div>{upNext.length > 0 && <button onClick={() => commitUpNext([])}><Trash2 size={15} /> Clear</button>}</div>
-              {upNext.length === 0 && <div className="queue-empty"><ListMusic /><strong>Your queue is empty</strong><span>Use a song menu and choose Play next or Add to queue.</span></div>}
+              <div className="queue-section-heading">
+                <div><span>Up next</span><small>{pendingPlayback.length} {pendingPlayback.length === 1 ? "song" : "songs"}</small></div>
+                {(upNext.length > 0 || queueMode === "discovery" || historyCursor < playbackHistory.length - 1) && (
+                  <button type="button" onClick={clearUpcoming}><Trash2 size={15} aria-hidden="true" /> Clear upcoming</button>
+                )}
+              </div>
+              {queueNotice && <p className="queue-feedback">{queueNotice}</p>}
+              {!networkOnline && pendingPlayback.length > 0 && <p className="queue-feedback">You’re offline. Only downloaded songs and local files can play.</p>}
+              {pendingPlayback.length === 0 && (
+                <div className="queue-empty">
+                  <ListMusic aria-hidden="true" />
+                  <strong>No songs queued</strong>
+                  <span>{queueMode === "discovery" && networkOnline ? "Autoplay can continue with suggestions below." : "Choose Play next or Add to queue from a song’s menu."}</span>
+                </div>
+              )}
               <div className="queue-list">
-                {upNext.map((track, index) => {
+                {pendingPlayback.map(({ track, historyIndex }, position) => {
+                  const fromHistory = historyIndex !== undefined;
+                  const index = fromHistory ? -1 : upNext.findIndex((item) => item.videoId === track.videoId);
                   const dropClass = queueDropTarget?.videoId === track.videoId ? ` is-drop-target drop-${queueDropTarget.position}` : "";
-                  return <article className={`queue-row${dropClass}`} key={track.videoId} onDragOver={(event) => updateQueueDropTarget(event, track)} onDrop={(event) => dropQueueTrack(event, track)}>
-                  <button type="button" className={`queue-drag-handle${draggedQueueTrack?.videoId === track.videoId ? " is-dragging" : ""}`} draggable onDragStart={(event) => beginQueueDrag(event, track)} onDragEnd={finishQueueDrag} aria-label={`Drag ${track.title} to reorder the queue`} title="Drag to reorder"><GripVertical size={15} /></button>
-                  <button className="queue-track" onClick={() => playFromQueue(track)}><span>{String(index + 1).padStart(2, "0")}</span><TrackArtwork cover={track.cover} videoId={track.videoId} alt="" width={48} height={48} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button>
-                  <div className="queue-actions"><button disabled={index === 0} onClick={() => moveInQueue(track.videoId, -1)} aria-label={`Move ${track.title} up`}><ArrowUp /></button><button disabled={index === upNext.length - 1} onClick={() => moveInQueue(track.videoId, 1)} aria-label={`Move ${track.title} down`}><ArrowDown /></button><button onClick={() => removeFromQueue(track.videoId)} aria-label={`Remove ${track.title} from queue`}><X /></button></div>
-                </article>;
+                  const source = fromHistory ? "From playback history" : manualQueueVideoIds.includes(track.videoId) ? "Added to queue" : "From collection";
+                  return (
+                    <article className={`queue-row${dropClass}`} key={track.videoId} onDragOver={fromHistory ? undefined : (event) => updateQueueDropTarget(event, track)} onDrop={fromHistory ? undefined : (event) => dropQueueTrack(event, track)}>
+                      {fromHistory ? <span aria-hidden="true" /> : <span className={`queue-drag-handle${draggedQueueTrack?.videoId === track.videoId ? " is-dragging" : ""}`} draggable onDragStart={(event) => beginQueueDrag(event, track)} onDragEnd={finishQueueDrag} aria-hidden="true" title="Drag to reorder"><GripVertical size={15} /></span>}
+                      <button type="button" className="queue-track" aria-label={`Play ${track.title}`} onClick={() => fromHistory ? jumpToHistory(track, historyIndex) : playFromQueue(track)}>
+                        <span aria-hidden="true">{String(position + 1).padStart(2, "0")}</span>
+                        <TrackArtwork cover={track.cover} videoId={track.videoId} alt="" width={48} height={48} />
+                        <span><strong>{track.title}</strong><small>{track.artist}</small><small>{!networkOnline && !playableWithoutNetwork(track) ? "Connection required" : source}</small></span>
+                      </button>
+                      {!fromHistory && <div className="queue-actions">
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <button type="button" aria-label={`Queue actions for ${track.title}`}><MoreHorizontal size={18} /></button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="queue-row-menu" data-theme={darkMode ? "dark" : "light"}>
+                            <DropdownMenuItem onSelect={() => playNext(track)}><SkipForward size={15} /> Play next</DropdownMenuItem>
+                            <DropdownMenuItem disabled={index === 0} onSelect={() => moveInQueue(track.videoId, -1)}><ArrowUp size={15} /> Move up</DropdownMenuItem>
+                            <DropdownMenuItem disabled={index === upNext.length - 1} onSelect={() => moveInQueue(track.videoId, 1)}><ArrowDown size={15} /> Move down</DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem onSelect={() => removeFromQueue(track.videoId)}><X size={15} /> Remove from queue</DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      </div>}
+                    </article>
+                  );
                 })}
               </div>
-              <div className="queue-section-heading autoplay-heading"><div><span>Autoplay</span><small>Based on what you are listening to</small></div><ListMusic size={17} /></div>
-              <div className="autoplay-list">
-                {autoplayTracks.map((track) => <article className="autoplay-row" key={track.videoId}><button type="button" className={`queue-drag-handle autoplay-drag-handle${draggedQueueTrack?.videoId === track.videoId ? " is-dragging" : ""}`} draggable onDragStart={(event) => beginQueueDrag(event, track)} onDragEnd={finishQueueDrag} aria-label={`Drag ${track.title} into the queue`} title="Drag into queue"><GripVertical size={15} /></button><button className="autoplay-track" onClick={() => playFromAutoplay(track)}><TrackArtwork cover={track.cover} videoId={track.videoId} alt="" width={44} height={44} /><span><strong>{track.title}</strong><small>{track.artist}</small></span></button><button onClick={() => addToQueue(track)} aria-label={`Add ${track.title} to queue`}><Plus /></button></article>)}
-              </div>
+
+              {queueMode === "discovery" && (
+                <>
+                  <div className="queue-section-heading autoplay-heading">
+                    <div><span>Autoplay suggestions</span></div>
+                    {autoplayTracks.length > 0 && <button type="button" onClick={() => addTracksToQueue(autoplayTracks)}><Plus size={15} aria-hidden="true" /> Add suggestions</button>}
+                  </div>
+                  {suggestionsError && networkOnline && backendReady && !maintenanceMode.enabled ? (
+                    <div className="queue-feedback queue-feedback-error" role="alert">
+                      <span>{autoplayTracks.length ? "Couldn’t load more suggestions. Check your connection and try again." : "Couldn’t load suggestions. Check your connection and try again."}</span>
+                      <button type="button" onClick={retryAutoplaySuggestions} disabled={!networkOnline || !backendReady || maintenanceMode.enabled || suggestionsLoading || autoplayPageLoading}>Try again</button>
+                    </div>
+                  ) : !autoplayTracks.length ? (
+                    <p className="queue-feedback" role={suggestionsLoading || autoplayPageLoading || autoplayRefillLoading ? "status" : undefined}>{!networkOnline ? "Suggestions are unavailable offline." : maintenanceMode.enabled || !backendReady ? "Luma’s audio service is unavailable right now." : suggestionsLoading || autoplayPageLoading || autoplayRefillLoading ? "Finding similar songs…" : "No suggestions available right now."}</p>
+                  ) : null}
+                  <div className="autoplay-list">
+                    {autoplayTracks.map((track) => (
+                      <article className="autoplay-row" key={track.videoId}>
+                        <button type="button" tabIndex={-1} className={`queue-drag-handle autoplay-drag-handle${draggedQueueTrack?.videoId === track.videoId ? " is-dragging" : ""}`} draggable onDragStart={(event) => beginQueueDrag(event, track)} onDragEnd={finishQueueDrag} aria-label={`Drag ${track.title} into the queue`} title="Drag into queue"><GripVertical size={15} /></button>
+                        <button type="button" className="autoplay-track" onClick={() => playFromAutoplay(track)} aria-label={`Play ${track.title}`}>
+                          <TrackArtwork cover={track.cover} videoId={track.videoId} alt="" width={44} height={44} />
+                          <span><strong>{track.title}</strong><small>{track.artist}</small></span>
+                        </button>
+                        <button type="button" onClick={() => addToQueue(track)} aria-label={`Add ${track.title} to queue`} title="Add to queue"><Plus size={17} /></button>
+                      </article>
+                    ))}
+                  </div>
+                </>
+              )}
+              {queueMode === "manual" && (
+                <div className="queue-section-heading">
+                  <div><span>Autoplay is off</span><small>{networkOnline ? "Continue with similar songs after the queue." : "Connect to get suggestions."}</small></div>
+                  <button type="button" onClick={resumeQueueAutoplay} disabled={!networkOnline}>Turn on autoplay</button>
+                </div>
+              )}
+              {previousSessionTracks.length > 0 && (
+                <details className="queue-history">
+                  <summary>Previously played</summary>
+                  <div className="queue-list history-list">
+                    {previousSessionTracks.map(({ track, index }, position) => (
+                      <article className="queue-row" key={`queue-history-${index}-${track.videoId}`}>
+                        <button type="button" className="queue-track" onClick={() => { jumpToHistory(track, index); setQueueOpen(false); }}>
+                          <span aria-hidden="true">{String(position + 1).padStart(2, "0")}</span>
+                          <TrackArtwork cover={track.cover} videoId={track.videoId} alt="" width={48} height={48} />
+                          <span><strong>{track.title}</strong><small>{track.artist}</small></span>
+                        </button>
+                      </article>
+                    ))}
+                  </div>
+                </details>
+              )}
             </div>
           </SheetContent>
         </Sheet>
@@ -6458,9 +7459,9 @@ export default function HomePage() {
           onOpenChange={setVisualizerOpen}
           track={current}
           mode={visualizerMode}
-          onModeChange={setVisualizerMode}
+          onModeChange={selectVisualizerMode}
           gain={visualizerGain}
-          onGainChange={setVisualizerGain}
+          onGainChange={selectVisualizerGain}
           playing={playing}
           clock={playbackClock}
           duration={timelineDuration}
@@ -6472,19 +7473,20 @@ export default function HomePage() {
           onProgressChange={previewPlaybackPosition}
           onSeek={seekPlaybackPosition}
           onTogglePlayback={togglePlayback}
-          onPrevious={() => stepTrack(-1)}
-          onNext={() => stepTrack(1)}
+          onPrevious={() => stepTrack(-1, true)}
+          onNext={() => stepTrack(1, true)}
           onVolumeChange={setVolume}
           onMatchBpm={matchCurrentTempo}
           onLike={() => toggleLike(current)}
           liked={isTrackLiked(current)}
+          isFounder={isFounder}
         />}
         <Dialog open={profileOpen} onOpenChange={setProfileOpen}>
           <DialogContent className={`profile-dialog profile-dialog-redesigned max-w-none ${darkMode ? "is-dark" : "is-light"}`} style={{ "--profile-accent": profileAccent } as React.CSSProperties}>
             <div className="profile-layout">
               <section className="profile-identity">
                 <div className={`profile-identity-art${profileAvatarId(viewerAvatar) ? " is-mascot" : ""}`} style={{ "--profile-accent": profileAccent } as React.CSSProperties}><ListenerAvatar src={viewerAvatar} name={viewerName} size={56} accent={profileAccent} /></div>
-                <div className="profile-identity-copy"><small>{profileName ? "Listening as" : "Create your listener"}</small><h2>{viewerName}</h2><p>{topArtist}{tasteSeeds[1] ? `, ${tasteSeeds[1]}` : ""} and more shape your home.</p></div>
+                <div className="profile-identity-copy"><small>{profileName ? "Listening as" : "Create your listener"}</small><h2>{viewerName}{isFounder && <span className="luma-founder-badge" aria-label="Luma Founder badge">Founder</span>}</h2><p>{topArtist}{tasteSeeds[1] ? `, ${tasteSeeds[1]}` : ""} and more shape your home.</p></div>
                 <div className="profile-stats-line"><span><strong>{likedTracks.length}</strong> liked</span><i /><span><strong>{listeningHistory.length}</strong> played</span></div>
               </section>
               <section className="profile-editor">
@@ -6499,9 +7501,15 @@ export default function HomePage() {
                     <small>{googleEmail || googleSessionEmail || profileEmail || viewer?.email || "This listener is stored on this device"}</small>
                     <span className="profile-google-account-status">{googleAccountStatus}</span>
                   </span>
-                  <Button variant="secondary" size="sm" disabled={!googleConfigured} onClick={() => void connectAndSyncGoogleProfile()}>
-                    {!googleConfigured ? "Setup required" : !hasActiveGoogleSession ? (googleEmail ? "Reconnect Google" : "Connect Google") : !activeLibrarySyncedWithGoogle ? "Sync this listener" : "Refresh connection"}
+                  <Button variant="secondary" size="sm" disabled={!googleConfigured || googleReconnectBusy} onClick={() => void connectAndSyncGoogleProfile()}>
+                    {googleReconnectLabel}
                   </Button>
+                  {showGoogleDisconnect && (
+                    <div className="col-span-full flex flex-wrap gap-2">
+                      {googleConfigured && <Button variant="ghost" size="sm" disabled={googleReconnectBusy} onClick={() => void connectGoogleProfile()}>Switch Google account</Button>}
+                      <Button variant="ghost" size="sm" disabled={googleReconnectBusy} onClick={() => void disconnectGoogleAccount()}>Disconnect Google account</Button>
+                    </div>
+                  )}
                 </section>
                 <section className="listener-manager profile-section" aria-label="Listener profiles">
                   <div className="listener-manager-heading"><div><strong>{googleEmail ? "Google family" : "People on this device"}</strong><span>{googleEmail ? "Up to seven listeners can sync across devices. Every person keeps a separate library." : listenerProfiles.length >= 7 ? "Seven local profiles fit on this device. Connect Google to sync a family across devices." : "Each listener has a separate library. Connect Google to carry selected profiles across devices."}</span></div><small>{googleEmail ? listenerProfiles.filter((listener) => listener.familySynced).length + " / 7 synced" : listenerProfiles.length + " / 7"}</small></div>
@@ -6543,11 +7551,7 @@ export default function HomePage() {
                       }
                       setIdentityNotice("Confirming the connected Google account…");
                       try {
-                        verifiedGoogleProfile = await signInWithGoogle();
-                        if (googleEmail && verifiedGoogleProfile.email.toLowerCase() !== googleEmail.toLowerCase()) {
-                          setIdentityNotice("Use the same Google account connected to this listener profile.");
-                          return;
-                        }
+                        verifiedGoogleProfile = await signInWithGoogle(googleEmail);
                         googleAccessTokenRef.current = verifiedGoogleProfile.accessToken;
                       } catch (error) {
                         setIdentityNotice(googleSignInErrorMessage(error));
@@ -6573,7 +7577,9 @@ export default function HomePage() {
                         markListenerProfileSynced(profile.id);
                         if (googleEmail) {
                           const remoteProfiles = await fetchListenerProfiles();
-                          replaceListenerProfiles([...readListenerProfiles(), ...remoteProfiles]);
+                          const remoteIds = new Set(remoteProfiles.map((profile) => profile.id));
+      const localOnlyProfiles = readListenerProfiles().filter((profile) => !profile.familySynced && !remoteIds.has(profile.id));
+      replaceListenerProfiles([...localOnlyProfiles, ...remoteProfiles]);
                         }
                       } catch (error) {
                         if (error instanceof ListenerProfileRequestError && (error.status === 401 || error.status === 409)) {
@@ -6649,12 +7655,12 @@ export default function HomePage() {
             </label>
             <section className={`grid gap-2 border-b pb-3 ${darkMode ? "border-zinc-800" : "border-zinc-200"}`}>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="min-w-0"><strong className="block text-xs font-semibold">Google account</strong><span className={`mt-1 block break-all text-[11px] ${darkMode ? "text-zinc-400" : "text-zinc-600"}`}>{googleAccountStatus}{librarySyncPending && <span className="font-medium text-current"> · Changes are queued on this device until Luma is available.</span>}</span></div>
-                <Button className={`settings-google-action ${darkMode ? "is-dark" : "is-light"}`} variant="secondary" size="sm" disabled={!googleConfigured} onClick={() => void connectAndSyncGoogleProfile()}>{!googleConfigured ? "Setup required" : !hasActiveGoogleSession ? "Connect Google here" : !activeLibrarySyncedWithGoogle ? "Sync this listener" : "Reconnect"}</Button>
+                <div className="min-w-0"><strong className="block text-xs font-semibold">Google account</strong><span role="status" className={`mt-1 block break-words text-[11px] ${darkMode ? "text-zinc-400" : "text-zinc-600"}`}>{googleAccountStatus}{librarySyncPending && <span className="font-medium text-current"> · Changes are queued on this device until Luma is available.</span>}</span></div>
+                <Button className={`settings-google-action ${darkMode ? "is-dark" : "is-light"}`} variant="secondary" size="sm" disabled={!googleConfigured || googleReconnectBusy} onClick={() => void connectAndSyncGoogleProfile()}>{googleReconnectLabel}</Button>
               </div>
-              {googleSessionExpired && <div className={`google-session-expired-banner ${darkMode ? "is-dark" : "is-light"}`} role="alert"><span>Google session expired — Reconnect Google</span><Button variant="secondary" size="sm" disabled={!googleConfigured} onClick={() => void connectAndSyncGoogleProfile()}>Reconnect Google</Button></div>}
-              {googleSyncNeedsAttention && <div className={`google-session-expired-banner ${darkMode ? "is-dark" : "is-light"}`} role="status"><span>{googleSyncNoticeMessage}</span><Button variant="secondary" size="sm" disabled={!googleConfigured} onClick={() => void connectAndSyncGoogleProfile()}>{hasActiveGoogleSession ? "Sync this listener" : "Connect Google here"}</Button></div>}
+              {showGoogleDisconnect && <Button variant="ghost" size="sm" className="justify-self-start" disabled={googleReconnectBusy} onClick={() => void disconnectGoogleAccount()}>Disconnect Google account</Button>}
               {!googleConfigured && <a className="profile-setup-link" href="https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid" target="_blank" rel="noreferrer">Google setup guide</a>}
+              {identityNotice && <p className="profile-notice" role="status">{identityNotice}</p>}
             </section>
             {canManageMaintenance && <section className={`grid gap-3 rounded-md border p-3 ${darkMode ? "border-zinc-800 bg-zinc-900/50" : "border-zinc-200 bg-zinc-50"}`}>
               <div className="flex items-start justify-between gap-4">
@@ -6700,15 +7706,81 @@ export default function HomePage() {
           existingTracks={catalog}
           existingLikedIds={[...new Set([...liked, ...likedTrackIds])]}
         />}
+        <AlertDialog open={Boolean(playlistForVisibilityAction)} onOpenChange={(open) => { if (!open && !playlistActionInFlightRef.current) setPlaylistVisibilityAction(null); }}>
+          <AlertDialogContent
+            className={`playlist-visibility-dialog max-h-[85dvh] overflow-y-auto rounded-[8px] shadow-none ${darkMode ? "border-zinc-800 bg-zinc-950 text-zinc-100" : "border-zinc-300 bg-white text-zinc-900"}`}
+            onCloseAutoFocus={(event) => {
+              if (playlistActionTriggerRef.current?.isConnected) {
+                event.preventDefault();
+                playlistActionTriggerRef.current.focus();
+              }
+              playlistActionTriggerRef.current = null;
+            }}
+          >
+            <AlertDialogHeader>
+              <AlertDialogTitle className="break-words">{playlistVisibilityAction?.action === "delete" ? "Delete playlist?" : playlistVisibilityAction?.action === "unpublish" ? "Make playlist private?" : "Publish to Community?"}</AlertDialogTitle>
+              <AlertDialogDescription className={`break-words ${darkMode ? "text-zinc-400" : "text-zinc-600"}`}>
+                {playlistVisibilityAction?.action === "publish" ? `People who can access Luma will see “${playlistForVisibilityAction?.name}”, its cover, description, online songs and your listener name. Local files stay on this device.` : playlistVisibilityAction?.action === "unpublish" ? `“${playlistForVisibilityAction?.name}” will leave Community and its public link will stop working. Your copy stays in your library.` : `“${playlistForVisibilityAction?.name}” will be removed from your library${playlistForVisibilityAction?.published ? " and Community" : ""}. Liked songs and downloads stay in place.`}
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            {communityPlaylistNotice && <p role="status" className="break-words text-sm">{communityPlaylistNotice}</p>}
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={Boolean(publishingPlaylistId)}>Cancel</AlertDialogCancel>
+              <Button type="button" variant={playlistVisibilityAction?.action === "delete" ? "destructive" : "secondary"} disabled={Boolean(publishingPlaylistId)} onClick={() => void confirmPlaylistVisibility()}>
+                {publishingPlaylistId ? "Saving…" : playlistVisibilityAction?.action === "delete" ? "Delete playlist" : playlistVisibilityAction?.action === "unpublish" ? "Make private" : "Publish playlist"}
+              </Button>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
         <Dialog open={playlistOpen} onOpenChange={(open) => { setPlaylistOpen(open); if (!open) { setPlaylistEditorId(null); setPlaylistPendingTrack(null); setPlaylistEditorError(""); } }}>
-          <DialogContent className={`playlist-dialog playlist-editor-dialog${darkMode ? " is-dark" : ""}`}>
-            <DialogHeader className="playlist-editor-heading"><div className="playlist-dialog-icon"><ListMusic /></div><div className="playlist-editor-heading-copy"><DialogTitle>{playlistEditorId ? "Edit playlist" : "Create a playlist"}</DialogTitle><DialogDescription>Give this mix a name, a little context, and its own cover.</DialogDescription></div></DialogHeader>
-            <label className="profile-name-field"><span>Playlist name</span><input value={playlistName} maxLength={60} onChange={(event) => setPlaylistName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") createPlaylist(); }} placeholder="Late night drive" autoFocus /></label>
-            <label className="playlist-description-field"><span>Description <small>Optional</small></span><textarea value={playlistDescription} maxLength={180} onChange={(event) => setPlaylistDescription(event.target.value)} placeholder="A few words about this mix" rows={3} /><small>{playlistDescription.length}/180</small></label>
-            <div className="playlist-cover-editor"><div className="playlist-cover-preview">{playlistCoverUrl ? <TrackArtwork className="h-full w-full object-cover" cover={playlistCoverUrl} alt="Playlist cover preview" width={104} height={104} /> : playlistPendingTrack ? <TrackArtwork className="h-full w-full object-cover" cover={playlistPendingTrack.cover} videoId={playlistPendingTrack.videoId} alt="" width={104} height={104} /> : <ListMusic size={24} />}</div><div><strong>Playlist cover</strong><span>Use a square image saved on this device.</span><div><input hidden tabIndex={-1} aria-hidden="true" ref={playlistCoverInputRef} type="file" accept="image/*" onChange={(event) => void handlePlaylistCoverChange(event)} /><button type="button" onClick={() => playlistCoverInputRef.current?.click()}><Plus size={15} /> {playlistCoverUrl ? "Change cover" : "Choose image"}</button>{playlistCoverUrl && <button type="button" className="playlist-cover-remove" onClick={() => setPlaylistCoverUrl("")}>Remove</button>}</div></div></div>
-            {playlistPendingTrack && !playlistEditorId && <p className="playlist-pending-track"><Check size={14} /> {playlistPendingTrack.title} will be added when you create this playlist.</p>}
-            {playlistEditorError && <p className="playlist-editor-error" role="alert">{playlistEditorError}</p>}
-            <div className="playlist-editor-actions"><button type="button" onClick={() => setPlaylistOpen(false)}>Cancel</button><button type="button" onClick={createPlaylist} disabled={!playlistName.trim()}>{playlistEditorId ? "Save changes" : <><Plus size={16} /> Create playlist</>}</button></div>
+          <DialogContent className={`playlist-editor-dialog gap-0 p-0${darkMode ? " is-dark" : ""}`}>
+            <DialogHeader className="playlist-editor-heading">
+              <DialogTitle>{playlistEditorId ? "Edit playlist" : "New playlist"}</DialogTitle>
+              <DialogDescription className="sr-only">Set the name, description, and cover of your playlist.</DialogDescription>
+            </DialogHeader>
+            <form className="playlist-editor-form" onSubmit={(event) => { event.preventDefault(); createPlaylist(); }}>
+              <div className="playlist-editor-scroll">
+                <div className="playlist-editor-body">
+                  <div className="playlist-editor-artwork">
+                    <input hidden ref={playlistCoverInputRef} type="file" accept="image/*" onChange={(event) => void handlePlaylistCoverChange(event)} />
+                    <button type="button" className="playlist-cover-picker" onClick={() => playlistCoverInputRef.current?.click()}>
+                      <span className="playlist-cover-preview">
+                        {playlistCoverUrl ? (
+                          <TrackArtwork className="h-full w-full object-cover" cover={playlistCoverUrl} alt="" width={224} height={224} />
+                        ) : playlistPendingTrack ? (
+                          <TrackArtwork className="h-full w-full object-cover" cover={playlistPendingTrack.cover} videoId={playlistPendingTrack.videoId} alt="" width={224} height={224} />
+                        ) : <ListMusic size={36} aria-hidden="true" />}
+                      </span>
+                      <span className="playlist-cover-label"><Camera size={15} aria-hidden="true" /> {playlistCoverUrl ? "Change cover" : "Choose cover"}</span>
+                    </button>
+                    {playlistCoverUrl && <button type="button" className="playlist-cover-remove" onClick={() => setPlaylistCoverUrl("")}>Remove cover</button>}
+                  </div>
+                  <div className="playlist-editor-fields">
+                    <label className="playlist-name-field">
+                      <span>Playlist name</span>
+                      <input value={playlistName} maxLength={60} onChange={(event) => setPlaylistName(event.target.value)} placeholder="Name your playlist" required autoFocus />
+                    </label>
+                    <label className="playlist-description-field">
+                      <span>Description <small>Optional</small></span>
+                      <textarea value={playlistDescription} maxLength={180} onChange={(event) => setPlaylistDescription(event.target.value)} rows={3} />
+                      <small>{playlistDescription.length}/180</small>
+                    </label>
+                  </div>
+                </div>
+                {playlistPendingTrack && !playlistEditorId && (
+                  <div className="playlist-pending-track">
+                    <TrackArtwork className="size-10 rounded object-cover" cover={playlistPendingTrack.cover} videoId={playlistPendingTrack.videoId} alt="" width={40} height={40} />
+                    <div><small>First track</small><strong>{playlistPendingTrack.title}</strong></div>
+                    <Check size={16} aria-hidden="true" />
+                  </div>
+                )}
+                {playlistEditorError && <p className="playlist-editor-error" role="alert">{playlistEditorError}</p>}
+              </div>
+              <div className="playlist-editor-actions">
+                <button type="button" onClick={() => setPlaylistOpen(false)}>Cancel</button>
+                <button type="submit" disabled={!playlistName.trim()}>{playlistEditorId ? "Save changes" : "Create playlist"}</button>
+              </div>
+            </form>
           </DialogContent>
         </Dialog>
         <IosInstallDialog

@@ -29,6 +29,12 @@ class AccountRepository {
   final FlutterSecureStorage _secureStorage = const FlutterSecureStorage();
   final GoogleSignIn _google = GoogleSignIn.instance;
   Future<void>? _googleInitialization;
+  int _appVersionCode = 145;
+  void Function(Map<String, dynamic> policy)? onUpgradeRequired;
+
+  void setAppVersionCode(int versionCode) {
+    if (versionCode > 0) _appVersionCode = versionCode;
+  }
 
   String get serverOrigin => _serverOrigin.replaceFirst(RegExp(r'/+$'), '');
   String? _activeProfileId;
@@ -322,15 +328,24 @@ class AccountRepository {
   }
 
   Future<void> signOut() async {
-    await _googleInitialization;
     try {
-      await _google.signOut();
-    } catch (_) {}
+      await _request('DELETE', '/api/auth/google', authEndpoint: true);
+    } catch (_) {
+      // Clear local credentials even if the server is unreachable.
+    }
+    if (_googleInitialization != null) {
+      await _googleInitialization;
+      try {
+        await _google.signOut();
+      } catch (_) {}
+    }
     await _secureStorage.delete(key: _sessionKey);
     await _secureStorage.delete(key: _emailKey);
     await _secureStorage.delete(key: _nameKey);
     await _secureStorage.delete(key: _avatarKey);
     _activeProfileId = null;
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.remove(_profileKey);
   }
 
   Future<Map<String, dynamic>> listeningRoomRequest({
@@ -387,6 +402,8 @@ class AccountRepository {
     final headers = <String, String>{
       'Accept': 'application/json',
       'X-Luma-Device-ID': await deviceId(),
+      'X-Luma-Platform': 'android',
+      'X-Luma-App-Version-Code': '$_appVersionCode',
       if (body != null) 'Content-Type': 'application/json',
       ...extraHeaders,
     };
@@ -424,6 +441,13 @@ class AccountRepository {
       );
     } catch (_) {
       payload = const {};
+    }
+    if (response.statusCode == 426 || payload['code'] == 'upgrade_required') {
+      onUpgradeRequired?.call(payload);
+      throw AccountRepositoryException(
+        '${payload['error'] ?? 'Update required to use online features.'}',
+        statusCode: 426,
+      );
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw AccountRepositoryException(

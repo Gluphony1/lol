@@ -1,4 +1,5 @@
-const CACHE_NAME = "luma-shell-v13";
+const SHELL_PREFIX = "luma-shell-";
+const CACHE_NAME = SHELL_PREFIX + "v14";
 const APP_SHELL = [
   "/",
   "/manifest.webmanifest",
@@ -8,35 +9,51 @@ const APP_SHELL = [
   "/icon-512.png"
 ];
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).then(() => self.skipWaiting()));
-});
+function isShellAsset(url) {
+  return url.origin === self.location.origin && /^\/_next\/static\/(?:[\w.-]+\/)*[\w.-]+\.(?:js|css|woff2)$/.test(url.pathname);
+}
+
+async function installShell() {
+  const cache = await caches.open(CACHE_NAME);
+  const home = await fetch("/", { cache: "reload" });
+  if (!home.ok || !home.headers.get("Content-Type")?.includes("text/html")) throw new Error("Luma’s offline home could not be saved.");
+  const html = await home.clone().text();
+  const assets = new Set();
+  for (const [, path] of html.matchAll(/\b(?:src|href)=["'](\/_next\/static\/[^"'?#]+)["']/g)) {
+    if (isShellAsset(new URL(path, self.location.origin))) assets.add(path);
+  }
+  if (!assets.size) throw new Error("Luma’s offline home has no production assets.");
+  await cache.addAll([...APP_SHELL.filter((path) => path !== "/"), ...assets]);
+  await cache.put("/", home);
+  await self.skipWaiting();
+}
+
+self.addEventListener("install", (event) => event.waitUntil(installShell()));
 
 self.addEventListener("activate", (event) => {
-  event.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))).then(() => self.clients.claim()));
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((key) => key.startsWith(SHELL_PREFIX) && key !== CACHE_NAME).map((key) => caches.delete(key)));
+    await self.clients.claim();
+  })());
 });
 
+async function shellFallback(request, key) {
+  try {
+    return await fetch(request);
+  } catch {
+    const cache = await caches.open(CACHE_NAME);
+    return await cache.match(key) || Response.error();
+  }
+}
+
 self.addEventListener("fetch", (event) => {
-  if (event.request.method !== "GET") return;
-  if (event.request.mode === "navigate") {
-    event.respondWith(fetch(event.request).then((response) => {
-      const copy = response.clone();
-      caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-      return response;
-    }).catch(async () => (
-      await caches.match(event.request)
-      || await caches.match(new Request(new URL("/", self.location.origin)))
-      || Response.error()
-    )));
+  const { request } = event;
+  const url = new URL(request.url);
+  if (request.method !== "GET" || url.origin !== self.location.origin) return;
+  if (request.mode === "navigate") {
+    if (url.pathname === "/") event.respondWith(shellFallback(request, "/"));
     return;
   }
-  const url = new URL(event.request.url);
-  if (url.origin !== self.location.origin || !APP_SHELL.includes(url.pathname)) return;
-  event.respondWith(fetch(event.request).then((response) => {
-    if (response.ok) {
-      const copy = response.clone();
-      caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-    }
-    return response;
-  }).catch(() => caches.match(event.request)));
+  if (APP_SHELL.includes(url.pathname) || isShellAsset(url)) event.respondWith(shellFallback(request, request));
 });

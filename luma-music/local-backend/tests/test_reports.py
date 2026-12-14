@@ -11,6 +11,7 @@ import urllib.request
 import uuid
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -122,15 +123,48 @@ class ReportStoreTests(unittest.TestCase):
             self.assertEqual(server.report_admin_email("luma-session=token"), "owner@example.test")
 
         with patch.dict("os.environ", {"LUMA_REPORT_ADMIN_EMAILS": ""}), \
-             patch.object(server, "google_session_sub", return_value="google-sub"):
+             patch.object(server, "google_session_sub", return_value="google-sub"), \
+             patch.object(server, "google_identity_for_sub", return_value=None):
             self.assertEqual(server.report_admin_email("luma-session=token"), "")
 
     def test_submission_rate_limit_is_per_device_key(self):
-        with patch.object(server, "_report_rate_hits", {}):
+        limiter = server.RequestRateLimiter(window_seconds=3600, max_buckets=1024)
+        with patch.object(server, "_report_rate", limiter):
             for _ in range(5):
                 self.assertTrue(server.report_submission_allowed("device:one"))
             self.assertFalse(server.report_submission_allowed("device:one"))
             self.assertTrue(server.report_submission_allowed("device:two"))
+
+    def test_request_rate_limit_checks_device_and_shared_ip_atomically(self):
+        limiter = server.RequestRateLimiter(window_seconds=60, max_buckets=32)
+        for device in ("device:one", "device:two", "device:three", "device:four"):
+            self.assertTrue(limiter.allow_many([(device, 2), ("ip:shared", 4)], "GET:/search"))
+
+        self.assertFalse(limiter.allow_many([("device:five", 2), ("ip:shared", 4)], "GET:/search"))
+        # A rejected request must not consume the device bucket before the
+        # shared IP bucket is checked.
+        self.assertTrue(limiter.allow_many([("device:five", 2), ("ip:other", 4)], "GET:/search"))
+
+    def test_client_request_limits_include_shared_ip_even_with_device_ids(self):
+        shared_ip = "198.51.100.24"
+        first = SimpleNamespace(
+            headers={"X-Luma-Client-IP": shared_ip, "X-Luma-Device-ID": "11111111-1111-4111-8111-111111111111", "X-Luma-Proxy-Secret": "test-proxy-secret"},
+            client_address=("127.0.0.1", 1),
+        )
+        second = SimpleNamespace(
+            headers={"X-Luma-Client-IP": shared_ip, "X-Luma-Device-ID": "22222222-2222-4222-8222-222222222222", "X-Luma-Proxy-Secret": "test-proxy-secret"},
+            client_address=("127.0.0.1", 2),
+        )
+        first.trusted_client_ip = lambda: server.LumaHandler.trusted_client_ip(first)
+        second.trusted_client_ip = lambda: server.LumaHandler.trusted_client_ip(second)
+
+        with patch.object(server, "BACKEND_PROXY_SECRET", "test-proxy-secret"):
+            first_limits = server.LumaHandler.client_rate_limits(first, 100)
+            second_limits = server.LumaHandler.client_rate_limits(second, 100)
+
+        self.assertNotEqual(first_limits[0][0], second_limits[0][0])
+        self.assertEqual(first_limits[1], (f"ip:{shared_ip}", 400))
+        self.assertEqual(second_limits[1], (f"ip:{shared_ip}", 400))
 
 
 class ReportApiRouteTests(unittest.TestCase):
@@ -141,12 +175,12 @@ class ReportApiRouteTests(unittest.TestCase):
             patch.object(server, "DATABASE_URL", ""),
             patch.object(server, "PROFILE_PATH", root / "profile.json"),
             patch.object(server, "_report_store", UserReportStore(root / "reports.json")),
+            patch.object(server, "_request_rate", server.RequestRateLimiter(window_seconds=60, max_buckets=4096)),
+            patch.object(server, "_report_rate", server.RequestRateLimiter(window_seconds=3600, max_buckets=1024)),
             patch.dict("os.environ", {"LUMA_REPORT_ADMIN_EMAILS": "maintainer@example.test,reviewer@example.test"}),
         ]
         for item in self.patches:
             item.start()
-        server._rate_hits.clear()
-        server._report_rate_hits.clear()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.LumaHandler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()

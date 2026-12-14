@@ -26,6 +26,9 @@ export type Playlist = {
   description?: string;
   coverUrl?: string;
   tracks: Track[];
+  trackMembership?: Record<string, { present: boolean; updatedAt: number }>;
+  detailsUpdatedAt?: number;
+  orderUpdatedAt?: number;
   createdAt: number;
   published?: boolean;
 };
@@ -106,6 +109,10 @@ export type SavedProfile = {
   profileAccent?: string;
   notificationsRead?: boolean;
   upNext?: Track[];
+  manualQueueVideoIds?: string[];
+  queueIsLikedCollection?: boolean;
+  queueIsFixedSelection?: boolean;
+  queueManuallyCleared?: boolean;
   darkMode?: boolean;
 };
 

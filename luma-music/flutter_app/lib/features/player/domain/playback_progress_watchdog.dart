@@ -11,10 +11,10 @@ final class PlaybackProgressWatchdog {
 
   bool sample({
     required Duration position,
-    required bool isPlaying,
+    required bool isPlaybackRequested,
     required Duration sampleInterval,
   }) {
-    if (!isPlaying || sampleInterval <= Duration.zero) {
+    if (!isPlaybackRequested || sampleInterval <= Duration.zero) {
       reset(position: position);
       return false;
     }

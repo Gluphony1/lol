@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { AudioLines, Disc3, Heart, Mic2, Pause, Play, Radio, SkipBack, SkipForward, Volume2, Waves, X } from "lucide-react";
+import { AudioLines, Disc3, Heart, LockKeyhole, Mic2, Pause, Play, Radio, SkipBack, SkipForward, Volume2, Waves, X } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Slider } from "@/components/ui/slider";
 import { createLyricTiming, PlaybackTimeline, usePlaybackPosition, type PlaybackClock } from "@/components/luma/playback-clock";
@@ -31,14 +31,28 @@ export function createVisualizerProfiles(track: Track, progress: number, duratio
   return createTrackBandProfile(track, duration > 0 ? progress / duration : 0, volume / 100, gain, total);
 }
 
-export function VisualizerModeSelector({ mode, onChange, compact = false }: { mode: VisualizerMode; onChange: (mode: VisualizerMode) => void; compact?: boolean }) {
+export function VisualizerModeSelector({ mode, onChange, compact = false, isFounder = false }: { mode: VisualizerMode; onChange: (mode: VisualizerMode) => void; compact?: boolean; isFounder?: boolean }) {
   return (
     <div className={`luma-visualizer-modes${compact ? " is-compact" : ""}`} role="group" aria-label="Visualizer mode">
-      {modes.map(({ id, label, icon: Icon }) => (
-        <button key={id} type="button" className={mode === id ? "active" : ""} aria-label={label} aria-pressed={mode === id} onClick={() => onChange(id)} title={label}>
-          <Icon size={14} /><span>{label}</span>
-        </button>
-      ))}
+      {modes.map(({ id, label, icon: Icon }) => {
+        const locked = !isFounder && (id === "radial" || id === "horizon");
+        const accessibleLabel = locked ? `${label} — Founder Pass required` : label;
+        return (
+          <button
+            key={id}
+            type="button"
+            className={`${mode === id ? "active" : ""}${locked ? " is-locked" : ""}`}
+            aria-label={accessibleLabel}
+            aria-pressed={mode === id}
+            aria-disabled={locked}
+            data-locked={locked || undefined}
+            onClick={() => { if (!locked) onChange(id); }}
+            title={accessibleLabel}
+          >
+            <Icon size={14} /><span>{label}</span>{locked && <LockKeyhole size={11} aria-hidden="true" />}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -139,6 +153,7 @@ export function FrequencyVisualizerOverlay({
   onMatchBpm,
   onLike,
   liked,
+  isFounder,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -164,6 +179,7 @@ export function FrequencyVisualizerOverlay({
   onMatchBpm: () => void;
   onLike: () => void;
   liked: boolean;
+  isFounder: boolean;
 }) {
   const spectrum = usePlaybackSpectrum(playing);
   const [hoveredBand, setHoveredBand] = useState<number | null>(null);
@@ -193,15 +209,20 @@ export function FrequencyVisualizerOverlay({
         </header>
 
         <div className="luma-frequency-toolbar w-full min-w-0">
-          <VisualizerModeSelector mode={mode} onChange={onModeChange} compact />
+          <VisualizerModeSelector mode={mode} onChange={onModeChange} compact isFounder={isFounder} />
           <div className="luma-visualizer-gains" role="group" aria-label="Visualizer intensity">
-            {gains.map(({ id, label }) => <button type="button" key={id} className={gain === id ? "active" : ""} aria-pressed={gain === id} onClick={() => onGainChange(id)}>{label}</button>)}
+            {gains.map(({ id, label }) => {
+              const locked = id === "overdrive" && !isFounder;
+              return <button type="button" key={id} className={`${gain === id ? "active" : ""}${locked ? " is-locked" : ""}`} aria-pressed={gain === id} aria-disabled={locked} data-locked={locked || undefined} title={locked ? "Founder Pass required" : label} onClick={() => { if (!locked) onGainChange(id); }}>{label}{locked && <LockKeyhole size={10} aria-hidden="true" />}</button>;
+            })}
           </div>
         </div>
 
         <main className={`luma-frequency-main mode-${mode} w-full min-w-0`}>
           {mode === "standard" && <>
-            <TrackArtwork cover={track.cover} videoId={track.videoId} alt={`${track.title} cover`} width={520} height={520} priority className="luma-frequency-standard-cover h-44 w-44 shrink-0 rounded-lg object-cover sm:h-56 sm:w-56 md:h-64 md:w-64" />
+            <div className="luma-frequency-standard-cover">
+              <TrackArtwork cover={track.cover} videoId={track.videoId} alt={`${track.title} cover`} width={520} height={520} priority className="h-full w-full rounded-md object-cover" />
+            </div>
             <FrequencyTrackCopy track={track} clock={clock} lyrics={lyrics} follow={lyricsFollowEnabled} playing={playing} />
           </>}
 

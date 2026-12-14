@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim
+FROM node:22-bookworm-slim AS build
 
 WORKDIR /app
 
@@ -17,7 +17,26 @@ ENV NEXT_PUBLIC_GOOGLE_CLIENT_ID=${NEXT_PUBLIC_GOOGLE_CLIENT_ID}
 # Build them once in the image so browsers receive regular CSS assets.
 RUN npm run build
 
+# Keep the full toolchain in the builder only. Wrangler is a production
+# dependency because the runtime container uses it to serve the built worker.
+RUN npm prune --omit=dev
+
+FROM node:22-bookworm-slim AS runtime
+
+WORKDIR /app
+
+# workerd's local runtime validates outbound TLS certificates. The slim base
+# image does not guarantee the CA bundle is present, so install it explicitly.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy the pruned filesystem from the build stage; development dependencies
+# and their vulnerable transitive packages do not enter the final image.
+COPY --from=build /app ./
+
 ENV NODE_ENV=production \
+    NODE_OPTIONS="--max-old-space-size=512" \
     LUMA_PUBLIC_ORIGIN=http://localhost:8787 \
     LUMA_INTERNAL_AUDIO_ORIGIN=http://backend:8765
 
@@ -25,4 +44,4 @@ EXPOSE 8787
 
 # Serve the generated application. This does not use the desktop-only Vite
 # proxy, so CSS has its correct text/css MIME type in Docker and Tailscale.
-CMD ["node", "--import", "./scripts/sites-env.mjs", "./node_modules/wrangler/bin/wrangler.js", "dev", "--config", "dist/server/wrangler.json", "--local", "--persist-to", ".wrangler/state", "--var", "LUMA_INTERNAL_AUDIO_ORIGIN:http://backend:8765", "--ip", "0.0.0.0", "--port", "8787", "--inspector-port", "0"]
+CMD ["node", "scripts/start-web-container.mjs"]

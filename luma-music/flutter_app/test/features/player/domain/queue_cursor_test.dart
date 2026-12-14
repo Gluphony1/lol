@@ -108,4 +108,36 @@ void main() {
       );
     },
   );
+
+  test(
+    'resolves an offline-downloaded copy against its online catalog queue entry',
+    () {
+      final onlineFirst = _track('video-1', source: 'online');
+      final onlineSecond = _track('video-2', source: 'online');
+      final offlineSecond = _track(
+        'video-2',
+        source: 'offline',
+        uri: '/downloads/video-2.mp3',
+      );
+
+      expect(
+        QueueCursor.resolveIndex(
+          queue: [onlineFirst, onlineSecond],
+          rememberedIndex: 0,
+          currentTrack: offlineSecond,
+          trackKey: _trackKey,
+        ),
+        1,
+      );
+      expect(
+        QueueCursor.resolveIndex(
+          queue: [onlineFirst, offlineSecond],
+          rememberedIndex: 0,
+          currentTrack: onlineSecond,
+          trackKey: _trackKey,
+        ),
+        1,
+      );
+    },
+  );
 }

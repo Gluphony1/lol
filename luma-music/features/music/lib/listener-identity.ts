@@ -5,7 +5,17 @@ export const LISTENER_SESSION_KEY = "luma-listener-session-profile-v1";
 export const SYNC_BRAND_ACCENT_KEY = "luma:sync-brand-accent";
 const LISTENER_DEVICE_KEY = "luma-listener-device-id-v1";
 
-export type ListenerProfile = { id: string; name: string; avatarDataUrl: string; createdAt: number; profileAccent?: string; syncPending?: boolean; deviceId?: string; familySynced?: boolean };
+export type ListenerProfile = { id: string; name: string; avatarDataUrl: string; createdAt: number; profileAccent?: string; syncPending?: boolean; deviceId?: string; familySynced?: boolean; googleLinked?: boolean };
+
+/** Only unhide listener profiles confirmed by the Google account authenticated in this browser. */
+export const restoreAuthenticatedGoogleProfileIds = (disconnectedIds: string[], authenticatedProfiles: ListenerProfile[]) => {
+  const authenticatedIds = new Set(
+    authenticatedProfiles
+      .filter((profile) => profile.familySynced || profile.googleLinked)
+      .map((profile) => profile.id),
+  );
+  return disconnectedIds.filter((id) => !authenticatedIds.has(id));
+};
 
 const validProfileId = (value: string) => /^[A-Za-z0-9_-]{8,80}$/.test(value);
 
@@ -33,6 +43,8 @@ export const getListenerDeviceId = () => {
 
 export const readSelectedListenerProfileId = () => {
   if (typeof window === "undefined") return null;
+  const session = window.sessionStorage.getItem(LISTENER_SESSION_KEY);
+  if (session && validProfileId(session)) return session;
   const existing = window.localStorage.getItem(LISTENER_ID_KEY);
   return existing && validProfileId(existing) ? existing : null;
 };
@@ -49,8 +61,8 @@ export const hasLegacyListenerData = () => {
 
 export const getListenerProfileId = () => {
   if (typeof window === "undefined") return "default";
-  const existing = window.localStorage.getItem(LISTENER_ID_KEY);
-  if (existing && validProfileId(existing)) return existing;
+  const existing = readSelectedListenerProfileId();
+  if (existing) return existing;
   const id = createProfileId();
   const legacyIdentity = window.localStorage.getItem(LISTENER_KEY);
   window.localStorage.setItem(LISTENER_ID_KEY, id);
@@ -96,9 +108,9 @@ export const removeListenerProfileLocal = (profileId: string) => {
   replaceListenerProfiles(readListenerProfiles().filter((profile) => profile.id !== profileId));
   window.localStorage.removeItem(`${LISTENER_KEY}:${profileId}`);
   window.localStorage.removeItem(`luma-profile:${profileId}`);
+  if (hasActiveListenerSession(profileId)) window.sessionStorage.removeItem(LISTENER_SESSION_KEY);
   if (window.localStorage.getItem(LISTENER_ID_KEY) === profileId) {
     window.localStorage.removeItem(LISTENER_ID_KEY);
-    window.sessionStorage.removeItem(LISTENER_SESSION_KEY);
     window.localStorage.removeItem(LISTENER_KEY);
     window.localStorage.removeItem("luma-profile");
   }
@@ -132,10 +144,37 @@ export const forkListenerProfileForDevice = (profile: ListenerProfile) => {
   const savedProfileKey = `luma-profile:${profile.id}`;
   const identity = window.localStorage.getItem(identityKey);
   const savedProfile = window.localStorage.getItem(savedProfileKey);
-  if (identity) window.localStorage.setItem(`${LISTENER_KEY}:${nextId}`, identity);
-  if (savedProfile) window.localStorage.setItem(`luma-profile:${nextId}`, savedProfile);
+  if (identity) {
+    try {
+      const parsed = JSON.parse(identity) as Record<string, unknown>;
+      const forkedIdentity = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? JSON.stringify({ ...parsed, email: "", googleEmail: "", googleName: "" })
+        : identity;
+      window.localStorage.setItem(`${LISTENER_KEY}:${nextId}`, forkedIdentity);
+    } catch {
+      window.localStorage.setItem(`${LISTENER_KEY}:${nextId}`, identity);
+    }
+  }
+  if (savedProfile) {
+    try {
+      const parsed = JSON.parse(savedProfile) as Record<string, unknown>;
+      const forkedSavedProfile = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? JSON.stringify({ ...parsed, profileEmail: "", googleEmail: "", googleName: "" })
+        : savedProfile;
+      window.localStorage.setItem(`luma-profile:${nextId}`, forkedSavedProfile);
+    } catch {
+      window.localStorage.setItem(`luma-profile:${nextId}`, savedProfile);
+    }
+  }
 
-  const nextProfile = { ...profile, id: nextId, deviceId: getListenerDeviceId(), syncPending: true };
+  const nextProfile = {
+    ...profile,
+    id: nextId,
+    deviceId: getListenerDeviceId(),
+    syncPending: true,
+    familySynced: false,
+    googleLinked: false,
+  };
   replaceListenerProfiles([...readListenerProfiles().filter((item) => item.id !== profile.id), nextProfile]);
   window.localStorage.removeItem(identityKey);
   window.localStorage.removeItem(savedProfileKey);
@@ -151,6 +190,15 @@ export const activateListenerProfile = (id: string) => {
   const url = new URL(window.location.href);
   url.searchParams.delete("listener");
   window.location.assign(url.toString());
+};
+
+export const clearActiveListenerSession = () => {
+  if (typeof window === "undefined") return;
+  const session = window.sessionStorage.getItem(LISTENER_SESSION_KEY);
+  if (!session || window.localStorage.getItem(LISTENER_ID_KEY) === session) {
+    window.localStorage.removeItem(LISTENER_ID_KEY);
+  }
+  window.sessionStorage.removeItem(LISTENER_SESSION_KEY);
 };
 
 export type ListenerIdentity = {

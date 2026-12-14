@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, BookmarkPlus, ChevronLeft, Disc3, Download, GripVertical, Heart, ListMusic, Maximize2, Mic2, Minimize2, MoreHorizontal, Pause, Play, Plus, Share2, Shuffle, SkipBack, SkipForward, X } from "lucide-react";
+import { ArrowDown, ArrowUp, BookmarkPlus, ChevronLeft, Disc3, Download, GripVertical, Heart, ListMusic, Maximize2, Mic2, Minimize2, MoreHorizontal, Pause, Play, Plus, Share2, SkipBack, SkipForward, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { createLyricTiming, PlaybackTimeline, usePlaybackPosition, type PlaybackClock } from "@/components/luma/playback-clock";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -21,6 +21,7 @@ type NowPlayingViewProps = {
   duration: number;
   visualizerMode: VisualizerMode;
   visualizerGain: VisualizerGain;
+  isFounder: boolean;
   volume: number;
   bands: number[];
   bandProfiles: FrequencyBandProfile[];
@@ -31,11 +32,24 @@ type NowPlayingViewProps = {
   lyricsFocus: boolean;
   sequence: Track[];
   queueTrackIds: string[];
+  pendingHistory: ReadonlyMap<string, number>;
+  manualQueueVideoIds: string[];
+  queueMode: "collection" | "discovery" | "manual";
+  networkOnline: boolean;
+  canStepForward: boolean;
+  nextTrackLoading: boolean;
+  onQueueSuggestions: (tracks: Track[]) => void;
   sequenceLoading: boolean;
+  sequenceError: boolean;
+  sequenceServiceReady: boolean;
+  onRetrySuggestions: () => void;
   albums: (SearchEntity & { videoId?: string; trackCount?: number })[];
   playlists: Playlist[];
   darkMode: boolean;
   loadingTrack: boolean;
+  recoveringTrack: boolean;
+  playbackError: string;
+  onRetryPlayback: () => void;
   returnLabel: string;
   onBack: () => void;
   onSetVisualizerMode: (mode: VisualizerMode) => void;
@@ -70,9 +84,9 @@ type NowPlayingViewProps = {
 };
 
 export function NowPlayingView({
-  track, isPlaying, isLiked, clock, duration, visualizerMode, visualizerGain, volume, bands, bandProfiles,
+  track, isPlaying, isLiked, clock, duration, visualizerMode, visualizerGain, isFounder, volume, bands, bandProfiles,
   lyrics, lyricsLoading, lyricsLanguage, lyricsFollowEnabled, lyricsFocus,
-  sequence, queueTrackIds, sequenceLoading, albums, playlists, darkMode, loadingTrack, returnLabel,
+  sequence, queueTrackIds, pendingHistory, manualQueueVideoIds, queueMode, networkOnline, canStepForward, nextTrackLoading, onQueueSuggestions, sequenceLoading, sequenceError, sequenceServiceReady, onRetrySuggestions, albums, playlists, darkMode, loadingTrack, recoveringTrack, playbackError, onRetryPlayback, returnLabel,
   onBack, onSetVisualizerMode, onOpenFullscreenVisualizer, onOpenArtist, onTogglePlay,
   onStepTrack, onToggleLike, onShareTrack, onOpenQueue, onOpenLyrics, onSetLyricsFollow,
   onPlayTrack, onPlaySimilarTrack, onLoadMoreSimilarTracks, onAddToQueue, onPlayNext, onMoveQueueItem, onReorderQueue, onRemoveQueueItem, onToggleDownload, downloadedIds, downloadingTrackIds, onAddToPlaylist, onSaveForLater, onCreatePlaylist,
@@ -86,6 +100,13 @@ export function NowPlayingView({
   const [similarLoading, setSimilarLoading] = useState(false);
   const [similarHasMore, setSimilarHasMore] = useState(true);
   const [visibleAlbumCount, setVisibleAlbumCount] = useState(12);
+  const canPause = isPlaying || loadingTrack || recoveringTrack;
+  const queuedSequenceCount = sequence.filter((item) => queueTrackIds.includes(item.videoId) || pendingHistory.has(item.videoId)).length;
+  const autoplaySuggestionCount = Math.max(0, sequence.length - queuedSequenceCount);
+  const suggestionsToQueue = uniqueRecordingTracks(
+    [...sequence.filter((item) => !queueTrackIds.includes(item.videoId) && !pendingHistory.has(item.videoId)), ...similarTracks],
+    [track, ...sequence.filter((item) => queueTrackIds.includes(item.videoId) || pendingHistory.has(item.videoId))],
+  );
   const [draggedQueueTrackId, setDraggedQueueTrackId] = useState<string | null>(null);
   const [sequenceDropTarget, setSequenceDropTarget] = useState<{ videoId: string; position: "before" | "after" } | null>(null);
   const [reorderedTrackId, setReorderedTrackId] = useState<string | null>(null);
@@ -107,7 +128,7 @@ export function NowPlayingView({
   const completeSequenceDrop = (sourceId: string, targetId: string, after: boolean) => {
     const source = sequence.find((item) => item.videoId === sourceId);
     const target = sequence.find((item) => item.videoId === targetId);
-    if (source && target && source.videoId !== target.videoId) {
+    if (source && target && queueTrackIds.includes(targetId) && source.videoId !== target.videoId) {
       onReorderQueue(source, target, after);
       setReorderedTrackId(source.videoId);
       if (reorderFeedbackTimer.current) clearTimeout(reorderFeedbackTimer.current);
@@ -123,7 +144,7 @@ export function NowPlayingView({
     if (!sourceId) return;
     const targetElement = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>("[data-queue-track-id]");
     const targetId = targetElement?.dataset.queueTrackId;
-    if (!targetElement || !targetId || targetId === sourceId) {
+    if (!targetElement || !targetId || !queueTrackIds.includes(targetId) || targetId === sourceId) {
       setSequenceDropTarget(null);
       return;
     }
@@ -172,7 +193,7 @@ export function NowPlayingView({
             <ChevronLeft size={17} /> <span>{returnLabel}</span>
           </button>
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
-            <VisualizerModeSelector mode={visualizerMode} onChange={onSetVisualizerMode} compact />
+            <VisualizerModeSelector mode={visualizerMode} onChange={onSetVisualizerMode} compact isFounder={isFounder} />
             <Button type="button" variant="outline" size="sm" onClick={onOpenFullscreenVisualizer} aria-label="Fullscreen visualizer" className="inline-flex shrink-0 items-center gap-2 rounded-lg border-[var(--luma-border)] bg-[var(--luma-canvas)] px-3">
               <Maximize2 size={14} /><span>Fullscreen</span>
             </Button>
@@ -185,7 +206,7 @@ export function NowPlayingView({
             <div className="now-playing-cover">
               <CoverArt cover={track.cover} videoId={track.videoId} alt={`${track.title} by ${track.artist}`} width={520} height={520} priority className="now-playing-cover-image h-full w-full object-cover" />
             </div>
-            {loadingTrack && <div className="now-playing-loading" role="status"><span className="media-loading-mark" aria-hidden="true"><i /><i /><i /></span><span>Preparing audio…</span></div>}
+            {loadingTrack && <div className="now-playing-loading" role="status"><span className="media-loading-mark" aria-hidden="true"><i /><i /><i /></span><span>{recoveringTrack ? "Recovering audio…" : "Preparing audio…"}</span></div>}
           </div>
 
           <div className="now-playing-details min-w-0 space-y-5">
@@ -205,9 +226,9 @@ export function NowPlayingView({
               <HapticButton feedback="heart" className={`now-playing-control${isLiked ? " is-liked" : ""}`} onClick={onToggleLike} aria-label={isLiked ? "Unlike track" : "Like track"} aria-pressed={isLiked}><Heart size={18} fill={isLiked ? "currentColor" : "none"} /></HapticButton>
               <button type="button" className="now-playing-control" onClick={() => onShareTrack(track)} aria-label="Share track"><Share2 size={17} /></button>
               <button type="button" className="now-playing-control" onClick={() => onStepTrack(-1)} aria-label="Previous track"><SkipBack size={19} fill="currentColor" /></button>
-              <HapticButton feedback="play" className={`now-playing-play${isPlaying ? " is-playing" : ""}`} onClick={onTogglePlay} aria-label={isPlaying ? "Pause" : "Play"} aria-pressed={isPlaying}>{isPlaying ? <Pause size={23} fill="currentColor" /> : <Play size={23} fill="currentColor" />}</HapticButton>
-              <button type="button" className="now-playing-control" onClick={() => onStepTrack(1)} aria-label="Next track"><SkipForward size={19} fill="currentColor" /></button>
-              <button type="button" className="now-playing-control" onClick={onOpenQueue} aria-label={`Open queue, ${sequence.length} up next`}><ListMusic size={18} /></button>
+              <HapticButton feedback="play" className={`now-playing-play${canPause ? " is-playing" : ""}`} onClick={onTogglePlay} aria-label={canPause ? "Pause" : playbackError ? "Retry audio" : "Play"} aria-pressed={canPause}>{canPause ? <Pause size={23} fill="currentColor" /> : <Play size={23} fill="currentColor" />}</HapticButton>
+              <button type="button" className="now-playing-control disabled:cursor-not-allowed disabled:opacity-40" onClick={() => onStepTrack(1)} aria-label={canStepForward ? "Next track" : nextTrackLoading ? "Finding songs" : "Next track unavailable"} title={canStepForward ? "Next track" : nextTrackLoading ? "Finding songs…" : "No songs coming up"} disabled={!canStepForward}><SkipForward size={19} fill="currentColor" /></button>
+              <button type="button" className="now-playing-control" onClick={onOpenQueue} aria-label={`Open queue: ${queuedSequenceCount} up next, ${autoplaySuggestionCount} autoplay suggestions`}><ListMusic size={18} /></button>
               <PlaylistPicker track={track} playlists={playlists} darkMode={darkMode} onAdd={onAddToPlaylist} onSaveForLater={onSaveForLater} onCreate={onCreatePlaylist} triggerLabel="Save this song">
                 <button type="button" className="now-playing-add-playlist" aria-label="Add to playlist"><Disc3 size={15} /><span>Add to playlist</span></button>
               </PlaylistPicker>
@@ -220,7 +241,13 @@ export function NowPlayingView({
             {(visualizerMode === "spectrum" || visualizerMode === "horizon") && <div className={`now-playing-spectrum mode-${visualizerMode}${visualizerMode === "horizon" ? " h-20 w-full flex-col justify-center gap-1 rounded-xl border border-[var(--luma-border)] bg-[var(--luma-canvas)] px-3 py-2 sm:h-24" : ""}`} aria-label={visualizerMode + " audio visualizer"}>
               <MiniSpectrum bands={bands} bandProfiles={bandProfiles} mode={visualizerMode} barCount={32} playing={isPlaying} mirrored={visualizerMode === "horizon"} fullWidth gain={visualizerGain} />
             </div>}
-            {loadingTrack && <p className="text-center text-xs text-[var(--luma-muted)] sm:text-left">Connecting to the audio source</p>}
+            {playbackError && <div className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--luma-border)] px-3 py-2 text-sm">
+              <span role="status" className="text-[var(--luma-muted)]">{playbackError}</span>
+              <div className="flex flex-wrap gap-1">
+                <button type="button" className="browse-player-link" onClick={onRetryPlayback}>Retry audio</button>
+                <button type="button" className="browse-player-link" onClick={() => onStepTrack(1)} disabled={!canStepForward}>Next song</button>
+              </div>
+            </div>}
           </div>
         </div>
       </section>
@@ -229,7 +256,7 @@ export function NowPlayingView({
         <LyricsPanel clock={clock} trackId={track.videoId} lyrics={lyrics} loading={lyricsLoading} language={lyricsLanguage} follow={lyricsFollowEnabled} focus={lyricsFocus} playing={isPlaying} onSetFollow={onSetLyricsFollow} onFocus={onOpenLyrics} onSeek={onSeek} />
 
           <section className="now-playing-sequence rounded-2xl bg-[var(--luma-surface)]" aria-label="Listening sequence">
-            <header className="now-playing-panel-header"><div><p className="now-playing-eyebrow">Up next</p><h2 className="font-display text-xl font-bold">Listening sequence</h2></div><span className="now-playing-count">{sequence.length}</span></header>
+            <header className="now-playing-panel-header"><div><p className="now-playing-eyebrow">Up next</p><h2 className="font-display text-xl font-bold">Listening sequence</h2><p className="mt-1 text-xs text-[var(--luma-muted)]">{queuedSequenceCount} in queue · {autoplaySuggestionCount} autoplay suggestions</p></div><span className="now-playing-count" aria-label={`${sequence.length} total tracks`} title={`${sequence.length} total upcoming tracks`}>{sequence.length}</span></header>
             <div ref={sequenceScroller} className="now-playing-track-list" onScroll={handleSequenceScroll}>
               <article className="now-playing-sequence-row now-playing-sequence-current-row">
                 <HapticButton feedback="play" className="now-playing-sequence-track now-playing-sequence-current-track" onClick={onTogglePlay} aria-label={`${isPlaying ? "Pause" : "Play"} ${track.title}`}>
@@ -240,22 +267,26 @@ export function NowPlayingView({
                 </HapticButton>
               </article>
               {sequence.map((nextTrack, index) => {
-                const queueIndex = queueTrackIds.indexOf(nextTrack.videoId);
+                const fromHistory = pendingHistory.has(nextTrack.videoId);
+                const queueIndex = fromHistory ? -1 : queueTrackIds.indexOf(nextTrack.videoId);
+                const needsNetwork = !networkOnline && !nextTrack.localUrl && !downloadedIds.has(nextTrack.videoId);
+                const sourceLabel = fromHistory ? "From playback history" : queueIndex < 0 ? "Autoplay" : manualQueueVideoIds.includes(nextTrack.videoId) ? "Added to queue" : "From collection";
                 const dropPosition = sequenceDropTarget?.videoId === nextTrack.videoId ? sequenceDropTarget.position : null;
-                return <article key={`${nextTrack.videoId}-${index}`} data-queue-track-id={nextTrack.videoId} className={`now-playing-sequence-row${draggedQueueTrackId === nextTrack.videoId ? " is-dragging" : ""}${dropPosition ? ` is-drop-${dropPosition}` : ""}${reorderedTrackId === nextTrack.videoId ? " is-reordered" : ""}`} onDragOver={(event) => {
-                  if (!draggedQueueTrackId || draggedQueueTrackId === nextTrack.videoId) return;
+                return <article key={nextTrack.videoId} data-queue-track-id={fromHistory ? undefined : nextTrack.videoId} className={`now-playing-sequence-row${draggedQueueTrackId === nextTrack.videoId ? " is-dragging" : ""}${dropPosition ? ` is-drop-${dropPosition}` : ""}${reorderedTrackId === nextTrack.videoId ? " is-reordered" : ""}`} onDragOver={(event) => {
+                  if (queueIndex < 0 || !draggedQueueTrackId || draggedQueueTrackId === nextTrack.videoId) return;
                   event.preventDefault();
                   event.dataTransfer.dropEffect = "move";
                   const bounds = event.currentTarget.getBoundingClientRect();
                   const position = event.clientY >= bounds.top + bounds.height / 2 ? "after" : "before";
                   setSequenceDropTarget((currentTarget) => currentTarget?.videoId === nextTrack.videoId && currentTarget.position === position ? currentTarget : { videoId: nextTrack.videoId, position });
                 }} onDrop={(event) => {
+                  if (queueIndex < 0) return;
                   event.preventDefault();
                   const sourceId = event.dataTransfer.getData("text/plain");
                   const bounds = event.currentTarget.getBoundingClientRect();
                   completeSequenceDrop(sourceId || draggedQueueTrackId || "", nextTrack.videoId, event.clientY >= bounds.top + bounds.height / 2);
                 }}>
-                  <button type="button" className="now-playing-sequence-drag" draggable onPointerDown={(event) => {
+                  {fromHistory ? <span aria-hidden="true" /> : <button type="button" className="now-playing-sequence-drag" draggable onPointerDown={(event) => {
                     if (event.pointerType === "mouse") return;
                     pointerQueueDragId.current = nextTrack.videoId;
                     setDraggedQueueTrackId(nextTrack.videoId);
@@ -284,20 +315,22 @@ export function NowPlayingView({
                     event.dataTransfer.effectAllowed = "move";
                     event.dataTransfer.setData("text/plain", nextTrack.videoId);
                     setDraggedQueueTrackId(nextTrack.videoId);
-                  }} onDragEnd={() => { setDraggedQueueTrackId(null); setSequenceDropTarget(null); }} aria-label={`Drag ${nextTrack.title} to reorder`} title={queueIndex >= 0 ? "Drag to reorder" : "Drag to add to queue and reorder"}><GripVertical size={15} /></button>
-                  <HapticButton feedback="play" className="now-playing-sequence-track" onClick={() => onPlayTrack(nextTrack)} aria-label={`Play ${nextTrack.title}`}><span className="now-playing-track-index">{String(index + 1).padStart(2, "0")}</span><span className="now-playing-track-art"><TrackArtwork cover={nextTrack.cover} videoId={nextTrack.videoId} alt="" width={48} height={48} /></span><span className="now-playing-track-copy"><strong>{nextTrack.title}</strong><em>{nextTrack.artist}</em></span><Play size={15} fill="currentColor" /></HapticButton>
-                  <SequenceTrackActions track={nextTrack} queueIndex={queueIndex} queueCount={queueTrackIds.length} downloaded={downloadedIds.has(nextTrack.videoId)} downloading={downloadingTrackIds.has(nextTrack.videoId)} onPlayNext={onPlayNext} onPlayLater={onAddToQueue} onSaveForLater={onSaveForLater} onMoveQueueItem={onMoveQueueItem} onRemoveQueueItem={onRemoveQueueItem} onToggleDownload={onToggleDownload} />
+                  }} onDragEnd={() => { setDraggedQueueTrackId(null); setSequenceDropTarget(null); }} aria-label={`Drag ${nextTrack.title} to reorder`} title={queueIndex >= 0 ? "Drag to reorder" : "Drag to add to queue and reorder"}><GripVertical size={15} /></button>}
+                  <HapticButton feedback="play" className="now-playing-sequence-track" onClick={() => onPlayTrack(nextTrack)} aria-label={`Play ${nextTrack.title} · ${needsNetwork ? "Connection required" : sourceLabel}`}><span className="now-playing-track-index">{String(index + 1).padStart(2, "0")}</span><span className="now-playing-track-art"><TrackArtwork cover={nextTrack.cover} videoId={nextTrack.videoId} alt="" width={48} height={48} /></span><span className="now-playing-track-copy"><strong>{nextTrack.title}</strong><em>{nextTrack.artist} · {needsNetwork ? "Connection required" : sourceLabel}</em></span><Play size={15} fill="currentColor" /></HapticButton>
+                  {!fromHistory && <SequenceTrackActions track={nextTrack} queueIndex={queueIndex} queueCount={queueTrackIds.length} downloaded={downloadedIds.has(nextTrack.videoId)} downloading={downloadingTrackIds.has(nextTrack.videoId)} onPlayNext={onPlayNext} onPlayLater={onAddToQueue} onSaveForLater={onSaveForLater} onMoveQueueItem={onMoveQueueItem} onRemoveQueueItem={onRemoveQueueItem} onToggleDownload={onToggleDownload} />}
                 </article>;
               })}
-              {similarTracks.map((suggestion, index) => <div className="now-playing-sequence-row is-similar" key={`similar-${suggestion.videoId}`}>
-                <HapticButton feedback="play" className="now-playing-sequence-track" onClick={() => onPlaySimilarTrack(suggestion)} aria-label={`Play similar song ${suggestion.title}`}><span className="now-playing-track-index">{String(sequence.length + index + 1).padStart(2, "0")}</span><span className="now-playing-track-art"><TrackArtwork cover={suggestion.cover} videoId={suggestion.videoId} alt="" width={48} height={48} /></span><span className="now-playing-track-copy"><strong>{suggestion.title}</strong><em>{suggestion.artist}</em></span><Play size={15} fill="currentColor" /></HapticButton>
+              {similarTracks.length > 0 && <h3 className="now-playing-sequence-empty">More like this</h3>}
+              {similarTracks.map((suggestion) => <div className="now-playing-sequence-row is-similar" key={`similar-${suggestion.videoId}`}>
+                <HapticButton feedback="play" className="now-playing-sequence-track" onClick={() => onPlaySimilarTrack(suggestion)} aria-label={`Play similar song ${suggestion.title}`}><span className="now-playing-track-index" aria-hidden="true">—</span><span className="now-playing-track-art"><TrackArtwork cover={suggestion.cover} videoId={suggestion.videoId} alt="" width={48} height={48} /></span><span className="now-playing-track-copy"><strong>{suggestion.title}</strong><em>{suggestion.artist}</em></span><Play size={15} fill="currentColor" /></HapticButton>
                 <SequenceTrackActions track={suggestion} queueIndex={-1} queueCount={queueTrackIds.length} downloaded={downloadedIds.has(suggestion.videoId)} downloading={downloadingTrackIds.has(suggestion.videoId)} onPlayNext={onPlayNext} onPlayLater={onAddToQueue} onSaveForLater={onSaveForLater} onMoveQueueItem={onMoveQueueItem} onRemoveQueueItem={onRemoveQueueItem} onToggleDownload={onToggleDownload} />
               </div>)}
-              {sequenceLoading && <p className="now-playing-sequence-empty">Refreshing your next tracks…</p>}
-              {!sequenceLoading && sequence.length === 0 && <p className="now-playing-sequence-empty">Play a few songs to build your next sequence.</p>}
-              {similarHasMore && <button type="button" className="now-playing-similar-more" onClick={() => void loadSimilarTracks()} disabled={similarLoading}>{similarLoading ? "Loading more similar tracks…" : "Scroll for more similar tracks"}</button>}
+              {sequenceLoading && queueMode === "discovery" && networkOnline && <p className="now-playing-sequence-empty" role="status">Finding similar songs…</p>}
+              {sequence.length === 0 && !sequenceError && <p className="now-playing-sequence-empty">{queueMode === "manual" ? "Queue cleared. Open the queue to turn autoplay back on." : queueMode === "collection" ? "This is the last upcoming song in your collection." : !networkOnline ? "You’re offline. Add a downloaded song to keep listening." : !sequenceServiceReady ? "Luma’s audio service is unavailable right now." : sequenceLoading ? "" : "No songs are coming up."}</p>}
+              {sequenceError && queueMode === "discovery" && networkOnline && sequenceServiceReady && <div className="now-playing-suggestion-error" role="alert"><span>{sequence.length ? "Couldn’t load more suggestions. Check your connection and try again." : "Couldn’t load suggestions. Check your connection and try again."}</span><button type="button" onClick={onRetrySuggestions} disabled={sequenceLoading}>Try again</button></div>}
+              {similarHasMore && networkOnline && <button type="button" className="now-playing-similar-more" onClick={() => void loadSimilarTracks()} disabled={similarLoading}>{similarLoading ? "Loading more similar tracks…" : "Load more similar tracks"}</button>}
             </div>
-            <div className="now-playing-sequence-actions"><button type="button" onClick={onOpenQueue}><ListMusic size={15} /> Open full queue</button><button type="button" onClick={() => onStepTrack(1)} disabled={!sequence.length}><Shuffle size={14} /> Play next</button><button type="button" onClick={() => sequence.forEach((item) => onAddToQueue(item))} disabled={!sequence.length}><Plus size={14} /> Queue suggestions</button></div>
+            <div className="now-playing-sequence-actions"><button type="button" onClick={onOpenQueue}><ListMusic size={15} /> Open queue</button><button type="button" onClick={() => onStepTrack(1)} disabled={!canStepForward}><SkipForward size={14} /> Next song</button><button type="button" onClick={() => onQueueSuggestions(suggestionsToQueue)} disabled={!suggestionsToQueue.length}><Plus size={14} /> Add suggestions</button></div>
           </section>
 
       </div>
@@ -332,7 +365,7 @@ function SequenceTrackActions({ track, queueIndex, queueCount, downloaded, downl
     </DropdownMenuTrigger>
     <DropdownMenuContent align="end" sideOffset={5} className="now-playing-sequence-menu-content">
       <DropdownMenuItem onSelect={() => onPlayNext(track)}><SkipForward size={15} /> Play next</DropdownMenuItem>
-      <DropdownMenuItem onSelect={() => onPlayLater(track)}><ListMusic size={15} /> Play later</DropdownMenuItem>
+      <DropdownMenuItem disabled={queueIndex >= 0} onSelect={() => onPlayLater(track)}><ListMusic size={15} /> Add to queue</DropdownMenuItem>
       <DropdownMenuItem onSelect={() => { onSaveForLater(track); }}><BookmarkPlus size={15} /> Save to Listen later</DropdownMenuItem>
       <DropdownMenuSeparator />
       <DropdownMenuItem disabled={downloading} onSelect={() => onToggleDownload(track)}><Download size={15} />{downloading ? "Saving offline…" : downloaded ? "Remove download" : "Download"}</DropdownMenuItem>

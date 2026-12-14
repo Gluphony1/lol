@@ -1,8 +1,12 @@
 import json
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 import uuid
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -66,6 +70,25 @@ class GoogleAccountPersistenceTests(unittest.TestCase):
             server.write_listener_profile(profile_id, "Listener", "", "192.0.2.5", self.identity("google-sub-b", "other@example.test"), str(uuid.uuid4()))
         self.assertEqual(error.exception.status, 409)
 
+    def test_google_profile_is_not_visible_to_another_account_on_another_device(self):
+        owner = self.identity()
+        profile_id = str(uuid.uuid4())
+        server.write_listener_profile(profile_id, "Owner listener", "", "192.0.2.5", owner, str(uuid.uuid4()))
+
+        other_account_profiles = server.read_listener_profiles(
+            "198.51.100.9",
+            str(uuid.uuid4()),
+            "google-sub-b",
+        )
+        owner_profiles = server.read_listener_profiles(
+            "198.51.100.9",
+            str(uuid.uuid4()),
+            owner["sub"],
+        )
+
+        self.assertEqual(other_account_profiles, [])
+        self.assertEqual([profile["id"] for profile in owner_profiles], [profile_id])
+
     def test_google_family_keeps_each_profile_library_separate_and_restorable(self):
         identity = self.identity()
         device_id = str(uuid.uuid4())
@@ -111,6 +134,106 @@ class GoogleAccountPersistenceTests(unittest.TestCase):
         self.assertFalse(server.delete_public_playlist(other_id, playlist_id))
         self.assertTrue(server.delete_public_playlist(owner_id, playlist_id))
         self.assertEqual(server.read_public_playlists(), [])
+
+
+class GoogleProfileApiIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.patches = [
+            patch.object(server, "DATABASE_URL", ""),
+            patch.object(server, "PROFILE_PATH", root / "profile.json"),
+            patch.object(server, "LISTENER_PROFILES_PATH", root / "listeners.json"),
+            patch.object(server, "_request_rate", server.RequestRateLimiter(window_seconds=60, max_buckets=4096)),
+        ]
+        for item in self.patches:
+            item.start()
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.LumaHandler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.httpd.server_address
+        self.origin = f"http://{host}:{port}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+        for item in reversed(self.patches):
+            item.stop()
+        self.temp_dir.cleanup()
+
+    def get_profile(self, profile_id: str, device_id: str, session_cookie: str = ""):
+        headers = {"X-Luma-Device-ID": device_id}
+        if session_cookie:
+            headers["Cookie"] = session_cookie
+        request = urllib.request.Request(
+            f"{self.origin}/profile?profile={profile_id}",
+            headers=headers,
+        )
+        with urllib.request.urlopen(request, timeout=3) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+
+    def delete_profile(self, profile_id: str, device_id: str, session_cookie: str = ""):
+        headers = {
+            "Origin": "http://localhost:8787",
+            "X-Luma-Device-ID": device_id,
+        }
+        if session_cookie:
+            headers["Cookie"] = session_cookie
+        request = urllib.request.Request(
+            f"{self.origin}/profiles?id={profile_id}",
+            headers=headers,
+            method="DELETE",
+        )
+        with urllib.request.urlopen(request, timeout=3) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+
+    def test_other_google_account_cannot_read_synced_library(self):
+        owner_sub = "owner-google-sub"
+        profile_id = str(uuid.uuid4())
+        owner_device = str(uuid.uuid4())
+        other_device = str(uuid.uuid4())
+        server.write_listener_profile(
+            profile_id,
+            "Owner listener",
+            "",
+            "192.0.2.5",
+            {"sub": owner_sub, "email": "owner@example.test", "name": "Owner", "picture": ""},
+            owner_device,
+        )
+        server.write_profile({"liked": ["private-track"]}, profile_id)
+        other_session = server.create_google_session("other-google-sub")
+        owner_session = server.create_google_session(owner_sub)
+
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.get_profile(profile_id, other_device, f"{server.GOOGLE_SESSION_COOKIE}={other_session}")
+        self.assertEqual(denied.exception.code, 404)
+
+        status, body = self.get_profile(profile_id, str(uuid.uuid4()), f"{server.GOOGLE_SESSION_COOKIE}={owner_session}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["profile"]["liked"], ["private-track"])
+
+    def test_google_account_owner_can_delete_household_profile_but_other_account_cannot(self):
+        owner_sub = "owner-google-sub"
+        device_id = str(uuid.uuid4())
+        owner_profile_id = str(uuid.uuid4())
+        family_profile_id = str(uuid.uuid4())
+        owner_identity = {"sub": owner_sub, "email": "owner@example.test", "name": "Owner", "picture": ""}
+        server.write_listener_profile(owner_profile_id, "Owner", "", "192.0.2.5", owner_identity, device_id)
+        server.write_listener_profile(family_profile_id, "Family member", "", "192.0.2.5", None, device_id)
+        server.write_listener_profile(family_profile_id, "Family member", "", "192.0.2.5", owner_identity, device_id, join_google_group=True)
+        owner_session = f"{server.GOOGLE_SESSION_COOKIE}={server.create_google_session(owner_sub)}"
+        other_session = f"{server.GOOGLE_SESSION_COOKIE}={server.create_google_session('other-google-sub')}"
+
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.delete_profile(family_profile_id, str(uuid.uuid4()), other_session)
+        self.assertEqual(denied.exception.code, 404)
+
+        status, result = self.delete_profile(family_profile_id, str(uuid.uuid4()), owner_session)
+        self.assertEqual(status, 200)
+        self.assertTrue(result["ok"])
+        restored = server.read_listener_profiles("198.51.100.9", str(uuid.uuid4()), owner_sub)
+        self.assertEqual({profile["id"] for profile in restored}, {owner_profile_id})
 
 
 if __name__ == "__main__":

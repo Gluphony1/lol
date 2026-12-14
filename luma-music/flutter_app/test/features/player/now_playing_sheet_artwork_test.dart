@@ -49,7 +49,16 @@ void main() {
     await tester.pumpWidget(_playerApp(catalogTrack));
     await tester.pump();
 
-    expect(find.byType(ImageFiltered), findsOneWidget);
+    expect(
+      find.byWidgetPredicate(
+        (widget) =>
+            widget is DecoratedBox &&
+            widget.decoration is BoxDecoration &&
+            (widget.decoration as BoxDecoration).gradient is LinearGradient,
+      ),
+      findsOneWidget,
+    );
+    expect(find.byType(TrackCover), findsOneWidget);
   });
 
   testWidgets('offline lyrics explain the limitation without retry action', (

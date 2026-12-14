@@ -143,8 +143,9 @@ export const trackRecordingKey = (track: Pick<Track, "videoId" | "title" | "arti
   const videoId = typeof candidate.videoId === "string" ? candidate.videoId : "";
   if (candidate.localUrl || videoId.startsWith("local-")) return `local:${videoId || candidate.localUrl || "unknown"}`;
   const title = recordingText(candidate.title);
-  const artists = recordingText(candidate.artist)
-    .split(/,|\s+&\s+|\s+feat(?:uring)?\.?\s+|\s+with\s+/i)
+  const artistCredit = typeof candidate.artist === "string" ? candidate.artist : "";
+  const artists = artistCredit
+    .split(/\s*(?:,|&|\bfeat(?:uring)?\.?|\bwith\b)\s*/i)
     .map(recordingText)
     .filter(Boolean)
     .sort();

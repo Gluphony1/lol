@@ -295,6 +295,156 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertEqual(first["artists"][0]["title"], "Shawn Mendes")
         self.assertEqual(first["albums"][0]["title"], "Illuminate")
 
+    def test_empty_search_result_expires_quickly_instead_of_staying_cached(self) -> None:
+        empty_payload = {"tracks": [], "artists": [], "albums": [], "hasMore": {}}
+        clock = [100.0]
+        with patch.object(server, "_search_bundle_uncached", return_value=empty_payload) as search, patch.object(
+            server.time, "time", side_effect=lambda: clock[0]
+        ):
+            server.search_bundle("sky")
+            clock[0] += server.EMPTY_SEARCH_CACHE_SECONDS + 1
+            server.search_bundle("sky")
+
+        self.assertEqual(search.call_count, 2)
+
+    def test_successful_search_result_keeps_the_normal_cache_ttl(self) -> None:
+        result_payload = {"tracks": [track("sky00000001", "Sky", "Example")], "artists": [], "albums": [], "hasMore": {}}
+        clock = [100.0]
+        with patch.object(server, "_search_bundle_uncached", return_value=result_payload) as search, patch.object(
+            server.time, "time", side_effect=lambda: clock[0]
+        ):
+            server.search_bundle("sky")
+            clock[0] += server.EMPTY_SEARCH_CACHE_SECONDS + 1
+            server.search_bundle("sky")
+
+        self.assertEqual(search.call_count, 1)
+
+    def test_typeahead_hides_songs_unrelated_to_non_genre_query(self) -> None:
+        class Catalog:
+            def search(self, query: str, filter: str | None = None, limit: int = 20, **_: object) -> list[dict[str, object]]:
+                return [
+                    track("hrl00000001", "Heartless", "Kanye West"),
+                    track("mck00000001", "Mockingbird", "Eminem"),
+                    track("ppr00000001", "Pop Rap", "BANDO KEV"),
+                    {
+                        "resultType": "album",
+                        "title": "Pop Rap",
+                        "browseId": "MPRE-pop-rap",
+                        "artists": [{"name": "Group ED"}],
+                    },
+                ]
+
+        with patch.object(server, "_ytmusic", Catalog()):
+            payload = server.search_suggestions("Pop rap")
+
+        self.assertEqual([item["title"] for item in payload["tracks"]], ["Pop Rap"])
+        self.assertEqual([item["title"] for item in payload["albums"]], ["Pop Rap"])
+
+    def test_genre_typeahead_uses_song_scope_and_hides_radio_as_artist(self) -> None:
+        class GenreCatalog:
+            def search(self, query: str, filter: str | None = None, limit: int = 20, **_: object) -> list[dict[str, object]]:
+                if filter == "songs":
+                    return [
+                        track("msk00000001", "Mask Off", "Future"),
+                        track("wkp00000001", "Work Hard, Play Hard", "Wiz Khalifa"),
+                    ]
+                return [
+                    {
+                        "resultType": "album",
+                        "title": "Radio • Pop rap",
+                        "browseId": "MPRE-pop-radio",
+                    },
+                    {"resultType": "artist", "title": "Rap Pop", "channelId": "artist-rap-pop"},
+                    track("hrl00000001", "Heartless", "Kanye West"),
+                    track("mck00000001", "Mockingbird", "Eminem"),
+                ]
+
+        with patch.object(server, "_ytmusic", GenreCatalog()):
+            payload = server.search_suggestions("Pop rap")
+
+        self.assertEqual(
+            [item["title"] for item in payload["tracks"]],
+            ["Mask Off", "Work Hard, Play Hard"],
+        )
+        self.assertEqual(payload["artists"], [])
+        self.assertEqual(payload["albums"], [])
+
+    def test_genre_radio_probe_hides_exact_artist_channel_missing_from_mixed_results(self) -> None:
+        class GenreProbeCatalog:
+            def search(self, query: str, filter: str | None = None, limit: int = 20, **_: object) -> list[dict[str, object]]:
+                if filter == "albums":
+                    return [{
+                        "resultType": "album",
+                        "title": "Radio • Pop rap",
+                        "browseId": "MPRE-pop-radio",
+                    }]
+                if filter == "songs":
+                    return [track("msk00000001", "Mask Off", "Future")]
+                return [
+                    {"resultType": "artist", "title": "Pop rap", "channelId": "artist-pop-rap"},
+                    track("hrl00000001", "Heartless", "Kanye West"),
+                ]
+
+        with patch.object(server, "_ytmusic", GenreProbeCatalog()):
+            suggestions = server.search_suggestions("Pop rap")
+            results = server._search_bundle_uncached("Pop rap")
+
+        self.assertEqual(suggestions["artists"], [])
+        self.assertEqual([item["title"] for item in suggestions["tracks"]], ["Mask Off"])
+        self.assertEqual(results["artists"], [])
+        self.assertEqual([item["title"] for item in results["tracks"]], ["Mask Off"])
+
+    def test_mixed_search_drops_exact_artist_not_confirmed_by_artist_index(self) -> None:
+        class GenericCategoryCatalog:
+            def search(self, query: str, filter: str | None = None, limit: int = 20, **_: object) -> list[dict[str, object]]:
+                if filter == "artists":
+                    return []
+                if filter == "albums":
+                    return [{
+                        "resultType": "album",
+                        "title": "Pop Rap",
+                        "browseId": "MPRE-pop-rap",
+                        "artists": [{"name": "Group ED"}],
+                    }]
+                if filter == "songs":
+                    return [track("hrl00000001", "Heartless", "Kanye West")]
+                return [
+                    {"resultType": "artist", "title": "Pop rap", "channelId": "fake-pop-rap-channel"},
+                    track("hrl00000001", "Heartless", "Kanye West"),
+                ]
+
+        with patch.object(server, "_ytmusic", GenericCategoryCatalog()):
+            suggestions = server.search_suggestions("Pop rap")
+            results = server._search_bundle_uncached("Pop rap")
+
+        self.assertEqual(suggestions["artists"], [])
+        self.assertEqual(results["artists"], [])
+
+    def test_category_search_excludes_generated_genre_radio_from_artist_and_album_results(self) -> None:
+        class GenreCategoryCatalog:
+            def search(self, query: str, filter: str | None = None, limit: int = 20, **_: object) -> list[dict[str, object]]:
+                if filter == "artists":
+                    return [{"resultType": "artist", "title": "Pop rap", "channelId": "artist-pop-rap"}]
+                if filter == "albums":
+                    return [
+                        {"resultType": "album", "title": "Radio — Pop rap", "browseId": "MPRE-pop-radio"},
+                        {
+                            "resultType": "album",
+                            "title": "Pop Rap",
+                            "browseId": "MPRE-pop-rap",
+                            "artists": [{"name": "Group ED"}],
+                        },
+                    ]
+                return [{"resultType": "album", "title": "Radio • Pop rap", "browseId": "MPRE-pop-radio"}]
+
+        with patch.object(server, "_ytmusic", GenreCategoryCatalog()):
+            artists = server.search_entity_scope("Pop rap", "artists")
+            albums = server.search_entity_scope("Pop rap", "albums")
+
+        self.assertEqual(artists["artists"], [])
+        self.assertEqual([item["title"] for item in albums["albums"]], ["Pop Rap"])
+        self.assertFalse(any(item["title"].casefold().startswith("radio") for item in albums["albums"]))
+
     def test_artist_typeahead_uses_the_site_solo_collaboration_remix_order(self) -> None:
         catalog = FakeSkrillexCatalog()
         with patch.object(server, "_ytmusic", catalog):
@@ -442,6 +592,23 @@ class SearchOptimizationTests(unittest.TestCase):
         }
 
         self.assertIsNone(server.music_catalog_track(user_video))
+
+    def test_catalog_track_rejects_generic_youtube_music_video_without_artist_credit(self) -> None:
+        editorial_video = {
+            "resultType": "song",
+            "videoId": "vid00000001",
+            "title": "Keyonte George Stuns Lakers and Utah Jazz Trade Candidates",
+            "channel": "YouTube Music",
+            "artists": [],
+            "duration_seconds": 0,
+        }
+        credited_track = {
+            **track("vid00000002", "Jazz in Motion", "Utah Jazz"),
+            "channel": "YouTube Music",
+        }
+
+        self.assertIsNone(server.music_catalog_track(editorial_video))
+        self.assertEqual(server.music_catalog_track(credited_track)["artist"], "Utah Jazz")
 
     def test_catalog_track_rejects_editorial_videos_misclassified_as_songs(self) -> None:
         editorial_titles = [
@@ -608,6 +775,65 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertIsNotNone(result)
         assert result is not None
         self.assertEqual(result["lines"][0]["text"], "Album release")
+
+    def test_into_you_uses_exact_artist_and_album_lyrics_instead_of_a_legacy_override(self) -> None:
+        expected = {
+            "lines": [{"start": 27.62, "duration": 0, "text": "Exact catalog match"}],
+            "language": "",
+            "source": "lrclib",
+        }
+        server._lyrics_cache.clear()
+        self.addCleanup(server._lyrics_cache.clear)
+
+        with (
+            patch.object(server, "fetch_ytmusic_lyrics", return_value=None),
+            patch.object(server, "fetch_lrclib_lyrics", return_value=expected) as lookup,
+        ):
+            result = server.fetch_lyrics(
+                "_tUOs5PAGqs",
+                "Into You",
+                "Altare.alt, Eclipse",
+                249,
+                "Into You",
+            )
+
+        self.assertEqual(result, expected)
+        lookup.assert_called_once_with("Into You", "Altare.alt, Eclipse", 249, "Into You")
+
+    def test_exact_youtube_music_lyrics_are_preferred_and_timestamps_are_seconds(self) -> None:
+        class ExactLyricsCatalog:
+            def get_watch_playlist(self, *, videoId: str, limit: int) -> dict[str, object]:
+                self.video_id = videoId
+                self.limit = limit
+                return {"tracks": [{"videoId": videoId}], "lyrics": "MPLYt_exact"}
+
+            def get_lyrics(self, browseId: str, *, timestamps: bool) -> dict[str, object]:
+                self.browse_id = browseId
+                self.timestamps = timestamps
+                return {
+                    "language": "en",
+                    "lyrics": [
+                        {"text": "First line", "start_time": 1200, "end_time": 2450},
+                        {"text": "Second line", "start_time": 2450, "end_time": 4100},
+                    ],
+                }
+
+        server._lyrics_cache.clear()
+        self.addCleanup(server._lyrics_cache.clear)
+        catalog = ExactLyricsCatalog()
+
+        with (
+            patch.object(server, "_ytmusic", catalog),
+            patch.object(server, "fetch_lrclib_lyrics") as lrclib,
+        ):
+            result = server.fetch_lyrics("into0000001", "Into You", "Altare.alt, Eclipse", 249, "Into You")
+
+        self.assertEqual(result["source"], "youtube-music")
+        self.assertEqual(result["language"], "en")
+        self.assertEqual(result["lines"][0], {"start": 1.2, "duration": 1.25, "text": "First line"})
+        self.assertEqual(result["lines"][1]["start"], 2.45)
+        self.assertTrue(catalog.timestamps)
+        lrclib.assert_not_called()
 
     def test_album_omits_music_video_when_no_safe_audio_match_exists(self) -> None:
         unrelated_track = {

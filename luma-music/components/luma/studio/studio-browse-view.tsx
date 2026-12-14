@@ -1,35 +1,20 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
 import {
   AudioLines,
-  ChevronLeft,
   ChevronRight,
   Clock3,
   Compass,
   Disc3,
-  Heart,
-  Maximize2,
-  Mic2,
   Pause,
   Play,
-  Radio,
-  RefreshCw,
-  Shuffle,
-  SkipForward,
+  MoreHorizontal,
   SlidersHorizontal,
   UsersRound,
   X,
 } from "lucide-react";
-import { motion } from "motion/react";
 import { HapticButton } from "@/components/luma/haptic-button";
-import {
-  MiniSpectrum,
-  RadialVisualizerBars,
-  VisualizerModeSelector,
-  type VisualizerGain,
-  type VisualizerMode,
-} from "@/components/luma/frequency-visualizer";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import {
   formatPlaybackTime,
   usePlaybackPosition,
@@ -37,7 +22,6 @@ import {
 } from "@/components/luma/playback-clock";
 import { TrackArtwork } from "@/components/luma/track-artwork";
 import type { MoodCategory, Track } from "@/features/music/domain/models";
-import type { FrequencyBandProfile } from "@/features/music/lib/visualizer";
 import type { AppView } from "@/features/music/lib/app-route";
 
 export interface StudioDashboardMix {
@@ -66,22 +50,17 @@ export interface StudioPopularArtist {
 }
 
 export interface StudioBrowseViewProps {
-  viewerName: string;
   current: Track;
   playing: boolean;
-  isCurrentLiked: boolean;
+  hasPlayedCurrent: boolean;
+  networkOnline: boolean;
+  serviceReady: boolean;
+  maintenanceMode: boolean;
   playbackClock: PlaybackClock;
   timelineDuration: number;
-  volume: number;
-  visualizerMode: VisualizerMode;
-  visualizerGain: VisualizerGain;
-  visualizerBands: number[];
-  visualizerProfiles: FrequencyBandProfile[];
-  likedCount: number;
-  recentCount: number;
-  topArtist: string;
   unreadCommunityCount: number;
   recommendationsLoading: boolean;
+  recommendationsError: string;
   moreRecommendationsLoading: boolean;
   canLoadMoreSuggestions: boolean;
   suggestedTracks: Track[];
@@ -99,12 +78,8 @@ export interface StudioBrowseViewProps {
   popularArtists: StudioPopularArtist[];
   targetBpm: number;
   liveMixTracks: Track[];
-  onSetVisualizerMode: (mode: VisualizerMode) => void;
   onTogglePlayback: () => void;
-  onToggleLike: (track: Track) => void;
-  onStepTrack: (delta: number) => void;
-  onOpenLyrics: () => void;
-  onOpenVisualizer: () => void;
+  onOpenNowPlaying: () => void;
   onPreviewPosition: (pos: number) => void;
   onSeekPosition: (pos: number) => void;
   onRefreshFeed: () => void;
@@ -116,18 +91,12 @@ export interface StudioBrowseViewProps {
   onCloseMix: () => void;
   onPlayMix: (mix: StudioDashboardMix, index?: number) => void;
   onSelectMoodCategory: (category: MoodCategory) => void;
-  onStartRadio: (seed: Track) => void;
+  onPlayMoodMix: () => void;
   onOpenAlbumById: (albumId: string) => void;
   onOpenArtist: (artistName: string) => void;
   onTargetBpmChange: (bpm: number) => void;
 }
 
-function getGreeting(): string {
-  const hour = new Date().getHours();
-  if (hour < 12) return "Good morning";
-  if (hour < 18) return "Good afternoon";
-  return "Good evening";
-}
 
 function HeroScrubber({
   clock,
@@ -178,22 +147,17 @@ function HeroScrubber({
 }
 
 export function StudioBrowseView({
-  viewerName,
   current,
   playing,
-  isCurrentLiked,
+  hasPlayedCurrent,
+  networkOnline,
+  serviceReady,
+  maintenanceMode,
   playbackClock,
   timelineDuration,
-  volume,
-  visualizerMode,
-  visualizerGain,
-  visualizerBands,
-  visualizerProfiles,
-  likedCount,
-  recentCount,
-  topArtist,
   unreadCommunityCount,
   recommendationsLoading,
+  recommendationsError,
   moreRecommendationsLoading,
   canLoadMoreSuggestions,
   suggestedTracks,
@@ -211,12 +175,8 @@ export function StudioBrowseView({
   popularArtists,
   targetBpm,
   liveMixTracks,
-  onSetVisualizerMode,
   onTogglePlayback,
-  onToggleLike,
-  onStepTrack,
-  onOpenLyrics,
-  onOpenVisualizer,
+  onOpenNowPlaying,
   onPreviewPosition,
   onSeekPosition,
   onRefreshFeed,
@@ -228,285 +188,246 @@ export function StudioBrowseView({
   onCloseMix,
   onPlayMix,
   onSelectMoodCategory,
-  onStartRadio,
+  onPlayMoodMix,
   onOpenAlbumById,
   onOpenArtist,
   onTargetBpmChange,
 }: StudioBrowseViewProps) {
-  const moodRailRef = useRef<HTMLDivElement | null>(null);
-  const [greeting, setGreeting] = useState("Welcome");
-  useEffect(() => {
-    setGreeting(getGreeting());
-  }, []);
   const selectedMix = dashboardMixes.find((mix) => mix.id === activeMixId) || null;
-
-  const scrollMoods = (dir: -1 | 1) => {
-    moodRailRef.current?.scrollBy({ left: dir * 260, behavior: "smooth" });
-  };
+  const canRefresh = networkOnline && !maintenanceMode && !recommendationsLoading;
+  const moodGroups = new Map<string, MoodCategory[]>();
+  for (const category of moodCategories) {
+    const group = category.group || "Moods & genres";
+    const items = moodGroups.get(group) ?? [];
+    items.push(category);
+    moodGroups.set(group, items);
+  }
 
   return (
     <div className="space-y-9 pb-6">
-      {/* 1. Studio Greeting + Quick Command Strip */}
-      <section aria-label="Featured playback" className="space-y-4">
-        <header className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--luma-muted)]">
-              LUMA AUDIO CONSOLE
-            </p>
-            <h1 className="mt-0.5 font-display text-2xl sm:text-3xl font-bold tracking-tight text-[var(--luma-ink)]">
-              {greeting}, {viewerName || "Listener"}
-            </h1>
-          </div>
-
-          <div className="grid grid-cols-2 sm:flex sm:items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onNavigate("Albums")}
-              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-3 text-xs font-medium text-[var(--luma-ink)] transition-colors hover:bg-[var(--luma-surface-hover)]"
-            >
-              <Disc3 size={13} className="shrink-0 text-[var(--luma-muted)]" />
-              <span>New releases</span>
-            </button>
-            <button
-              type="button"
-              onClick={onRefreshFeed}
-              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-3 text-xs font-medium text-[var(--luma-ink)] transition-colors hover:bg-[var(--luma-surface-hover)]"
-            >
-              <RefreshCw size={13} className="shrink-0 text-[var(--luma-muted)]" />
-              <span>Refresh mix</span>
-            </button>
-            <button
-              type="button"
-              onClick={onPlayShuffle}
-              className="col-span-2 sm:col-span-1 inline-flex h-9 items-center justify-center gap-1.5 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-3.5 text-xs font-semibold text-[var(--luma-ink)] transition-colors hover:bg-[var(--luma-surface-hover)]"
-            >
-              <Shuffle size={13} className="shrink-0 text-[var(--luma-muted)]" />
-              <span>Shuffle play</span>
-            </button>
-          </div>
+      <section aria-labelledby="browse-heading" className="browse-opening">
+        <header className="browse-opening-heading">
+          <h1 id="browse-heading" className="browse-opening-title">Browse</h1>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button type="button" className="browse-opening-more" aria-label="Browse options">
+                <MoreHorizontal size={20} aria-hidden="true" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="rounded-md shadow-none">
+              <DropdownMenuItem onSelect={() => onNavigate("Albums")}>New releases</DropdownMenuItem>
+              <DropdownMenuItem onSelect={onRefreshFeed} disabled={!canRefresh}>Refresh recommendations</DropdownMenuItem>
+              <DropdownMenuItem onSelect={onPlayShuffle}>Shuffle play</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         </header>
+        <section className="browse-opening-player" aria-labelledby="browse-current-title">
+          <button type="button" onClick={onOpenNowPlaying} aria-label={`Open player for ${current.title}`} className="browse-opening-art">
+            <TrackArtwork key={current.videoId} cover={current.cover} videoId={current.videoId} alt="" width={240} height={240} priority className="h-full w-full object-cover" />
+          </button>
+          <div className="browse-opening-copy">
+            <div className="browse-opening-meta">
+              <p className="text-xs text-[var(--luma-muted)]">{playing ? "Now playing" : hasPlayedCurrent ? "Continue listening" : "Featured song"}</p>
+              <h2 id="browse-current-title" className="browse-opening-track">{current.title}</h2>
+              <button type="button" onClick={() => onOpenArtist(current.artist)} className="mt-1 max-w-full break-words text-start text-sm text-[var(--luma-muted)] hover:underline">
+                {current.artist}
+              </button>
+            </div>
+            <div className="browse-opening-controls">
+              <HapticButton feedback="play" onClick={onTogglePlayback} className="browse-play-button">
+                {playing ? <Pause size={15} fill="currentColor" aria-hidden="true" /> : <Play size={15} fill="currentColor" aria-hidden="true" />}
+                {playing ? "Pause" : "Play"}
+              </HapticButton>
+              <button type="button" onClick={onOpenNowPlaying} className="browse-player-link">Open player</button>
+            </div>
+            <div className="browse-opening-timeline">
+              <HeroScrubber clock={playbackClock} duration={timelineDuration} onPreview={onPreviewPosition} onSeek={onSeekPosition} />
+            </div>
+          </div>
+        </section>
+      </section>
 
-        {/* Continue Listening Console Card (flat architectural surface, 1px border, <=8px radius) */}
-        <div className="rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] p-4 sm:p-6">
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_220px] lg:items-center">
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:gap-5">
-              {/* Cover Stage */}
-              <div className="flex items-center gap-4 sm:block">
-                <button
-                  type="button"
-                  onClick={onOpenLyrics}
-                  aria-label={`Open ${current.title}`}
-                  className="relative h-20 w-20 sm:h-32 sm:w-32 shrink-0 overflow-hidden rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-canvas)]"
+      {(!networkOnline || maintenanceMode) && (
+        <div className="browse-status" role="status">
+          <p>{networkOnline ? "Luma is being updated. Your downloads and local files are available." : "You’re offline. Choose a downloaded song or a local file."}</p>
+          <button type="button" className="browse-player-link" onClick={() => onNavigate("Downloads")}>Open Downloads</button>
+        </div>
+      )}
+
+      {/* Suggested songs */}
+      <section aria-label="Suggested songs" className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display text-lg font-bold tracking-tight text-[var(--luma-ink)] sm:text-xl">Suggested songs</h2>
+          <button
+            type="button"
+            onClick={() => onNavigate("Songs")}
+            className="browse-player-link"
+          >
+            Browse songs <ChevronRight size={14} aria-hidden="true" />
+          </button>
+        </div>
+
+        {networkOnline && !maintenanceMode && (recommendationsLoading || recommendationsError || !serviceReady) && (
+          <div className="browse-status" role="status">
+            <p>{recommendationsLoading ? "Finding songs…" : recommendationsError || "The music service is unavailable."}</p>
+            {!recommendationsLoading && <button type="button" className="browse-player-link" disabled={!canRefresh} onClick={onRefreshFeed}>Try again</button>}
+          </div>
+        )}
+
+        {suggestedTracks.length > 0 ? (
+          <div className="browse-artwork-grid">
+            {suggestedTracks.slice(0, suggestionLimit).map((track) => {
+              const isActive = current.videoId === track.videoId;
+              return (
+                <HapticButton
+                  key={`sug-${track.videoId}`}
+                  feedback="play"
+                  onClick={() => isActive ? onTogglePlayback() : onSelectTrack(track)}
+                  aria-label={`${isActive && playing ? "Pause" : "Play"} ${track.title} by ${track.artist}`}
+                  className="group min-w-0 text-left"
                 >
-                  {visualizerMode === "radial" && (
-                    <RadialVisualizerBars
-                      clock={playbackClock}
-                      track={current}
-                      duration={timelineDuration}
-                      volume={volume}
-                      gain={visualizerGain}
-                      playing={playing}
-                      count={20}
-                      className="luma-orbital-bars"
-                      minHeight={6}
-                      maxHeight={22}
-                    />
-                  )}
-                  <TrackArtwork
-                    key={current.videoId}
-                    cover={current.cover}
-                    videoId={current.videoId}
-                    alt={`${current.title} cover`}
-                    width={240}
-                    height={240}
-                    priority
-                    className="h-full w-full object-cover"
-                  />
-                </button>
-
-                {/* Mobile Title Beside Artwork */}
-                <div className="min-w-0 flex-1 sm:hidden">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--luma-muted)]">
-                    Continue listening
-                  </span>
-                  <h2 className="mt-0.5 font-display text-lg font-bold leading-snug tracking-tight text-[var(--luma-ink)]">
-                    {current.title}
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => onOpenArtist(current.artist)}
-                    className="mt-0.5 text-left text-xs font-medium text-[var(--luma-muted)] hover:text-[var(--luma-ink)] hover:underline"
-                  >
-                    {current.artist}
-                  </button>
-                </div>
-              </div>
-
-              {/* Controls + Timeline */}
-              <div className="min-w-0 flex-1 space-y-3.5">
-                <div className="hidden sm:block">
-                  <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--luma-muted)]">
-                    Continue listening
-                  </span>
-                  <h2 className="mt-0.5 font-display text-2xl font-bold leading-tight tracking-tight text-[var(--luma-ink)]">
-                    {current.title}
-                  </h2>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-[var(--luma-muted)]">
-                    <button
-                      type="button"
-                      onClick={() => onOpenArtist(current.artist)}
-                      className="font-medium text-[var(--luma-ink)] hover:underline"
-                    >
-                      {current.artist}
-                    </button>
-                    {current.album && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>{current.album}</span>
-                      </>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <HapticButton
-                    feedback="play"
-                    onClick={onTogglePlayback}
-                    className="inline-flex h-9 flex-1 sm:flex-initial items-center justify-center gap-2 rounded-[6px] bg-[var(--luma-lime)] px-4 text-xs font-semibold text-[var(--luma-lime-ink)] transition-opacity hover:opacity-95"
-                  >
-                    {playing ? (
-                      <>
-                        <Pause size={14} fill="currentColor" />
-                        <span>Pause</span>
-                      </>
-                    ) : (
-                      <>
-                        <Play size={14} fill="currentColor" />
-                        <span>Play</span>
-                      </>
-                    )}
-                  </HapticButton>
-
-                  <HapticButton
-                    feedback="heart"
-                    aria-label={isCurrentLiked ? "Unlike current song" : "Like current song"}
-                    aria-pressed={isCurrentLiked}
-                    onClick={() => onToggleLike(current)}
-                    className={`flex h-9 w-9 items-center justify-center rounded-[6px] border transition-colors ${
-                      isCurrentLiked
-                        ? "border-[var(--luma-border)] bg-[var(--luma-surface-hover)] text-[var(--luma-pink)]"
-                        : "border-[var(--luma-border)] bg-[var(--luma-canvas)] text-[var(--luma-muted)] hover:text-[var(--luma-ink)]"
+                  <div
+                    className={`relative mb-2 aspect-square overflow-hidden rounded-[8px] border bg-[var(--luma-surface)] ${
+                      isActive
+                        ? "border-[var(--luma-ink)]/40"
+                        : "border-[var(--luma-border)]"
                     }`}
                   >
-                    <Heart size={15} fill={isCurrentLiked ? "currentColor" : "none"} />
-                  </HapticButton>
-
-                  <button
-                    type="button"
-                    aria-label="Play next song"
-                    onClick={() => onStepTrack(1)}
-                    className="flex h-9 w-9 items-center justify-center rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-canvas)] text-[var(--luma-muted)] transition-colors hover:text-[var(--luma-ink)]"
-                  >
-                    <SkipForward size={15} fill="currentColor" />
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-label="Open lyrics"
-                    onClick={onOpenLyrics}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-canvas)] px-3 text-xs font-medium text-[var(--luma-muted)] transition-colors hover:text-[var(--luma-ink)]"
-                  >
-                    <Mic2 size={14} />
-                    <span className="hidden sm:inline">Lyrics</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-label="Open fullscreen visualizer"
-                    onClick={onOpenVisualizer}
-                    className="flex h-9 w-9 items-center justify-center rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-canvas)] text-[var(--luma-muted)] transition-colors hover:text-[var(--luma-ink)]"
-                  >
-                    <Maximize2 size={14} />
-                  </button>
-
-                  <div className="hidden md:block">
-                    <VisualizerModeSelector
-                      mode={visualizerMode}
-                      onChange={onSetVisualizerMode}
-                      compact
+                    <TrackArtwork
+                      cover={track.cover}
+                      videoId={track.videoId}
+                      alt=""
+                      width={200}
+                      height={200}
+                      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                     />
+                    <span
+                      className={`absolute bottom-2 right-2 flex h-8 w-8 items-center justify-center rounded-full transition-opacity ${
+                        isActive && playing
+                          ? "bg-[var(--luma-lime)] text-[var(--luma-lime-ink)] opacity-100"
+                          : "bg-[var(--luma-ink)] text-[var(--luma-canvas)] opacity-0 group-hover:opacity-100"
+                      }`}
+                    >
+                      {isActive && playing ? (
+                        <Pause size={13} fill="currentColor" />
+                      ) : (
+                        <Play size={13} fill="currentColor" className="translate-x-[0.5px]" />
+                      )}
+                    </span>
                   </div>
-                </div>
+                  <strong className="block break-words text-xs font-semibold leading-snug text-[var(--luma-ink)]">
+                    {track.title}
+                  </strong>
+                  <small className="mt-0.5 block break-words text-[11px] text-[var(--luma-muted)]">
+                    {track.artist}
+                  </small>
+                </HapticButton>
+              );
+            })}
+          </div>
+        ) : networkOnline && serviceReady && !recommendationsLoading && !recommendationsError ? (
+          <div className="rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] p-6 text-center text-xs text-[var(--luma-muted)]">
+            No suggestions yet. Play a song or browse the catalog.
+          </div>
+        ) : null}
 
-                <div className="space-y-2">
-                  <HeroScrubber
-                    clock={playbackClock}
-                    duration={timelineDuration}
-                    onPreview={onPreviewPosition}
-                    onSeek={onSeekPosition}
-                  />
-                  {(visualizerMode === "spectrum" || visualizerMode === "horizon") && (
-                    <div className="flex w-full">
-                      <MiniSpectrum
-                        bands={visualizerBands}
-                        bandProfiles={visualizerProfiles}
-                        mode={visualizerMode}
-                        barCount={visualizerMode === "horizon" ? 24 : 16}
-                        playing={playing}
-                        mirrored={visualizerMode === "horizon"}
-                        fullWidth
-                        dashboardPreview={visualizerMode === "horizon"}
-                        gain={visualizerGain}
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
+        {networkOnline && serviceReady && !recommendationsError && canLoadMoreSuggestions && suggestedTracks.length > 0 && (
+          <div className="pt-1">
+            <button
+              type="button"
+              disabled={moreRecommendationsLoading || recommendationsLoading}
+              onClick={onLoadMoreSuggestions}
+              className="inline-flex h-9 items-center gap-1.5 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-4 text-xs font-medium text-[var(--luma-ink)] hover:bg-[var(--luma-surface-hover)] disabled:opacity-50"
+            >
+              <span>
+                {moreRecommendationsLoading ? "Finding more songs…" : "Show more songs"}
+              </span>
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        )}
+      </section>
 
-            {/* Right / Bottom Stats Summary */}
-            <div className="grid grid-cols-3 lg:grid-cols-1 gap-2 border-t lg:border-t-0 lg:border-l border-[var(--luma-border)] pt-3.5 lg:pt-0 lg:pl-5">
-              <button
-                type="button"
-                onClick={() => onNavigate("Favorite Songs")}
-                className="rounded-[6px] p-2 text-left transition-colors hover:bg-[var(--luma-surface-hover)]"
-              >
-                <strong className="block font-mono text-sm font-bold tabular-nums text-[var(--luma-ink)]">
-                  {likedCount}
-                </strong>
-                <span className="block text-[11px] text-[var(--luma-muted)]">
-                  Liked songs
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate("Recently Played")}
-                className="rounded-[6px] p-2 text-left transition-colors hover:bg-[var(--luma-surface-hover)]"
-              >
-                <strong className="block font-mono text-sm font-bold tabular-nums text-[var(--luma-ink)]">
-                  {recentCount}
-                </strong>
-                <span className="block text-[11px] text-[var(--luma-muted)]">
-                  Recently played
-                </span>
-              </button>
-              <button
-                type="button"
-                disabled={!topArtist}
-                onClick={() => topArtist && onOpenArtist(topArtist)}
-                className="rounded-[6px] p-2 text-left transition-colors hover:bg-[var(--luma-surface-hover)] disabled:opacity-60"
-              >
-                <strong className="block text-xs font-semibold leading-snug text-[var(--luma-ink)]">
-                  {topArtist || "—"}
-                </strong>
-                <span className="block text-[11px] text-[var(--luma-muted)]">
-                  Top artist
-                </span>
-              </button>
+      {(moodCategoriesLoading || moodCategories.length > 0 || (networkOnline && moodError)) && (
+        <section aria-labelledby="browse-moods-title" className="space-y-4">
+          <header className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--luma-border)] pb-2">
+            <h2 id="browse-moods-title" className="font-display text-lg font-bold tracking-tight sm:text-xl">Moods &amp; genres</h2>
+            <button type="button" disabled={!networkOnline || !serviceReady || moodTracks.length === 0 || moodLoading} onClick={onPlayMoodMix} className="browse-player-link">
+              <Play size={14} aria-hidden="true" /> Play mix
+            </button>
+          </header>
+          <div className="browse-mood-layout">
+            {moodCategories.length > 0 && (
+              <label className="browse-mood-select">
+                <span className="sr-only">Choose a mood or genre</span>
+                <select disabled={!networkOnline} value={selectedMoodCategory?.id || ""} onChange={(event) => {
+                  const category = moodCategories.find(({ id }) => id === event.target.value);
+                  if (category) onSelectMoodCategory(category);
+                }}>
+                  {!selectedMoodCategory && <option value="" disabled>Choose a mood or genre</option>}
+                  {[...moodGroups].map(([group, categories]) => <optgroup key={group} label={group}>
+                    {categories.map((category) => <option key={category.id} value={category.id}>{category.title}</option>)}
+                  </optgroup>)}
+                </select>
+              </label>
+            )}
+            <div className="min-w-0">
+              {!networkOnline ? (
+                <p className="text-xs text-[var(--luma-muted)]">Reconnect to load mood mixes.</p>
+              ) : moodLoading || moodCategoriesLoading ? (
+                <div role="status" className="browse-artwork-grid">
+                  <span className="sr-only">Loading mood mixes…</span>
+                  {Array.from({ length: 6 }, (_, idx) => (
+                    <div
+                      key={idx}
+                      aria-hidden="true"
+                      className="aspect-square rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] motion-safe:animate-pulse"
+                    />
+                  ))}
+                </div>
+              ) : moodError ? (
+                <div className="browse-status" role="status">
+                  <p>{moodError}</p>
+                  <button type="button" className="browse-player-link" disabled={!canRefresh} onClick={() => selectedMoodCategory && serviceReady ? onSelectMoodCategory(selectedMoodCategory) : onRefreshFeed()}>Try again</button>
+                </div>
+              ) : (
+                moodTracks.length > 0 && (
+                  <div className="browse-artwork-grid">
+                    {moodTracks.slice(0, 6).map((track) => (
+                      <button
+                        key={`mood-${track.videoId}`}
+                        type="button"
+                        onClick={() => onSelectTrack(track)}
+                        className="group min-w-0 text-left"
+                      >
+                        <div className="relative mb-2 aspect-square overflow-hidden rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)]">
+                          <TrackArtwork
+                            cover={track.cover}
+                            videoId={track.videoId}
+                            alt=""
+                            width={220}
+                            height={220}
+                            className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
+                          />
+                          <span className="absolute bottom-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-[var(--luma-ink)] text-[var(--luma-canvas)] opacity-0 transition-opacity group-hover:opacity-100">
+                            <Play size={13} fill="currentColor" className="translate-x-[0.5px]" />
+                          </span>
+                        </div>
+                        <strong className="block break-words text-xs font-semibold leading-snug text-[var(--luma-ink)]">
+                          {track.title}
+                        </strong>
+                        <span className="mt-0.5 block break-words text-[11px] text-[var(--luma-muted)]">
+                          {track.artist}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )
+              )}
             </div>
           </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       {/* 2. Personalized 2x2 Collage Mix Cards (Back in Rotation, Heavy Rotation, Discovery) */}
       <section aria-label="Personalized mixes" className="space-y-4">
@@ -515,9 +436,6 @@ export function StudioBrowseView({
             <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-[var(--luma-ink)]">
               Your rotation mixes
             </h2>
-            <p className="text-xs text-[var(--luma-muted)]">
-              Curated automatically from your listening history and catalog signals.
-            </p>
           </div>
           <button
             type="button"
@@ -622,7 +540,7 @@ export function StudioBrowseView({
                       onClick={() => onToggleMix(mix.id)}
                       className="rounded-[5px] px-2 py-1 font-medium text-[var(--luma-muted)] hover:bg-[var(--luma-canvas)] hover:text-[var(--luma-ink)]"
                     >
-                      {isOpen ? "Hide list" : "Inspect"}
+                      {isOpen ? "Hide songs" : "View songs"}
                     </button>
                     <button
                       type="button"
@@ -710,222 +628,6 @@ export function StudioBrowseView({
                 Play a few songs on LUMA and this mix will populate automatically.
               </p>
             )}
-          </div>
-        )}
-      </section>
-
-      {/* 3. Moods & Genres Strip + Start Station (matching AI Studio design) */}
-      {(moodCategoriesLoading || moodCategories.length > 0) && (
-        <section aria-label="Moods and genres" className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--luma-border)] pb-2.5">
-            <div
-              ref={moodRailRef}
-              role="tablist"
-              aria-label="Music moods"
-              className="luma-scroll flex items-center gap-5 overflow-x-auto"
-            >
-              {moodCategories.map((cat) => {
-                const active = selectedMoodCategory?.id === cat.id;
-                return (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => onSelectMoodCategory(cat)}
-                    className={`relative pb-2.5 -mb-[11px] text-xs sm:text-[13px] font-medium whitespace-nowrap shrink-0 transition-colors ${
-                      active
-                        ? "font-semibold text-[var(--luma-ink)]"
-                        : "text-[var(--luma-muted)] hover:text-[var(--luma-ink)]"
-                    }`}
-                  >
-                    {cat.title}
-                    {active && (
-                      <motion.span
-                        layoutId="luma-studio-mood-indicator"
-                        transition={{ duration: 0.15 }}
-                        className="absolute bottom-0 left-0 right-0 h-[2px] bg-[var(--luma-ink)]"
-                      />
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={!moodTracks[0]}
-                onClick={() => moodTracks[0] && onStartRadio(moodTracks[0])}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-3 text-xs font-medium text-[var(--luma-ink)] transition-colors hover:bg-[var(--luma-surface-hover)] disabled:opacity-40"
-              >
-                <Radio size={13} />
-                <span>Start station</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollMoods(-1)}
-                aria-label="Previous moods"
-                className="hidden sm:flex h-8 w-8 items-center justify-center rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] text-[var(--luma-muted)] hover:text-[var(--luma-ink)]"
-              >
-                <ChevronLeft size={14} />
-              </button>
-              <button
-                type="button"
-                onClick={() => scrollMoods(1)}
-                aria-label="Next moods"
-                className="hidden sm:flex h-8 w-8 items-center justify-center rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] text-[var(--luma-muted)] hover:text-[var(--luma-ink)]"
-              >
-                <ChevronRight size={14} />
-              </button>
-            </div>
-          </div>
-
-          {moodLoading ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
-              {Array.from({ length: 6 }, (_, idx) => (
-                <div
-                  key={idx}
-                  className="aspect-square rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] animate-pulse"
-                />
-              ))}
-            </div>
-          ) : moodError ? (
-            <p className="text-xs text-[var(--luma-muted)]">{moodError}</p>
-          ) : (
-            moodTracks.length > 0 && (
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
-                {moodTracks.slice(0, 6).map((track) => (
-                  <button
-                    key={`mood-${track.videoId}`}
-                    type="button"
-                    onClick={() => onSelectTrack(track)}
-                    className="group text-left"
-                  >
-                    <div className="relative mb-2 aspect-square overflow-hidden rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)]">
-                      <TrackArtwork
-                        cover={track.cover}
-                        videoId={track.videoId}
-                        alt={track.title}
-                        width={220}
-                        height={220}
-                        className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-                      />
-                      <span className="absolute bottom-2 right-2 flex h-8 w-8 items-center justify-center rounded-full bg-[var(--luma-ink)] text-[var(--luma-canvas)] opacity-0 transition-opacity group-hover:opacity-100">
-                        <Play size={13} fill="currentColor" className="translate-x-[0.5px]" />
-                      </span>
-                    </div>
-                    <strong className="block line-clamp-2 text-xs font-semibold leading-snug text-[var(--luma-ink)]">
-                      {track.title}
-                    </strong>
-                    <span className="mt-0.5 block truncate text-[11px] text-[var(--luma-muted)]">
-                      {track.artist}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )
-          )}
-        </section>
-      )}
-
-      {/* 4. Suggested Songs */}
-      <section aria-label="Suggested songs" className="space-y-4">
-        <div className="flex items-end justify-between gap-4">
-          <div>
-            <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-[var(--luma-ink)]">
-              Suggested songs
-            </h2>
-            <p className="text-xs text-[var(--luma-muted)]">
-              {recommendationsLoading
-                ? "Updating recommendations…"
-                : `${suggestedTracks.length} tracks tailored to your session`}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate("Songs")}
-            className="shrink-0 text-xs font-medium text-[var(--luma-muted)] hover:text-[var(--luma-ink)]"
-          >
-            View all
-          </button>
-        </div>
-
-        {suggestedTracks.length > 0 ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3.5">
-            {suggestedTracks.slice(0, suggestionLimit).map((track, index) => {
-              const isActive = current.videoId === track.videoId;
-              return (
-                <HapticButton
-                  key={`sug-${track.videoId}`}
-                  feedback="play"
-                  onClick={() => onSelectTrack(track)}
-                  aria-label={`Play ${track.title} by ${track.artist}`}
-                  className="group text-left"
-                >
-                  <div
-                    className={`relative mb-2 aspect-square overflow-hidden rounded-[8px] border bg-[var(--luma-surface)] ${
-                      isActive
-                        ? "border-[var(--luma-ink)]/40"
-                        : "border-[var(--luma-border)]"
-                    }`}
-                  >
-                    <TrackArtwork
-                      cover={track.cover}
-                      videoId={track.videoId}
-                      alt=""
-                      width={200}
-                      height={200}
-                      className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-                    />
-                    <span className="absolute left-2 top-2 rounded-[4px] bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
-                      {String(index + 1).padStart(2, "0")}
-                    </span>
-                    <span
-                      className={`absolute bottom-2 right-2 flex h-8 w-8 items-center justify-center rounded-full transition-opacity ${
-                        isActive && playing
-                          ? "bg-[var(--luma-lime)] text-[var(--luma-lime-ink)] opacity-100"
-                          : "bg-[var(--luma-ink)] text-[var(--luma-canvas)] opacity-0 group-hover:opacity-100"
-                      }`}
-                    >
-                      {isActive && playing ? (
-                        <Pause size={13} fill="currentColor" />
-                      ) : (
-                        <Play size={13} fill="currentColor" className="translate-x-[0.5px]" />
-                      )}
-                    </span>
-                  </div>
-                  <strong className="block line-clamp-2 text-xs font-semibold leading-snug text-[var(--luma-ink)]">
-                    {track.title}
-                  </strong>
-                  <small className="mt-0.5 block truncate text-[11px] text-[var(--luma-muted)]">
-                    {track.artist}
-                  </small>
-                </HapticButton>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] p-6 text-center text-xs text-[var(--luma-muted)]">
-            {recommendationsLoading
-              ? "Building recommendations from your listening…"
-              : "Play a song to start shaping recommendations."}
-          </div>
-        )}
-
-        {canLoadMoreSuggestions && (
-          <div className="pt-1">
-            <button
-              type="button"
-              disabled={moreRecommendationsLoading}
-              onClick={onLoadMoreSuggestions}
-              className="inline-flex h-9 items-center gap-1.5 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-4 text-xs font-medium text-[var(--luma-ink)] hover:bg-[var(--luma-surface-hover)] disabled:opacity-50"
-            >
-              <span>
-                {moreRecommendationsLoading ? "Finding more songs…" : "Show more songs"}
-              </span>
-              <ChevronRight size={14} />
-            </button>
           </div>
         )}
       </section>
@@ -1035,7 +737,7 @@ export function StudioBrowseView({
       )}
 
       {/* 7. Two-column Studio Discovery: Tempo Lab + Artists in Frequency */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
         {/* Live Mix Tempo Lab */}
         <section
           aria-label="Live Mix Lab"
@@ -1120,20 +822,13 @@ export function StudioBrowseView({
           className="rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] p-4 sm:p-5 space-y-4"
         >
           <div className="flex items-center justify-between gap-3">
-            <div>
-              <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--luma-muted)]">
-                In rotation
-              </p>
-              <h2 className="mt-1 font-display text-base sm:text-lg font-bold text-[var(--luma-ink)]">
-                Artists in frequency
-              </h2>
-            </div>
+            <h2 className="font-display text-base font-bold text-[var(--luma-ink)] sm:text-lg">Artists in frequency</h2>
             <button
               type="button"
               onClick={() => onNavigate("Artists")}
-              className="text-xs font-medium text-[var(--luma-muted)] hover:text-[var(--luma-ink)]"
+              className="browse-player-link shrink-0"
             >
-              Explore all
+              All artists
             </button>
           </div>
 
@@ -1143,19 +838,19 @@ export function StudioBrowseView({
                 key={name}
                 type="button"
                 onClick={() => onOpenArtist(name)}
-                className="group flex flex-col items-center rounded-[6px] p-2 text-center transition-colors hover:bg-[var(--luma-surface-hover)]"
+                className="group flex min-w-0 flex-col items-center rounded-[6px] p-2 text-center transition-colors hover:bg-[var(--luma-surface-hover)]"
               >
-                <div className="mb-2 h-16 w-16 overflow-hidden rounded-full border border-[var(--luma-border)] bg-[var(--luma-canvas)]">
+                <div className="mb-2 aspect-square w-full max-w-16 overflow-hidden rounded-full border border-[var(--luma-border)] bg-[var(--luma-canvas)]">
                   <TrackArtwork
                     cover={track.cover}
                     videoId={track.videoId}
-                    alt={name}
+                    alt=""
                     width={96}
                     height={96}
                     className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
                   />
                 </div>
-                <strong className="line-clamp-2 text-xs font-semibold leading-tight text-[var(--luma-ink)]">
+                <strong className="max-w-full break-words text-xs font-semibold leading-tight text-[var(--luma-ink)]">
                   {name}
                 </strong>
               </button>

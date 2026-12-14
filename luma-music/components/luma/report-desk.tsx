@@ -2,11 +2,13 @@
 
 import Image from "next/image";
 import Link from "next/link";
+import { z } from "zod";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Bell, Check, Download, LoaderCircle, RefreshCw, Search, ShieldCheck, Trash2, UserPlus, UserRound, X } from "lucide-react";
 
 import { fetchGoogleSession } from "@/features/music/data/listener-profiles";
 import { ListenerAvatar } from "@/components/luma/listener-avatar";
+import { FounderAccessPanel } from "@/components/luma/founder-access-panel";
 import {
   checkReportInboxAccess,
   assignUserReport,
@@ -17,6 +19,7 @@ import {
   listUserReports,
   removeReportAccessMember,
   releaseUserReport,
+  ReportRequestError,
   resolveUserReport,
   setReportAccessMember,
   updateUserReport,
@@ -39,7 +42,7 @@ const STATUS_OPTIONS: { value: ReportStatus; label: string }[] = [
 
 type AccessState = "checking" | "allowed" | "denied" | "unavailable";
 type StatusFilter = "all" | ReportStatus;
-type DeskView = "tickets" | "team";
+type DeskView = "tickets" | "team" | "founder";
 
 function roleLabel(role: ReportAccessRole) {
   return role === "owner" ? "Owner" : role === "admin" ? "Admin" : "Ticket manager";
@@ -99,6 +102,48 @@ function formatDate(value: string) {
   return Number.isNaN(date.getTime()) ? "Unknown date" : date.toLocaleString();
 }
 
+const presenceSchema = z.object({
+  users: z.array(z.object({ name: z.string(), lastSeen: z.number() })),
+  googleAccounts: z.number(),
+  googleBrowserSessions: z.number().default(0),
+  localListeners: z.number(),
+  anonymousBrowsers: z.number(),
+  browserSessions: z.number(),
+});
+
+function ActiveVisitors() {
+  const [data, setData] = useState<z.infer<typeof presenceSchema> | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    const refresh = async () => {
+      try {
+        const response = await fetch("/api/luma/presence", { cache: "no-store" });
+        if (!response.ok) throw new Error("Presence unavailable");
+        const result = presenceSchema.parse(await response.json());
+        if (active) { setData(result); setFailed(false); }
+      } catch { if (active) setFailed(true); }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 30_000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, []);
+  return <details className="mt-6 rounded-md border border-zinc-800 bg-zinc-900/40 p-4">
+    <summary className="cursor-pointer text-sm font-semibold">
+      Website activity{data && !failed ? ` · ${data.browserSessions} ${data.browserSessions === 1 ? "session" : "sessions"}` : ""}
+    </summary>
+    <p className="mt-1 text-xs text-zinc-400">Tabs seen in the last 5 minutes, including those in the background. Browser restrictions can delay signals; multiple tabs may belong to one person.</p>
+    {failed ? <p role="status" className="mt-3 text-sm text-zinc-400">Activity information is unavailable.</p> : !data ? <p className="mt-3 text-sm text-zinc-400">Loading activity…</p> : <>
+      <p className="mt-3 text-sm">
+        <strong>{data.googleAccounts}</strong> unique Google accounts · <strong>{data.googleBrowserSessions}</strong> signed-in browser sessions · <strong>{data.localListeners}</strong> local listeners ·{" "}
+        <strong>{data.anonymousBrowsers}</strong> unidentified browser sessions · <strong>{data.browserSessions}</strong> total browser sessions
+      </p>
+      <p className="mt-1 text-xs text-zinc-400">The same Google account on several tabs or devices counts once as an account and once per active browser tab as a session.</p>
+      {data.users.length > 0 && <ul className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{data.users.map((user, index) => <li key={`${user.name}-${index}`} className="min-w-0 rounded border border-zinc-800 px-3 py-2 text-sm"><span className="break-words">{user.name}</span><span className="ml-2 text-xs text-zinc-400">Last active {new Date(user.lastSeen).toLocaleTimeString()}</span></li>)}</ul>}
+    </>}
+  </details>;
+}
+
 export function ReportDesk() {
   const [access, setAccess] = useState<AccessState>("checking");
   const [adminEmail, setAdminEmail] = useState("");
@@ -130,6 +175,7 @@ export function ReportDesk() {
   const [browserPermission, setBrowserPermission] = useState<NotificationPermission | "unsupported">("unsupported");
   const [browserAlertsEnabled, setBrowserAlertsEnabled] = useState(false);
   const selectedIdRef = useRef("");
+  const detailRequestRef = useRef(0);
   const seenReportIdsRef = useRef<Set<string>>(new Set());
   const firstReportSnapshotRef = useRef(false);
   const pollInFlightRef = useRef(false);
@@ -166,17 +212,21 @@ export function ReportDesk() {
   }, []);
 
   const applyReport = (report: UserReport, successMessage = "") => {
-    selectedIdRef.current = report.id;
+    setReports((current) => current.map((item) => item.id === report.id ? report : item));
+    if (selectedIdRef.current !== report.id) return;
+    detailRequestRef.current += 1;
+    setLoadingDetail(false);
     setSelected(report);
     setSelectedStatus(report.status);
     setAssignmentDraft(report.claimedBy || "");
     setPrivateNote(report.adminNote);
-    setReports((current) => current.map((item) => item.id === report.id ? report : item));
     setError("");
     setNotice(successMessage);
   };
 
-  const openReport = async (report: UserReport) => {
+  const openReport = async (report: UserReport, conflictMessage = "") => {
+    const request = ++detailRequestRef.current;
+    const isCurrent = () => selectedIdRef.current === report.id && request === detailRequestRef.current;
     selectedIdRef.current = report.id;
     setMobilePanel("detail");
     setSelected(report);
@@ -188,15 +238,18 @@ export function ReportDesk() {
     setNotice("");
     try {
       const result = await getUserReport(report.id);
-      if (selectedIdRef.current === report.id) {
+      if (isCurrent()) {
         setSelected(result.report);
         setSelectedStatus(result.report.status);
+        setAssignmentDraft(result.report.claimedBy || "");
         setPrivateNote(result.report.adminNote);
+        setReports((current) => current.map((item) => item.id === report.id ? result.report : item));
+        if (conflictMessage) setError(conflictMessage);
       }
     } catch (reason) {
-      if (selectedIdRef.current === report.id) setError(reason instanceof Error ? reason.message : "Could not open this ticket.");
+      if (isCurrent()) setError(reason instanceof Error ? reason.message : "Could not open this ticket.");
     } finally {
-      if (selectedIdRef.current === report.id) setLoadingDetail(false);
+      if (isCurrent()) setLoadingDetail(false);
     }
   };
 
@@ -351,15 +404,17 @@ export function ReportDesk() {
   const ownsSelected = Boolean(selected && selected.claimedBy.toLocaleLowerCase() === adminEmail.toLocaleLowerCase());
 
   const assignReport = async () => {
-    if (!selected || (actorRole !== "owner" && actorRole !== "admin")) return;
+    if (!selected || busy || loadingDetail || (actorRole !== "owner" && actorRole !== "admin")) return;
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const result = await assignUserReport(selected.id, assignmentDraft);
+      const result = await assignUserReport(selected.id, assignmentDraft, selected.claimedBy || "");
       applyReport(result.report, assignmentDraft ? `Ticket assigned to ${assignmentDraft}.` : "Ticket returned to the unassigned queue.");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not assign this ticket.");
+      if (selectedIdRef.current !== selected.id) return;
+      if (reason instanceof ReportRequestError && reason.status === 409) await openReport(selected, reason.message);
+      else setError(reason instanceof Error ? reason.message : "Could not assign this ticket.");
     } finally {
       setBusy(false);
     }
@@ -374,8 +429,9 @@ export function ReportDesk() {
       const result = await claimUserReport(selected.id);
       applyReport(result.report, "Ticket taken. You can now update its progress.");
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not take this ticket.");
-      await loadReports();
+      if (selectedIdRef.current !== selected.id) return;
+      if (reason instanceof ReportRequestError && reason.status === 409) await openReport(selected, reason.message);
+      else setError(reason instanceof Error ? reason.message : "Could not take this ticket.");
     } finally {
       setBusy(false);
     }
@@ -525,17 +581,15 @@ export function ReportDesk() {
 
   const latestIncomingReport = incomingReports[0];
 
-  return <main className="report-desk-root min-h-dvh bg-[#0b0e0d] text-zinc-100">
+  return <main className="report-desk-root min-h-dvh bg-zinc-950 text-zinc-100">
     <div className="mx-auto w-full max-w-[1600px] px-4 pb-12 pt-4 sm:px-6 sm:pt-6 lg:px-8">
       <header className="report-desk-header mb-6 border-b border-zinc-800 pb-5">
-        <a href="/?view=browse" className="mb-5 inline-flex min-h-9 items-center gap-2 rounded-[4px] border border-zinc-800 px-3 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-900 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-400">
+        <Link href="/?view=browse" className="mb-5 inline-flex min-h-9 items-center gap-2 rounded-[4px] border border-zinc-800 px-3 text-xs font-medium text-zinc-300 transition-colors hover:bg-zinc-900 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-400">
           <ArrowLeft size={14} /> Back to Browse
-        </a>
+        </Link>
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div>
-            <p className="mb-1 text-xs font-medium tracking-wide text-zinc-500">Luma · Maintainer tools</p>
-            <h1 className="font-sans text-3xl font-semibold leading-tight tracking-tight sm:text-4xl">Report desk</h1>
-            <p className="mt-2 max-w-2xl text-sm leading-relaxed text-zinc-400">Review reports, follow up on fixes, and close tickets.</p>
+            <h1 className="font-sans text-3xl font-semibold leading-tight tracking-tight sm:text-4xl">Manage tickets</h1>
           </div>
           {access === "allowed" && <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-400">
             <button type="button" onClick={() => void toggleBrowserAlerts()} disabled={browserPermission === "unsupported" || browserPermission === "denied" && !browserAlertsEnabled} aria-pressed={browserAlertsEnabled} className={`inline-flex min-h-9 items-center gap-2 rounded-md border px-3 transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${browserAlertsEnabled ? "border-[#568C75]/50 bg-[#568C75]/15 text-[#b6dfc4] hover:bg-[#568C75]/20" : "border-zinc-700 bg-zinc-900/70 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800"}`} title={browserPermission === "denied" ? "Allow notifications in your browser settings" : "Get notified about new tickets while the report desk is open"}><Bell size={14} />{browserAlertsEnabled ? "Alerts on" : browserPermission === "denied" ? "Alerts blocked" : "Enable alerts"}</button>
@@ -551,6 +605,9 @@ export function ReportDesk() {
         {canManageAccess && <button type="button" aria-current={deskView === "team" ? "page" : undefined} onClick={() => setDeskView("team")} className={`inline-flex min-h-9 items-center gap-2 rounded-md border px-3 text-xs font-medium transition-colors ${deskView === "team" ? "border-zinc-600 bg-zinc-800 text-white" : "border-transparent text-zinc-400 hover:border-zinc-800 hover:bg-zinc-900 hover:text-zinc-100"}`}>
           Team access<span className="font-mono text-[10px] tabular-nums text-zinc-400">{teamMembers.length || "—"}</span>
         </button>}
+        {canManageAccess && <button type="button" aria-current={deskView === "founder" ? "page" : undefined} onClick={() => setDeskView("founder")} className={`inline-flex min-h-9 items-center gap-2 rounded-md border px-3 text-xs font-medium transition-colors ${deskView === "founder" ? "border-zinc-600 bg-zinc-800 text-white" : "border-transparent text-zinc-400 hover:border-zinc-800 hover:bg-zinc-900 hover:text-zinc-100"}`}>
+          Founder access
+        </button>}
       </nav>}
 
       {access === "checking" && <div className="flex min-h-52 items-center justify-center gap-2 text-sm text-zinc-400"><LoaderCircle size={16} className="animate-spin" />Checking maintainer access…</div>}
@@ -564,37 +621,26 @@ export function ReportDesk() {
           <div className="flex shrink-0 items-center gap-2"><button type="button" onClick={() => { void openReport(latestIncomingReport); setIncomingReports((items) => items.filter((item) => item.id !== latestIncomingReport.id)); }} className="min-h-8 rounded border border-sky-300/30 px-2.5 text-xs font-medium text-sky-100 transition-colors hover:bg-sky-300/10">Review ticket</button><button type="button" aria-label="Dismiss new ticket notification" onClick={() => setIncomingReports([])} className="grid size-8 place-items-center rounded text-sky-100/70 hover:bg-sky-300/10 hover:text-white"><X size={14} /></button></div>
         </div>}
 
-        <section className="report-desk-metrics mb-5 grid grid-cols-2 gap-3 xl:grid-cols-4" aria-label="Ticket overview">
-          {[
-            { label: "New", count: counts.new, detail: "Waiting for review", status: "new" as const },
-            { label: "In progress", count: counts.reviewing + counts.accepted, detail: "Reviewing or accepted", status: "reviewing" as const },
-            { label: "Resolved", count: counts.resolved, detail: "Fixes completed", status: "resolved" as const },
-            { label: "All tickets", count: reports.length, detail: "Every submitted report", status: "duplicate" as const },
-          ].map((metric) => <article key={metric.label} data-status={metric.status} className="report-desk-metric min-w-0 rounded-md border border-zinc-800 bg-[#141917] px-3.5 py-3 sm:px-4">
-            <div className="flex items-center gap-2"><span className={`size-2 rounded-full ${statusDotTone(metric.status)}`} /><span className="text-xs font-medium text-zinc-300">{metric.label}</span></div>
-            <strong className="report-desk-metric-count mt-2 block font-mono text-2xl font-semibold tabular-nums tracking-tight text-zinc-50">{metric.count}</strong>
-            <span className="mt-0.5 block truncate text-[11px] text-zinc-500">{metric.detail}</span>
-          </article>)}
-        </section>
-
-        <div className="report-desk-workspace grid min-w-0 gap-4 lg:grid-cols-[minmax(310px,0.78fr)_minmax(0,1.55fr)]">
-          <section className={(mobilePanel === "list" ? "block" : "hidden") + " report-desk-list min-w-0 overflow-hidden rounded-md border border-zinc-800 bg-[#111513] lg:block"} aria-label="Ticket list">
+        <div className="report-desk-workspace">
+          <nav aria-label="Filter tickets by status" className={`report-desk-filter ${mobilePanel === "detail" ? "is-mobile-hidden" : ""}`}>
+            <h2>Status</h2>
+            <div className="report-desk-filter-options">
+              {filters.map((filter) => (
+                <button key={filter.value} type="button" aria-pressed={statusFilter === filter.value} onClick={() => setStatusFilter(filter.value)}>
+                  {filter.value !== "all" && <span className={`size-1.5 shrink-0 rounded-full ${statusDotTone(filter.value)}`} aria-hidden="true" />}
+                  <span>{filter.label}</span>
+                  <span className="report-desk-filter-count">{counts[filter.value]}</span>
+                </button>
+              ))}
+            </div>
+          </nav>
+          <section className={(mobilePanel === "list" ? "block" : "hidden") + " report-desk-list min-w-0 overflow-hidden rounded-md border border-zinc-800 bg-zinc-900/40 lg:block"} aria-label="Ticket list">
             <div className="flex items-center justify-between gap-3 border-b border-zinc-800/90 px-4 py-3"><div><h2 className="text-sm font-semibold">Tickets</h2><p className="mt-0.5 text-[11px] text-zinc-500">{filteredReports.length} shown · {reports.length} total</p></div><button type="button" onClick={() => void loadReports()} disabled={busy} aria-label="Refresh tickets" title="Refresh tickets" className="grid size-9 place-items-center rounded-md border border-zinc-700 text-zinc-400 transition-colors hover:border-zinc-600 hover:bg-zinc-800 hover:text-white disabled:opacity-50"><RefreshCw size={14} className={busy ? "animate-spin" : ""} /></button></div>
             <div className="grid gap-3 px-3 py-3">
-              <label className="flex h-10 min-w-0 items-center gap-2 rounded-md border border-zinc-800 bg-[#0b0e0d] px-2.5 text-zinc-500 focus-within:border-[#568C75]/70"><Search size={15} className="shrink-0" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search tickets" aria-label="Search tickets" className="min-w-0 flex-1 bg-transparent text-sm text-zinc-100 outline-none placeholder:text-zinc-600" /></label>
-              <nav aria-label="Filter tickets by status" className="flex min-w-0 flex-wrap gap-1.5">
-                {filters.map((filter) => {
-                  const isSelected = statusFilter === filter.value;
-                  const tone = filter.value === "all" ? "border-zinc-600 bg-zinc-800 text-zinc-100" : statusTone(filter.value);
-                  return <button key={filter.value} type="button" aria-pressed={isSelected} onClick={() => setStatusFilter(filter.value)} className={`inline-flex min-h-8 items-center justify-center gap-1.5 rounded border px-2.5 text-[11px] transition-colors ${isSelected ? tone : "border-zinc-800 bg-transparent text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"}`}>
-                    {filter.value !== "all" && <span className={`size-1.5 rounded-full ${statusDotTone(filter.value)}`} />}
-                    {filter.label}<span className={`font-mono tabular-nums ${isSelected ? "opacity-80" : "text-zinc-600"}`}>{counts[filter.value]}</span>
-                  </button>;
-                })}
-              </nav>
+              <label className="flex h-10 min-w-0 items-center gap-2 rounded-md border border-zinc-800 bg-zinc-950 px-2.5 text-zinc-400 focus-within:border-zinc-500"><Search size={15} className="shrink-0" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search tickets" aria-label="Search tickets" className="min-w-0 flex-1 bg-transparent text-sm text-zinc-100 outline-none placeholder:text-zinc-600" /></label>
             </div>
             <div className="min-h-48 overflow-y-auto border-t border-zinc-800/90 lg:max-h-[calc(100dvh-360px)]">
-              {busy && !reports.length ? <p className="p-4 text-xs text-zinc-500">Loading tickets…</p> : !filteredReports.length ? <div className="grid min-h-48 place-items-center px-4 text-center text-xs text-zinc-500">{reports.length ? "No tickets match this filter." : "There are no user reports yet."}</div> : filteredReports.map((report) => <button key={report.id} type="button" onClick={() => void openReport(report)} aria-current={selected?.id === report.id ? "true" : undefined} className={`report-desk-ticket-row grid w-full gap-1 border-b border-zinc-800/60 border-l-2 px-4 py-3 text-left last:border-0 ${selected?.id === report.id ? "border-l-[#79ae8e] bg-[#1a2420]" : "border-l-transparent"}`}>
+              {busy && !reports.length ? <p className="p-4 text-xs text-zinc-500">Loading tickets…</p> : !filteredReports.length ? <div className="grid min-h-48 place-items-center px-4 text-center text-xs text-zinc-500">{reports.length ? "No tickets match this filter." : "There are no user reports yet."}</div> : filteredReports.map((report) => <button key={report.id} type="button" onClick={() => void openReport(report)} aria-current={selected?.id === report.id ? "true" : undefined} className={`report-desk-ticket-row grid w-full gap-1 border-b border-zinc-800/60 border-l-2 px-4 py-3 text-left hover:bg-zinc-800/70 last:border-b-0 ${selected?.id === report.id ? "border-l-zinc-300 bg-zinc-800" : "border-l-transparent"}`}>
                 <span className="flex min-w-0 items-start justify-between gap-2"><strong className="min-w-0 break-words text-sm font-semibold text-zinc-100">{report.title}</strong><span className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 text-[10px] font-medium ${statusTone(report.status)}`}><span className={`size-1.5 rounded-full ${statusDotTone(report.status)}`} />{statusLabel(report.status)}</span></span>
                 <span className="flex flex-wrap gap-x-1.5 text-[10px] text-zinc-500"><span>{categoryLabel(report.category)}</span><span>·</span><span>{report.submitterName}</span><span>·</span><time>{new Date(report.createdAt).toLocaleDateString()}</time></span>
                 {report.status === "resolved" && report.resolvedBy && <span className="text-[10px] text-emerald-400">Resolved by {report.resolvedBy.toLocaleLowerCase() === adminEmail.toLocaleLowerCase() ? "you" : report.resolvedBy}</span>}
@@ -603,7 +649,7 @@ export function ReportDesk() {
             </div>
           </section>
 
-          <section data-status={selected?.status || "new"} className={(mobilePanel === "detail" ? "block" : "hidden") + " report-desk-detail min-w-0 rounded-md border border-zinc-800 bg-[#111513] p-4 sm:p-5 lg:block"} aria-label="Ticket details">
+          <section data-status={selected?.status || "new"} className={(mobilePanel === "detail" ? "block" : "hidden") + " report-desk-detail min-w-0 rounded-md border border-zinc-800 bg-zinc-900/40 p-4 sm:p-5 lg:block"} aria-label="Ticket details">
             <button type="button" onClick={() => setMobilePanel("list")} className="mb-4 inline-flex min-h-9 items-center gap-2 rounded-[4px] border border-zinc-800 px-3 text-xs text-zinc-300 hover:bg-zinc-900 lg:hidden"><ArrowLeft size={14} />All tickets</button>
             {!selected ? <div className="grid min-h-64 place-items-center text-center text-sm text-zinc-500">Select a ticket to review it.</div> : <div key={selected.id} className="report-desk-ticket-content grid gap-4">
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-800 pb-4">
@@ -623,18 +669,19 @@ export function ReportDesk() {
               {(actorRole === "owner" || actorRole === "admin") ? <div className="grid gap-3 rounded-md border border-sky-400/20 bg-sky-400/[0.045] px-3 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(250px,auto)] sm:items-center">
                 <div className="min-w-0"><p className="text-xs font-semibold text-sky-100">Ticket assignment</p><p className="mt-1 break-words text-[11px] text-zinc-400">{selected.claimedBy ? `Assigned to ${selected.claimedBy}${selected.claimedAt ? ` · ${formatDate(selected.claimedAt)}` : ""}.` : "This ticket is in the unassigned queue."} Assign it to an active Luma ticket manager.</p></div>
                 <div className="flex min-w-0 flex-wrap gap-2">
-                  <select aria-label="Assign ticket to a team member" value={assignmentDraft} disabled={busy || !assigneeOptions.length} onChange={(event) => setAssignmentDraft(event.target.value)} className="h-10 min-w-0 flex-1 rounded-[4px] border border-zinc-700 bg-zinc-950 px-3 text-xs text-zinc-100 outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 sm:min-w-52">
+                  <select aria-label="Assign ticket to a team member" value={assignmentDraft} disabled={busy || loadingDetail || (!assigneeOptions.length && !selected.claimedBy)} onChange={(event) => setAssignmentDraft(event.target.value)} className="h-10 min-w-0 flex-1 rounded-[4px] border border-zinc-700 bg-zinc-950 px-3 text-xs text-zinc-100 outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 sm:min-w-52">
                     <option value="">Unassigned</option>
+                    {selected.claimedBy && !assigneeOptions.some(({ email }) => email === selected.claimedBy) && <option value={selected.claimedBy}>{selected.claimedBy} · Current assignee</option>}
                     {assigneeOptions.map((member) => <option key={member.email} value={member.email}>{member.email} · {roleLabel(member.role)}</option>)}
                   </select>
-                  <button type="button" onClick={() => void assignReport()} disabled={busy || assignmentDraft === (selected.claimedBy || "")} className="inline-flex min-h-10 items-center justify-center gap-2 rounded-[4px] border border-sky-300/30 bg-sky-300/10 px-3 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-300/15 disabled:cursor-not-allowed disabled:opacity-50">{busy ? <LoaderCircle size={14} className="animate-spin" /> : <UserPlus size={14} />}Assign ticket</button>
+                  <button type="button" onClick={() => void assignReport()} disabled={busy || loadingDetail || assignmentDraft === (selected.claimedBy || "")} className="inline-flex min-h-10 items-center justify-center gap-2 rounded-[4px] border border-sky-300/30 bg-sky-300/10 px-3 text-xs font-semibold text-sky-100 transition-colors hover:bg-sky-300/15 disabled:cursor-not-allowed disabled:opacity-50">{busy ? <LoaderCircle size={14} className="animate-spin" /> : <UserPlus size={14} />}{assignmentDraft ? "Assign ticket" : "Remove assignment"}</button>
                 </div>
-              </div> : <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-zinc-800 bg-[#171d1a] px-3 py-3">
+              </div> : <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-3">
                 <div className="min-w-0"><p className="text-xs font-medium">{selected.claimedBy ? selected.claimedBy.toLocaleLowerCase() === adminEmail.toLocaleLowerCase() ? "You’re handling this ticket" : `Assigned to ${selected.claimedBy}` : "This ticket is unassigned"}</p><p className="mt-1 text-[10px] text-zinc-500">{selected.claimedAt ? `Taken ${formatDate(selected.claimedAt)}` : "Take it to reserve it and update its progress."}</p></div>
                 {!selected.claimedBy ? <button type="button" onClick={() => void takeReport()} disabled={busy} className="inline-flex min-h-9 items-center gap-2 rounded-[4px] border border-zinc-600 px-3 text-xs font-semibold hover:bg-zinc-900 disabled:opacity-50">{busy ? <LoaderCircle size={14} className="animate-spin" /> : <Check size={14} />}Take ticket</button> : ownsSelected ? <button type="button" onClick={() => void releaseReport()} disabled={busy} className="inline-flex min-h-9 items-center gap-2 rounded-[4px] border border-zinc-800 px-3 text-xs text-zinc-300 hover:bg-zinc-900 disabled:opacity-50">{busy ? <LoaderCircle size={14} className="animate-spin" /> : <X size={14} />}Release</button> : null}
               </div>}
 
-              <div className="rounded-md border border-zinc-800 bg-[#151a18] px-3 py-3"><p className="mb-2 text-xs font-semibold text-zinc-300">What happened</p><p className="max-w-[72ch] whitespace-pre-wrap break-words text-sm leading-relaxed text-zinc-300">{selected.description}</p></div>
+              <div className="rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-3"><p className="mb-2 text-xs font-semibold text-zinc-300">What happened</p><p className="max-w-[72ch] whitespace-pre-wrap break-words text-sm leading-relaxed text-zinc-300">{selected.description}</p></div>
               {selected.screenshot && <a href={selected.screenshot} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-[4px] border border-zinc-800"><Image src={selected.screenshot} alt={`Screenshot attached to ${selected.title}`} width={1200} height={800} unoptimized className="max-h-[420px] w-full object-contain" /></a>}
 
               <div className="grid gap-2 border-t border-zinc-800 pt-4">
@@ -652,6 +699,9 @@ export function ReportDesk() {
           </section>
         </div>
         </div>
+
+        {canManageMaintenance && deskView !== "founder" && <ActiveVisitors />}
+        {canManageAccess && deskView === "founder" && <FounderAccessPanel />}
 
         {canManageAccess && deskView === "team" && <section aria-labelledby="team-access-title" className="report-desk-team grid min-w-0 gap-5 rounded-md border border-zinc-800 bg-zinc-950/70 p-4 sm:p-6">
           <div className="flex flex-wrap items-start justify-between gap-4 border-b border-zinc-800 pb-4">

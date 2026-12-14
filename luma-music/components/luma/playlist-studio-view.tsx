@@ -2,7 +2,7 @@
 
 import { useMemo, useState, type FormEvent } from "react";
 import { LayoutGroup, motion } from "motion/react";
-import { ArrowDownUp, Check, Columns2, Disc3, Globe, Heart, LayoutGrid, List, Lock, Pencil, Play, Plus, Search, Shuffle, Sparkles, Trash2, UploadCloud } from "lucide-react";
+import { ArrowDownUp, Check, Columns2, Disc3, Globe, Heart, LayoutGrid, List, Lock, Pencil, Play, Plus, Search, Share2, Shuffle, Sparkles, Trash2, UploadCloud } from "lucide-react";
 import { HapticButton } from "@/components/luma/haptic-button";
 import { TrackArtwork } from "@/components/luma/track-artwork";
 import type { Playlist, Track } from "@/features/music/domain/models";
@@ -23,9 +23,10 @@ type PlaylistStudioViewProps = {
   onUpdatePlaylist: (playlistId: string, update: Partial<Pick<Playlist, "name" | "description">>) => void;
   onDelete: (playlist: Playlist) => void;
   onTogglePublished: (playlist: Playlist) => void;
+  onShare: (playlist: Playlist) => void;
   onToggleTrack: (playlistId: string, track: Track) => void;
   onReorder: (playlistId: string, tracks: Track[]) => void;
-  onPlayTrack: (track: Track) => void;
+  onPlayTrack: (track: Track, collection: Track[]) => void;
   onPlayPlaylist: (tracks: Track[], shuffle: boolean) => void;
   onToggleLike: (track: Track) => void;
 };
@@ -47,7 +48,7 @@ function PlaylistCover({ playlist, className = "" }: { playlist: Playlist; class
 
 export function PlaylistStudioView({
   playlists, allTracks, currentTrackId, isPlaying, likedIds, downloadedIds, onCreate, onImport, onUpdatePlaylist,
-  onDelete, onTogglePublished, onToggleTrack, onReorder, onPlayTrack, onPlayPlaylist,
+  onDelete, onTogglePublished, onShare, onToggleTrack, onReorder, onPlayTrack, onPlayPlaylist,
   onToggleLike,
 }: PlaylistStudioViewProps) {
   const [view, setView] = useState<StudioView>("split");
@@ -98,14 +99,10 @@ export function PlaylistStudioView({
     onReorder(active.id, sorted);
   };
 
-  const askDelete = (playlist: Playlist) => {
-    if (window.confirm(`Delete “${playlist.name}”? This removes it from this listener’s library.`)) onDelete(playlist);
-  };
-
   const trackRows = active ? <LayoutGroup id={`playlist-studio-${active.id}`}>
     <div className="playlist-studio-track-list">
       {active.tracks.map((track, index) => <motion.article layout layoutId={`playlist-track-${track.videoId}`} key={track.videoId} transition={{ layout: { type: "spring", stiffness: 420, damping: 34, mass: 0.85 } }} className={track.videoId === currentTrackId ? "playlist-studio-track is-current" : "playlist-studio-track"}>
-        <HapticButton feedback="play" className="playlist-studio-track-main" onClick={() => onPlayTrack(track)} aria-label={`Play ${track.title} by ${track.artist}`}>
+        <HapticButton feedback="play" className="playlist-studio-track-main" onClick={() => onPlayTrack(track, active.tracks)} aria-label={`Play ${track.title} by ${track.artist}`}>
           <span className="playlist-studio-track-index">{track.videoId === currentTrackId && isPlaying ? <span className="playlist-studio-playing"><i /><i /><i /></span> : String(index + 1).padStart(2, "0")}</span>
           <span className="playlist-studio-track-art"><TrackArtwork cover={track.cover} videoId={track.videoId} alt="" width={48} height={48} /></span>
           <span className="playlist-studio-track-copy"><strong>{track.title}</strong><small>{track.artist} · {track.album}</small></span>
@@ -129,6 +126,8 @@ export function PlaylistStudioView({
     {!visiblePlaylists.length && <div className="playlist-studio-empty"><Search size={20} /><strong>{playlists.length ? "No playlists match" : "Your first playlist starts here"}</strong><span>{playlists.length ? "Try another name." : "Collect songs into a mix you can return to."}</span>{!playlists.length && <button type="button" onClick={onCreate}><Plus size={15} /> Create playlist</button>}</div>}
   </div>;
 
+  const playlistDetails = active ? (<section className="playlist-studio-details"><PlaylistHeader playlist={active} totalSeconds={totalSeconds} onPlay={() => onPlayPlaylist(active.tracks, false)} onShuffle={() => onPlayPlaylist(active.tracks, true)} onSaveEdit={(update) => onUpdatePlaylist(active.id, update)} onDelete={() => onDelete(active)} onTogglePublished={() => onTogglePublished(active)} onShare={() => onShare(active)} /><SmartSortBar active={active} smartSort={smartSort} onSort={sortTracks} notice={notice} />{showAdder && <AddTrackPanel candidates={candidates} query={addQuery} setQuery={setAddQuery} onAdd={(track) => onToggleTrack(active.id, track)} />}{trackRows}<PlaylistFooter showAdder={showAdder} onToggleAdder={() => setShowAdder((value) => !value)} onCreate={onCreate} /></section>) : null;
+
   return <section className="playlist-studio-page" aria-label="Playlist Studio">
     <header className="playlist-studio-heading">
       <div><p className="playlist-studio-kicker">Your collection</p><h1 className="font-display">Playlists</h1><p>Keep the songs you love together, and shape the order whenever you like.</p></div>
@@ -142,11 +141,11 @@ export function PlaylistStudioView({
       </div>
     </section>
 
-    {view === "list" ? <div className="playlist-studio-list-layout">{playlistNav}{active && <section className="playlist-studio-details"><PlaylistHeader playlist={active} totalSeconds={totalSeconds} onPlay={() => onPlayPlaylist(active.tracks, false)} onShuffle={() => onPlayPlaylist(active.tracks, true)} onSaveEdit={(update) => onUpdatePlaylist(active.id, update)} onDelete={() => askDelete(active)} onTogglePublished={() => onTogglePublished(active)} /><SmartSortBar active={active} smartSort={smartSort} onSort={sortTracks} notice={notice} />{showAdder && <AddTrackPanel candidates={candidates} query={addQuery} setQuery={setAddQuery} onAdd={(track) => onToggleTrack(active.id, track)} />}{trackRows}<PlaylistFooter showAdder={showAdder} onToggleAdder={() => setShowAdder((value) => !value)} onCreate={onCreate} /></section>}</div> : view === "grid" ? <>{playlistNav}{active && <section className="playlist-studio-details"><PlaylistHeader playlist={active} totalSeconds={totalSeconds} onPlay={() => onPlayPlaylist(active.tracks, false)} onShuffle={() => onPlayPlaylist(active.tracks, true)} onSaveEdit={(update) => onUpdatePlaylist(active.id, update)} onDelete={() => askDelete(active)} onTogglePublished={() => onTogglePublished(active)} /><SmartSortBar active={active} smartSort={smartSort} onSort={sortTracks} notice={notice} />{showAdder && <AddTrackPanel candidates={candidates} query={addQuery} setQuery={setAddQuery} onAdd={(track) => onToggleTrack(active.id, track)} />}{trackRows}<PlaylistFooter showAdder={showAdder} onToggleAdder={() => setShowAdder((value) => !value)} onCreate={onCreate} /></section>}</> : <div className="playlist-studio-split"><aside className="playlist-studio-sidebar"><header><strong>Your playlists</strong><span>{visiblePlaylists.length}</span></header>{playlistNav}</aside>{active ? <section className="playlist-studio-details"><PlaylistHeader playlist={active} totalSeconds={totalSeconds} onPlay={() => onPlayPlaylist(active.tracks, false)} onShuffle={() => onPlayPlaylist(active.tracks, true)} onSaveEdit={(update) => onUpdatePlaylist(active.id, update)} onDelete={() => askDelete(active)} onTogglePublished={() => onTogglePublished(active)} /><SmartSortBar active={active} smartSort={smartSort} onSort={sortTracks} notice={notice} />{showAdder && <AddTrackPanel candidates={candidates} query={addQuery} setQuery={setAddQuery} onAdd={(track) => onToggleTrack(active.id, track)} />}{trackRows}<PlaylistFooter showAdder={showAdder} onToggleAdder={() => setShowAdder((value) => !value)} onCreate={onCreate} /></section> : <div className="playlist-studio-empty"><Disc3 size={24} /><strong>{playlists.length ? "Select a playlist" : "Start your first playlist"}</strong><span>{playlists.length ? "Choose a playlist from your collection to shape it here." : "Bring together the songs you want to hear again."}</span>{!playlists.length && <button type="button" onClick={onCreate}><Plus size={15} /> New playlist</button>}</div>}</div>}
+    {view === "list" ? <div className="playlist-studio-list-layout">{playlistNav}{playlistDetails}</div> : view === "grid" ? <>{playlistNav}{playlistDetails}</> : <div className="playlist-studio-split"><aside className="playlist-studio-sidebar"><header><strong>Your playlists</strong><span>{visiblePlaylists.length}</span></header>{playlistNav}</aside>{active ? playlistDetails : <div className="playlist-studio-empty"><Disc3 size={24} /><strong>{playlists.length ? "Select a playlist" : "Start your first playlist"}</strong><span>{playlists.length ? "Choose a playlist from your collection to shape it here." : "Bring together the songs you want to hear again."}</span>{!playlists.length && <button type="button" onClick={onCreate}><Plus size={15} /> New playlist</button>}</div>}</div>}
   </section>;
 }
 
-function PlaylistHeader({ playlist, totalSeconds, onPlay, onShuffle, onSaveEdit, onDelete, onTogglePublished }: { playlist: Playlist; totalSeconds: number; onPlay: () => void; onShuffle: () => void; onSaveEdit: (update: Partial<Pick<Playlist, "name" | "description">>) => void; onDelete: () => void; onTogglePublished: () => void }) {
+function PlaylistHeader({ playlist, totalSeconds, onPlay, onShuffle, onSaveEdit, onDelete, onTogglePublished, onShare }: { playlist: Playlist; totalSeconds: number; onPlay: () => void; onShuffle: () => void; onSaveEdit: (update: Partial<Pick<Playlist, "name" | "description">>) => void; onDelete: () => void; onTogglePublished: () => void; onShare: () => void }) {
   const [editDraft, setEditDraft] = useState<{ playlistId: string; name: string; description: string } | null>(null);
   const editing = editDraft?.playlistId === playlist.id;
   const name = editing ? editDraft.name : playlist.name;
@@ -170,10 +169,13 @@ function PlaylistHeader({ playlist, totalSeconds, onPlay, onShuffle, onSaveEdit,
   return <header className="playlist-studio-hero">
     <PlaylistCover playlist={playlist} className="playlist-studio-hero-cover" />
     <div className="playlist-studio-hero-copy">
-      <div className="playlist-studio-hero-meta"><span>PLAYLIST STUDIO</span><button type="button" onClick={onTogglePublished} title={playlist.published ? "Unpublish playlist" : "Publish playlist"}>{playlist.published ? <><Globe size={14} /> Public</> : <><Lock size={14} /> Private</>}</button></div>
+      <div className="playlist-studio-hero-meta">
+        <span>{playlist.published ? <Globe size={14} aria-hidden="true" /> : <Lock size={14} aria-hidden="true" />}{playlist.published ? "Public on Luma" : "Private"}</span>
+        <button type="button" onClick={onTogglePublished}>{playlist.published ? "Make private" : "Publish to Community"}</button>
+      </div>
       {editing ? <form className="playlist-studio-inline-edit" onSubmit={saveInlineEdit}><label><span>Playlist name</span><input autoFocus maxLength={80} value={name} onChange={(event) => updateDraft({ name: event.target.value })} /></label><label><span>Description</span><input maxLength={180} value={description} onChange={(event) => updateDraft({ description: event.target.value })} placeholder="Add a short description" /></label><div><button type="submit" disabled={!name.trim()}><Check size={14} /> Save</button><button type="button" onClick={() => setEditDraft(null)}>Cancel</button></div></form> : <div className="playlist-studio-hero-title"><div><h2 className="font-display">{playlist.name}</h2><p>{playlist.description || "Your personal listening mix."}</p></div><button className="playlist-studio-icon-button" type="button" onClick={() => setEditDraft({ playlistId: playlist.id, name: playlist.name, description: playlist.description || "" })} aria-label={`Edit ${playlist.name} inline`}><Pencil size={15} /></button></div>}
       <p className="playlist-studio-summary">{playlist.tracks.length} {playlist.tracks.length === 1 ? "track" : "tracks"}<span>·</span>{formatDuration(totalSeconds)}{createdAtLabel && <><span>·</span>{createdAtLabel}</>}</p>
-      <div className="playlist-studio-actions"><HapticButton feedback="play" className="playlist-studio-play" onClick={onPlay} disabled={!playlist.tracks.length}><Play size={15} fill="currentColor" /> Play playlist</HapticButton><button type="button" onClick={onShuffle} disabled={!playlist.tracks.length}><Shuffle size={15} /> Shuffle</button><button type="button" className="playlist-studio-delete" onClick={onDelete} aria-label={`Delete ${playlist.name}`}><Trash2 size={15} /></button></div>
+      <div className="playlist-studio-actions"><HapticButton feedback="play" className="playlist-studio-play" onClick={onPlay} disabled={!playlist.tracks.length}><Play size={15} fill="currentColor" /> Play playlist</HapticButton><button type="button" onClick={onShuffle} disabled={!playlist.tracks.length}><Shuffle size={15} /> Shuffle</button>{playlist.published && <button type="button" onClick={onShare}><Share2 size={15} /> Share link</button>}<button type="button" className="playlist-studio-delete" onClick={onDelete} aria-label={`Delete ${playlist.name}`}><Trash2 size={15} /></button></div>
     </div>
   </header>;
 }

@@ -53,7 +53,6 @@ export interface StudioTopBarProps {
   profileAccent: string;
   fallbackMascotId?: string;
   viewer: Viewer | null;
-  hasGoogleAccount: boolean;
   canManageReports: boolean;
   onQueryChange: (value: string) => void;
   onClearSearch: () => void;
@@ -69,10 +68,13 @@ export interface StudioTopBarProps {
   onOpenVisualizer: () => void;
   onToggleTheme: () => void;
   onOpenProfileModal: () => void;
+  googleAccountStatusLabel: string;
+  googleReconnectLabel: string;
+  googleReconnectBusy: boolean;
+  onConnectGoogle: () => void;
+  onDisconnectGoogle?: () => void;
   onOpenSettings: () => void;
   onOpenReportCenter: () => void;
-  onSwitchListener: () => void;
-  onDisconnectGoogle: () => void;
 }
 
 export function StudioTopBar({
@@ -96,7 +98,6 @@ export function StudioTopBar({
   profileAccent,
   fallbackMascotId,
   viewer,
-  hasGoogleAccount,
   canManageReports,
   onQueryChange,
   onClearSearch,
@@ -112,10 +113,13 @@ export function StudioTopBar({
   onOpenVisualizer,
   onToggleTheme,
   onOpenProfileModal,
+  googleAccountStatusLabel,
+  googleReconnectLabel,
+  googleReconnectBusy,
+  onConnectGoogle,
+  onDisconnectGoogle,
   onOpenSettings,
   onOpenReportCenter,
-  onSwitchListener,
-  onDisconnectGoogle,
 }: StudioTopBarProps) {
   return (
     <header
@@ -130,9 +134,9 @@ export function StudioTopBar({
         type="button"
         onClick={() => onNavigate("Browse")}
         aria-label="LUMA Home"
-        className="flex lg:hidden h-9 w-9 shrink-0 items-center justify-center rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)]"
+        className="flex size-10 shrink-0 items-center justify-center rounded-md md:hidden"
       >
-        <BrandMark size={20} isPlaying={playing} />
+        <BrandMark size={25} isPlaying={playing} />
       </button>
 
       {/* Search Bar + Suggestions */}
@@ -437,14 +441,32 @@ export function StudioTopBar({
               className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer"
               onSelect={() => onNavigate("Studio")}
             >
-              LUMA Studio &amp; Founder Pass
+              Studio
             </DropdownMenuItem>
             <DropdownMenuItem
               className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer"
               onSelect={onOpenProfileModal}
             >
-              Manage listeners &amp; Google sync
+              Listeners &amp; Google
             </DropdownMenuItem>
+            <DropdownMenuLabel className="px-3 py-1.5 text-[10px] font-normal leading-relaxed text-zinc-500">
+              Google sync · {googleAccountStatusLabel}
+            </DropdownMenuLabel>
+            <DropdownMenuItem
+              className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer"
+              disabled={googleReconnectBusy}
+              onSelect={onConnectGoogle}
+            >
+              {googleReconnectLabel}
+            </DropdownMenuItem>
+            {onDisconnectGoogle && (
+              <DropdownMenuItem
+                className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer"
+                onSelect={onDisconnectGoogle}
+              >
+                Disconnect Google account
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem
               className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer"
               onSelect={onOpenSettings}
@@ -455,7 +477,7 @@ export function StudioTopBar({
               className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer"
               onSelect={onOpenReportCenter}
             >
-              Report a problem or idea
+              Send feedback
             </DropdownMenuItem>
             {canManageReports && (
               <DropdownMenuItem
@@ -467,34 +489,12 @@ export function StudioTopBar({
                 </a>
               </DropdownMenuItem>
             )}
-            <DropdownMenuSeparator
-              className={darkMode ? "my-1 h-px bg-zinc-800" : "my-1 h-px bg-zinc-200"}
-            />
-            {viewer ? (
-              <DropdownMenuItem
-                asChild
-                className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer"
-              >
-                <a href="/signout-with-chatgpt?return_to=/" target="_top">
-                  Sign out
-                </a>
-              </DropdownMenuItem>
-            ) : (
+            {viewer && (
               <>
-                <DropdownMenuItem
-                  className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer"
-                  onSelect={onSwitchListener}
-                >
-                  Switch listener
+                <DropdownMenuSeparator className={darkMode ? "my-1 h-px bg-zinc-800" : "my-1 h-px bg-zinc-200"} />
+                <DropdownMenuItem asChild className="rounded-[4px] px-3 py-2 text-xs font-medium cursor-pointer">
+                  <a href="/signout-with-chatgpt?return_to=/" target="_top">Sign out</a>
                 </DropdownMenuItem>
-                {hasGoogleAccount && (
-                  <DropdownMenuItem
-                    className="rounded-[4px] px-3 py-2 text-xs font-medium text-[var(--luma-pink)] cursor-pointer"
-                    onSelect={onDisconnectGoogle}
-                  >
-                    Disconnect Google account
-                  </DropdownMenuItem>
-                )}
               </>
             )}
           </DropdownMenuContent>

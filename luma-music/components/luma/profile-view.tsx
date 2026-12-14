@@ -38,6 +38,7 @@ type ProfileViewProps = {
   email: string;
   googleSyncNotice: string;
   googleSessionExpired: boolean;
+  googleReconnectBusy: boolean;
   onReconnectGoogle: () => void;
   avatar: string;
   accent: string;
@@ -111,6 +112,7 @@ export function ProfileView({
   email,
   googleSyncNotice,
   googleSessionExpired,
+  googleReconnectBusy,
   onReconnectGoogle,
   avatar,
   accent,
@@ -212,8 +214,8 @@ export function ProfileView({
             <p className="listener-profile-email">{email || "Your library is stored on this device."}</p>
             <p className="listener-profile-handle">LUMA LISTENER · PERSONAL LIBRARY</p>
             <p className="listener-profile-lead">{topArtist ? `${topArtist} leads your sound` : "Your listening shapes this profile."}</p>
-            {googleSessionExpired && <div className="listener-profile-google-expired" role="alert"><span>Google session expired — Reconnect Google</span><button type="button" onClick={onReconnectGoogle}>Reconnect Google</button></div>}
-            {!googleSessionExpired && googleSyncNotice && <div className="listener-profile-google-sync" role="status"><span>{googleSyncNotice}</span><button type="button" onClick={onReconnectGoogle}>Connect / sync Google</button></div>}
+            {googleSessionExpired && <div className="listener-profile-google-expired" role="alert"><span>Google session expired</span><button type="button" disabled={googleReconnectBusy} onClick={onReconnectGoogle}>{googleReconnectBusy ? "Checking Google…" : "Reconnect Google"}</button></div>}
+            {!googleSessionExpired && googleSyncNotice && <div className="listener-profile-google-sync" role="status"><span>{googleSyncNotice}</span><button type="button" disabled={googleReconnectBusy} onClick={onReconnectGoogle}>{googleReconnectBusy ? "Checking Google…" : "Connect / sync Google"}</button></div>}
           </div>
           <div className="listener-profile-hero-actions">
             <button type="button" className="listener-profile-secondary-action" aria-pressed={publicStats} onClick={onTogglePublicStats}>

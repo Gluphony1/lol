@@ -134,23 +134,52 @@ class _StudioViewState extends State<StudioView> {
                     children: [
                       Text(
                         'Studio',
-                        style: Theme.of(context).textTheme.displayMedium,
+                        style: Theme.of(context).textTheme.headlineMedium
+                            ?.copyWith(
+                              fontSize: 28,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: -.4,
+                            ),
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 2),
                       Text(
-                        'Choose a preview area. Its controls appear below and update the app live.',
+                        'Colors, cards, and player look.',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     ],
                   ),
                 ),
-                OutlinedButton.icon(
-                  onPressed: () {
-                    unawaited(HapticFeedback.lightImpact());
-                    widget.onResetDefaults();
-                  },
-                  icon: const Icon(Icons.restart_alt_rounded, size: 17),
-                  label: const Text('Reset'),
+                Material(
+                  color: LumaTokens.of(context).surfaceRaised,
+                  borderRadius: BorderRadius.circular(10),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () {
+                      unawaited(HapticFeedback.lightImpact());
+                      widget.onResetDefaults();
+                    },
+                    borderRadius: BorderRadius.circular(10),
+                    child: const Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.restart_alt_rounded, size: 16),
+                          SizedBox(width: 5),
+                          Text(
+                            'Reset',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -159,7 +188,7 @@ class _StudioViewState extends State<StudioView> {
         SliverPersistentHeader(
           pinned: true,
           delegate: _StudioPreviewHeaderDelegate(
-            height: 164,
+            height: 186,
             child: Padding(
               padding: const EdgeInsets.fromLTRB(18, 4, 18, 8),
               child: _livePreviewCard(
@@ -176,242 +205,246 @@ class _StudioViewState extends State<StudioView> {
           sliver: SliverList(
             delegate: SliverChildListDelegate([
               if (_previewTab == _StudioPreviewTab.appLook) ...[
-                const SizedBox(height: 22),
-                _sectionHeader(
+                const SizedBox(height: 16),
+                _settingGroup(
                   context,
-                  'Signature themes',
-                  description: 'Apply a coordinated look to surfaces, cards, artwork, and player controls.',
-                  scope: 'App look · Rows & cards · Player',
-                ),
-                const SizedBox(height: 10),
-                _presetsGrid(context, theme, activeAccent),
-                const SizedBox(height: 22),
-                _sectionHeader(
-                  context,
-                  'App background',
+                  theme: theme,
+                  title: 'Quick themes',
                   description:
-                      'Changes the background and panels throughout Luma.',
-                  scope: 'Browse · Search · Library · More · Player',
+                      'One-tap styles for backgrounds, cards, and player.',
+                  child: _presetsGrid(context, theme, activeAccent),
                 ),
-                const SizedBox(height: 10),
-                _surfaceSelector(context, theme, activeAccent),
-                const SizedBox(height: 22),
+                const SizedBox(height: 14),
+                _settingGroup(
+                  context,
+                  theme: theme,
+                  title: 'App background',
+                  description:
+                      'Changes surfaces and panels throughout Luma.',
+                  child: _surfaceSelector(context, theme, activeAccent),
+                ),
+                const SizedBox(height: 14),
                 _sectionHeader(
                   context,
                   'Accent color',
                   description:
                       'Sets the accent used by controls and playback progress.',
-                  scope: 'Browse · Search · Library · More · Player',
                 ),
                 const SizedBox(height: 10),
                 _accentControls(context, theme, activeAccent),
               ],
               if (_previewTab == _StudioPreviewTab.appLook ||
                   _previewTab == _StudioPreviewTab.rowsCards) ...[
-                const SizedBox(height: 22),
-                _sectionHeader(
+                const SizedBox(height: 14),
+                _settingGroup(
                   context,
-                  'Card finish',
+                  theme: theme,
+                  title: 'Card finish',
                   description:
-                      'Changes the fill and border of cards and song rows.',
-                  scope: 'App look · Rows & cards',
-                ),
-                const SizedBox(height: 10),
-                _segmentedChips<CardFinish>(
-                  values: CardFinish.values,
-                  selected: theme.cardFinish,
-                  accent: activeAccent,
-                  labelOf: (v) => switch (v) {
-                    CardFinish.matte => 'Matte',
-                    CardFinish.glass => 'Glass',
-                    CardFinish.bordered => 'Bordered',
-                    CardFinish.tinted => 'Tinted',
-                  },
-                  onSelected: (v) => _applyTheme(theme.copyWith(cardFinish: v)),
+                      'Changes the fill of cards and song rows.',
+                  child: _segmentedChips<CardFinish>(
+                    values: CardFinish.values,
+                    selected: theme.cardFinish,
+                    accent: activeAccent,
+                    labelOf: (v) => switch (v) {
+                      CardFinish.matte => 'Matte',
+                      CardFinish.glass => 'Glass',
+                      CardFinish.bordered => 'Bordered',
+                      CardFinish.tinted => 'Tinted',
+                    },
+                    onSelected: (v) => _applyTheme(theme.copyWith(cardFinish: v)),
+                  ),
                 ),
               ],
               if (_previewTab == _StudioPreviewTab.rowsCards ||
                   _previewTab == _StudioPreviewTab.player) ...[
-                const SizedBox(height: 20),
-                _sectionHeader(
+                const SizedBox(height: 14),
+                _settingGroup(
                   context,
-                  'Cover frame',
-                  description: 'Changes the corners of artwork in rows, cards, and the player.',
-                  scope: 'Rows & cards · Player',
-                ),
-                const SizedBox(height: 10),
-                _segmentedChips<CoverFrameStyle>(
-                  values: CoverFrameStyle.values,
-                  selected: theme.coverFrame,
-                  accent: activeAccent,
-                  labelOf: (v) => switch (v) {
-                    CoverFrameStyle.rounded => 'Rounded',
-                    CoverFrameStyle.sharp => 'Sharp',
-                    CoverFrameStyle.squircle => 'Squircle',
-                    CoverFrameStyle.vinyl => 'Vinyl',
-                  },
-                  onSelected: (v) => _applyTheme(theme.copyWith(coverFrame: v)),
+                  theme: theme,
+                  title: 'Cover frame',
+                  description:
+                      'Changes artwork corners across rows, cards, and player.',
+                  child: _segmentedChips<CoverFrameStyle>(
+                    values: CoverFrameStyle.values,
+                    selected: theme.coverFrame,
+                    accent: activeAccent,
+                    labelOf: (v) => switch (v) {
+                      CoverFrameStyle.rounded => 'Rounded',
+                      CoverFrameStyle.sharp => 'Sharp',
+                      CoverFrameStyle.squircle => 'Squircle',
+                      CoverFrameStyle.vinyl => 'Vinyl',
+                    },
+                    onSelected: (v) => _applyTheme(theme.copyWith(coverFrame: v)),
+                  ),
                 ),
               ],
-              const SizedBox(height: 20),
-              _sectionHeader(
+              const SizedBox(height: 14),
+              _settingGroup(
                 context,
-                'Corner geometry',
-                description:
-                    'Sets the corner shape used by panels and controls.',
-                scope: 'App look · Rows & cards · Player',
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    child: _segmentedChips<CornerStyle>(
-                      values: CornerStyle.values,
-                      selected: theme.cornerStyle,
-                      accent: activeAccent,
-                      labelOf: (v) => switch (v) {
-                        CornerStyle.soft => 'Soft',
-                        CornerStyle.pill => 'Pill',
-                        CornerStyle.crisp => 'Crisp',
-                      },
-                      onSelected: (v) =>
-                          _applyTheme(theme.copyWith(cornerStyle: v)),
-                    ),
-                  ),
-                ],
+                theme: theme,
+                title: 'Corner geometry',
+                description: 'Sets the corner shape used by panels and buttons.',
+                child: _segmentedChips<CornerStyle>(
+                  values: CornerStyle.values,
+                  selected: theme.cornerStyle,
+                  accent: activeAccent,
+                  labelOf: (v) => switch (v) {
+                    CornerStyle.soft => 'Soft',
+                    CornerStyle.pill => 'Pill',
+                    CornerStyle.crisp => 'Crisp',
+                  },
+                  onSelected: (v) => _applyTheme(theme.copyWith(cornerStyle: v)),
+                ),
               ),
               if (_previewTab == _StudioPreviewTab.player) ...[
-                const SizedBox(height: 10),
-                _sectionHeader(
+                const SizedBox(height: 14),
+                _settingGroup(
                   context,
-                  'Player backdrop',
-                  description: 'Sets how softly the current accent appears behind the artwork.',
-                  scope: 'Player',
+                  theme: theme,
+                  title: 'Player backdrop',
+                  description:
+                      'Sets how softly artwork tint appears in Now Playing.',
+                  child: _segmentedChips<GlowLevel>(
+                    values: GlowLevel.values,
+                    selected: theme.glowLevel,
+                    accent: activeAccent,
+                    labelOf: (v) => switch (v) {
+                      GlowLevel.off => 'Off',
+                      GlowLevel.subtle => 'Subtle',
+                      GlowLevel.vibrant => 'Vibrant',
+                      GlowLevel.neon => 'Neon',
+                    },
+                    onSelected: (v) => _applyTheme(theme.copyWith(glowLevel: v)),
+                  ),
                 ),
-                const SizedBox(height: 10),
-                _segmentedChips<GlowLevel>(
-                  values: GlowLevel.values,
-                  selected: theme.glowLevel,
-                  accent: activeAccent,
-                  labelOf: (v) => switch (v) {
-                    GlowLevel.off => 'Off',
-                    GlowLevel.subtle => 'Subtle',
-                    GlowLevel.vibrant => 'Vibrant',
-                    GlowLevel.neon => 'Neon',
-                  },
-                  onSelected: (v) => _applyTheme(theme.copyWith(glowLevel: v)),
-                ),
-                const SizedBox(height: 20),
-                _sectionHeader(
+                const SizedBox(height: 14),
+                _settingGroup(
                   context,
-                  'Seek bar style',
-                  description: 'Changes the progress line in the mini player and full player.',
-                  scope: 'Mini player · Player',
-                ),
-                const SizedBox(height: 10),
-                _segmentedChips<StudioSeekbarMode>(
-                  values: StudioSeekbarMode.values,
-                  selected: theme.seekbarMode,
-                  accent: activeAccent,
-                  labelOf: (v) => switch (v) {
-                    StudioSeekbarMode.wave => 'Wave',
-                    StudioSeekbarMode.glow => 'Bars',
-                    StudioSeekbarMode.clean => 'Line',
-                  },
-                  onSelected: (v) =>
-                      _applyTheme(theme.copyWith(seekbarMode: v)),
+                  theme: theme,
+                  title: 'Seek bar style',
+                  description:
+                      'Changes the progress line in mini and full players.',
+                  child: _segmentedChips<StudioSeekbarMode>(
+                    values: StudioSeekbarMode.values,
+                    selected: theme.seekbarMode,
+                    accent: activeAccent,
+                    labelOf: (v) => switch (v) {
+                      StudioSeekbarMode.wave => 'Wave',
+                      StudioSeekbarMode.glow => 'Bars',
+                      StudioSeekbarMode.clean => 'Line',
+                    },
+                    onSelected: (v) =>
+                        _applyTheme(theme.copyWith(seekbarMode: v)),
+                  ),
                 ),
               ],
               if (_previewTab == _StudioPreviewTab.rowsCards) ...[
-                const SizedBox(height: 12),
-                _sectionHeader(
+                const SizedBox(height: 14),
+                _settingGroup(
                   context,
-                  'Library row density',
-                  description:
-                      'Changes the height of song rows in your library.',
-                  scope: 'Rows & cards · Library',
-                ),
-                const SizedBox(height: 10),
-                _segmentedChips<StudioRowDensity>(
-                  values: StudioRowDensity.values,
-                  selected: theme.rowDensity,
-                  accent: activeAccent,
-                  labelOf: (v) => switch (v) {
-                    StudioRowDensity.standard => 'Standard (64px)',
-                    StudioRowDensity.compact => 'Compact (54px)',
-                  },
-                  onSelected: (v) => _applyTheme(theme.copyWith(rowDensity: v)),
+                  theme: theme,
+                  title: 'Library row density',
+                  description: 'Changes song row height in Library.',
+                  child: _segmentedChips<StudioRowDensity>(
+                    values: StudioRowDensity.values,
+                    selected: theme.rowDensity,
+                    accent: activeAccent,
+                    labelOf: (v) => switch (v) {
+                      StudioRowDensity.standard => 'Standard (64px)',
+                      StudioRowDensity.compact => 'Compact (54px)',
+                    },
+                    onSelected: (v) => _applyTheme(theme.copyWith(rowDensity: v)),
+                  ),
                 ),
               ],
               if (_previewTab == _StudioPreviewTab.player) ...[
-                const SizedBox(height: 12),
-                _sectionHeader(
+                const SizedBox(height: 14),
+                _settingGroup(
                   context,
-                  'Playback speed',
+                  theme: theme,
+                  title: 'Playback speed',
                   description: 'Sets the speed used when playing tracks.',
-                  scope: 'Playback audio',
+                  child: _segmentedChips<double>(
+                    values: const <double>[0.85, 1.0, 1.15, 1.25],
+                    selected: theme.playbackRate,
+                    accent: activeAccent,
+                    labelOf: (v) => '${v.toStringAsFixed(v == 1 ? 0 : 2)}×',
+                    onSelected: (v) =>
+                        _applyTheme(theme.copyWith(playbackRate: v)),
+                  ),
                 ),
-                const SizedBox(height: 10),
-                _segmentedChips<double>(
-                  values: const <double>[0.85, 1.0, 1.15, 1.25],
-                  selected: theme.playbackRate,
-                  accent: activeAccent,
-                  labelOf: (v) => '${v.toStringAsFixed(v == 1 ? 0 : 2)}×',
-                  onSelected: (v) =>
-                      _applyTheme(theme.copyWith(playbackRate: v)),
-                ),
-                const SizedBox(height: 12),
-                _sectionHeader(
+                const SizedBox(height: 14),
+                _settingGroup(
                   context,
-                  'Equalizer preset',
-                  description:
-                      'Selects the sound balance applied during playback.',
-                  scope: 'Playback audio',
-                ),
-                const SizedBox(height: 10),
-                _segmentedChips<LumaEqPreset>(
-                  values: LumaEqPreset.values,
-                  selected: theme.eqPreset,
-                  accent: activeAccent,
-                  labelOf: (v) => switch (v) {
-                    LumaEqPreset.balanced => 'Flat',
-                    LumaEqPreset.bass => 'Bass+',
-                    LumaEqPreset.vocal => 'Vocal',
-                    LumaEqPreset.club => 'Club',
-                  },
-                  onSelected: (v) => _applyTheme(theme.copyWith(eqPreset: v)),
+                  theme: theme,
+                  title: 'Equalizer preset',
+                  description: 'Selects the sound profile applied during playback.',
+                  child: _segmentedChips<LumaEqPreset>(
+                    values: LumaEqPreset.values,
+                    selected: theme.eqPreset,
+                    accent: activeAccent,
+                    labelOf: (v) => switch (v) {
+                      LumaEqPreset.balanced => 'Flat',
+                      LumaEqPreset.bass => 'Bass+',
+                      LumaEqPreset.vocal => 'Vocal',
+                      LumaEqPreset.club => 'Club',
+                    },
+                    onSelected: (v) => _applyTheme(theme.copyWith(eqPreset: v)),
+                  ),
                 ),
               ],
               const SizedBox(height: 16),
-              OutlinedButton.icon(
-                onPressed: () async {
-                  unawaited(HapticFeedback.selectionClick());
-                  final payload = jsonEncode(<String, Object>{
-                    'version': 1,
-                    'surface': theme.surfaceTheme.name,
-                    'cardFinish': theme.cardFinish.name,
-                    'coverFrame': theme.coverFrame.name,
-                    'cornerStyle': theme.cornerStyle.name,
-                    'glowLevel': theme.glowLevel.name,
-                    'seekbarMode': theme.seekbarMode.name,
-                    'rowDensity': theme.rowDensity.name,
-                    'eqPreset': theme.eqPreset.name,
-                    'playbackRate': theme.playbackRate,
-                    'customAccent': _colorToHex(theme.customAccent),
-                    'dynamicAlbumAccent': theme.dynamicAlbumAccent,
-                  });
-                  await Clipboard.setData(
-                    ClipboardData(text: 'luma-theme:$payload'),
-                  );
-                  if (!context.mounted) return;
-                  ScaffoldMessenger.of(context)
-                    ..hideCurrentSnackBar()
-                    ..showSnackBar(
-                      const SnackBar(content: Text('Studio preset copied')),
-                    );
-                },
-                icon: const Icon(Icons.copy_rounded, size: 17),
-                label: const Text('Copy my Studio theme preset'),
+              SizedBox(
+                height: 46,
+                child: Material(
+                  color: LumaTokens.of(context).surfaceRaised,
+                  borderRadius: BorderRadius.circular(12),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () async {
+                      unawaited(HapticFeedback.selectionClick());
+                      final payload = jsonEncode(<String, Object>{
+                        'version': 1,
+                        'surface': theme.surfaceTheme.name,
+                        'cardFinish': theme.cardFinish.name,
+                        'coverFrame': theme.coverFrame.name,
+                        'cornerStyle': theme.cornerStyle.name,
+                        'glowLevel': theme.glowLevel.name,
+                        'seekbarMode': theme.seekbarMode.name,
+                        'rowDensity': theme.rowDensity.name,
+                        'eqPreset': theme.eqPreset.name,
+                        'playbackRate': theme.playbackRate,
+                        'customAccent': _colorToHex(theme.customAccent),
+                        'dynamicAlbumAccent': theme.dynamicAlbumAccent,
+                      });
+                      await Clipboard.setData(
+                        ClipboardData(text: 'luma-theme:$payload'),
+                      );
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context)
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(
+                          const SnackBar(content: Text('Studio preset copied')),
+                        );
+                    },
+                    borderRadius: BorderRadius.circular(12),
+                    child: const Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(Icons.copy_rounded, size: 17),
+                        SizedBox(width: 8),
+                        Text(
+                          'Copy Studio theme preset',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
             ]),
           ),
@@ -420,45 +453,41 @@ class _StudioViewState extends State<StudioView> {
     );
   }
 
+  Widget _settingGroup(
+    BuildContext context, {
+    required LumaVisualTheme theme,
+    required String title,
+    required String description,
+    required Widget child,
+  }) => Container(
+    padding: const EdgeInsets.all(14),
+    decoration: BoxDecoration(
+      color: theme.surfaceColor(widget.artworkAccent),
+      borderRadius: BorderRadius.circular(12),
+    ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _sectionHeader(context, title, description: description),
+        const SizedBox(height: 10),
+        child,
+      ],
+    ),
+  );
+
   Widget _sectionHeader(
     BuildContext context,
     String title, {
     required String description,
-    required String scope,
   }) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Wrap(
-        spacing: 8,
-        runSpacing: 6,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          Text(
-            title,
-            style: Theme.of(context).textTheme.titleMedium
-                ?.copyWith(fontWeight: FontWeight.w800),
-          ),
-          ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 260),
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                border: Border.all(color: LumaColors.border),
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                child: Text(
-                  'Affects: $scope',
-                  softWrap: true,
-                  style: Theme.of(context).textTheme.labelSmall
-                      ?.copyWith(color: LumaColors.muted),
-                ),
-              ),
-            ),
-          ),
-        ],
+      Text(
+        title,
+        style: Theme.of(context).textTheme.titleMedium
+            ?.copyWith(fontWeight: FontWeight.w700),
       ),
-      const SizedBox(height: 3),
+      const SizedBox(height: 2),
       Text(
         description,
         style: Theme.of(context).textTheme.bodySmall
@@ -481,8 +510,11 @@ class _StudioViewState extends State<StudioView> {
     return Container(
       decoration: BoxDecoration(
         color: theme.surfaceColor(widget.artworkAccent),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: LumaColors.border),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: Colors.white.withValues(alpha: .08),
+          width: 0.6,
+        ),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
       child: Column(
@@ -519,30 +551,38 @@ class _StudioViewState extends State<StudioView> {
                   for (final tab in _StudioPreviewTab.values) ...[
                     if (tab != _StudioPreviewTab.appLook)
                       const SizedBox(width: 6),
-                    ChoiceChip(
-                      label: Text(switch (tab) {
-                        _StudioPreviewTab.appLook => 'App look',
-                        _StudioPreviewTab.rowsCards => 'Rows & cards',
-                        _StudioPreviewTab.player => 'Player',
-                      }),
-                      selected: _previewTab == tab,
-                      showCheckmark: false,
-                      visualDensity: VisualDensity.compact,
-                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      labelStyle: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w700,
-                        color: _previewTab == tab
-                            ? LumaColors.ink
-                            : LumaColors.muted,
+                    Material(
+                      color: _previewTab == tab
+                          ? LumaColors.ink
+                          : Colors.white.withValues(alpha: .08),
+                      borderRadius: BorderRadius.circular(8),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: () => setState(() => _previewTab = tab),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          child: Text(
+                            switch (tab) {
+                              _StudioPreviewTab.appLook => 'App look',
+                              _StudioPreviewTab.rowsCards => 'Rows & cards',
+                              _StudioPreviewTab.player => 'Player',
+                            },
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: _previewTab == tab
+                                  ? FontWeight.w700
+                                  : FontWeight.w600,
+                              color: _previewTab == tab
+                                  ? Colors.black
+                                  : LumaColors.ink,
+                            ),
+                          ),
+                        ),
                       ),
-                      side: BorderSide(
-                        color: _previewTab == tab
-                            ? activeAccent
-                            : LumaColors.border,
-                      ),
-                      selectedColor: activeAccent.withValues(alpha: .12),
-                      onSelected: (_) => setState(() => _previewTab = tab),
                     ),
                   ],
                 ],
@@ -852,18 +892,39 @@ class _StudioViewState extends State<StudioView> {
             final swatch = theme
                 .copyWith(surfaceTheme: option)
                 .canvasColor(widget.artworkAccent);
-            return ChoiceChip(
-              avatar: CircleAvatar(backgroundColor: swatch, radius: 8),
-              label: Text(label),
-              selected: selected,
-              showCheckmark: false,
-              selectedColor: activeAccent.withValues(alpha: .16),
-              labelStyle: TextStyle(
-                color: selected ? activeAccent : LumaColors.ink,
-                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            return Material(
+              color: selected
+                  ? LumaColors.ink
+                  : theme.canvasColor(widget.artworkAccent),
+              borderRadius: BorderRadius.circular(8),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () =>
+                    _applyTheme(theme.copyWith(surfaceTheme: option)),
+                borderRadius: BorderRadius.circular(8),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 7,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircleAvatar(backgroundColor: swatch, radius: 6),
+                      const SizedBox(width: 7),
+                      Text(
+                        label,
+                        style: TextStyle(
+                          color: selected ? Colors.black : LumaColors.ink,
+                          fontSize: 12.5,
+                          fontWeight:
+                              selected ? FontWeight.w700 : FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-              onSelected: (_) =>
-                  _applyTheme(theme.copyWith(surfaceTheme: option)),
             );
           },
         ),
@@ -875,11 +936,10 @@ class _StudioViewState extends State<StudioView> {
     LumaVisualTheme theme,
     Color activeAccent,
   ) => Container(
-    padding: const EdgeInsets.all(12),
+    padding: const EdgeInsets.all(14),
     decoration: BoxDecoration(
       color: theme.surfaceColor(widget.artworkAccent),
-      borderRadius: BorderRadius.circular(theme.controlRadius),
-      border: Border.all(color: LumaColors.border),
+      borderRadius: BorderRadius.circular(12),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -942,10 +1002,31 @@ class _StudioViewState extends State<StudioView> {
               style: Theme.of(context).textTheme.labelLarge,
             ),
             const Spacer(),
-            OutlinedButton.icon(
-              onPressed: () => _openAccentWheel(theme),
-              icon: const Icon(Icons.color_lens_outlined, size: 17),
-              label: const Text('Hex wheel'),
+            Material(
+              color: theme.canvasColor(widget.artworkAccent),
+              borderRadius: BorderRadius.circular(8),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => _openAccentWheel(theme),
+                borderRadius: BorderRadius.circular(8),
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.color_lens_outlined, size: 16),
+                      SizedBox(width: 6),
+                      Text(
+                        'Hex wheel',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ],
         ),
@@ -1004,16 +1085,28 @@ class _StudioViewState extends State<StudioView> {
     runSpacing: 8,
     children: [
       for (final value in values)
-        ChoiceChip(
-          label: Text(labelOf(value)),
-          selected: value == selected,
-          showCheckmark: false,
-          selectedColor: accent.withValues(alpha: .16),
-          labelStyle: TextStyle(
-            color: value == selected ? accent : LumaColors.ink,
-            fontWeight: value == selected ? FontWeight.w700 : FontWeight.w500,
+        Material(
+          color: value == selected
+              ? LumaColors.ink
+              : Colors.white.withValues(alpha: .07),
+          borderRadius: BorderRadius.circular(8),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => onSelected(value),
+            borderRadius: BorderRadius.circular(8),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              child: Text(
+                labelOf(value),
+                style: TextStyle(
+                  color: value == selected ? Colors.black : LumaColors.ink,
+                  fontSize: 12.5,
+                  fontWeight:
+                      value == selected ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+            ),
           ),
-          onSelected: (_) => onSelected(value),
         ),
     ],
   );
@@ -1041,7 +1134,7 @@ class _StudioPreviewHeaderDelegate extends SliverPersistentHeaderDelegate {
     bool overlapsContent,
   ) => ColoredBox(
     color: LumaTokens.of(context).canvas,
-    child: SizedBox.expand(child: child),
+    child: ClipRect(child: SizedBox.expand(child: child)),
   );
 
   @override

@@ -171,8 +171,8 @@ class LumaTokens extends ThemeExtension<LumaTokens> {
 abstract final class LumaRadii {
   static const artwork = 8.0;
   static const playlistRow = 6.0;
-  static const control = 12.0;
-  static const card = 16.0;
+  static const control = 10.0;
+  static const card = 12.0;
   static const playerControl = 18.0;
   static const playerPanel = 24.0;
   static const signalBar = 2.0;
@@ -191,7 +191,7 @@ abstract final class LumaTypography {
 }
 
 abstract final class LumaLayout {
-  static const miniPlayerHeight = 68.0;
+  static const miniPlayerHeight = 66.0;
   static const playerCoverWidthFraction = .78;
   static const compactPlayerCoverWidthFraction = .62;
   static const compactPlayerCoverHeightFraction = .34;
@@ -349,10 +349,10 @@ abstract final class LumaTheme {
         modalBackgroundColor: LumaColors.surface,
         surfaceTintColor: Colors.transparent,
         showDragHandle: true,
-        dragHandleColor: LumaColors.muted,
+        dragHandleColor: Color(0x4DFFFFFF),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(
-            top: Radius.circular(LumaRadii.card),
+            top: Radius.circular(18),
           ),
         ),
       ),
@@ -360,12 +360,12 @@ abstract final class LumaTheme {
         backgroundColor: LumaColors.surface,
         surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.all(Radius.circular(LumaRadii.card)),
+          borderRadius: BorderRadius.all(Radius.circular(14)),
         ),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: LumaColors.surface,
+        fillColor: LumaColors.surfaceRaised,
         contentPadding: const EdgeInsets.symmetric(
           horizontal: 16,
           vertical: 14,
@@ -373,11 +373,11 @@ abstract final class LumaTheme {
         hintStyle: const TextStyle(color: LumaColors.muted),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(LumaRadii.control),
-          borderSide: const BorderSide(color: LumaColors.border),
+          borderSide: BorderSide.none,
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(LumaRadii.control),
-          borderSide: const BorderSide(color: LumaColors.muted),
+          borderSide: const BorderSide(color: LumaColors.border),
         ),
       ),
       dividerTheme: const DividerThemeData(
@@ -406,8 +406,27 @@ abstract final class LumaTheme {
         surfaceTintColor: Colors.transparent,
         textStyle: TextStyle(color: LumaColors.ink, fontSize: 14),
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.all(Radius.circular(LumaRadii.control)),
-          side: BorderSide(color: LumaColors.border),
+          borderRadius: BorderRadius.all(Radius.circular(12)),
+          side: BorderSide(color: Color(0x66262A33), width: 0.6),
+        ),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: LumaColors.surfaceRaised,
+        elevation: 4,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        contentTextStyle: const TextStyle(
+          fontFamily: 'LumaSans',
+          color: LumaColors.ink,
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+        ),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(
+            color: LumaColors.border.withValues(alpha: .55),
+            width: 0.6,
+          ),
         ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(

@@ -14,6 +14,8 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import com.chaquo.python.Python
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -48,8 +50,9 @@ class MainActivity : AudioServiceActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "luma/native")
-            .setMethodCallHandler { call, result -> handleMethod(call, result) }
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "luma/native")
+        activeChannel = channel
+        channel.setMethodCallHandler { call, result -> handleMethod(call, result) }
     }
 
     private fun handleMethod(call: MethodCall, result: MethodChannel.Result) {
@@ -60,7 +63,120 @@ class MainActivity : AudioServiceActivity() {
             "getAudioArtwork" -> getAudioArtwork(call, result)
             "readAudioId3Tag" -> readAudioId3Tag(call, result)
             "compressScreenshotJpeg" -> compressScreenshotJpeg(call, result)
+            "startDownloadNotification", "updateDownloadNotification" -> {
+                updateDownloadNotification(call)
+                result.success(null)
+            }
+            "stopDownloadNotification" -> {
+                stopDownloadNotification()
+                result.success(null)
+            }
+            "getAppBuildInfo" -> getAppBuildInfo(result)
+            "canRequestPackageInstalls" -> {
+                val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                    packageManager.canRequestPackageInstalls()
+                result.success(allowed)
+            }
+            "openUnknownSourcesSettings" -> {
+                openUnknownSourcesSettings()
+                result.success(null)
+            }
+            "installDownloadedApk" -> installDownloadedApk(call, result)
             else -> result.notImplemented()
+        }
+    }
+
+    private fun updateDownloadNotification(call: MethodCall) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_PERMISSION_REQUEST,
+            )
+            return
+        }
+        val intent = Intent(this, LumaDownloadForegroundService::class.java).apply {
+            action = LumaDownloadForegroundService.ACTION_START_OR_UPDATE
+            putExtra(LumaDownloadForegroundService.EXTRA_LABEL, call.argument<String>("label") ?: "Offline library")
+            putExtra(LumaDownloadForegroundService.EXTRA_COMPLETED, call.argument<Int>("completed") ?: 0)
+            putExtra(LumaDownloadForegroundService.EXTRA_TOTAL, call.argument<Int>("total") ?: 0)
+            putExtra(LumaDownloadForegroundService.EXTRA_TITLE, call.argument<String>("title") ?: "")
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+
+    private fun stopDownloadNotification() {
+        val intent = Intent(this, LumaDownloadForegroundService::class.java).apply {
+            action = LumaDownloadForegroundService.ACTION_STOP
+        }
+        startService(intent)
+    }
+
+    private fun getAppBuildInfo(result: MethodChannel.Result) {
+        try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                info.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                info.versionCode.toLong()
+            }
+            result.success(
+                mapOf(
+                    "packageName" to packageName,
+                    "versionName" to (info.versionName ?: ""),
+                    "versionCode" to versionCode.toInt(),
+                ),
+            )
+        } catch (error: Exception) {
+            result.error("build_info", error.message ?: "Could not read build info.", null)
+        }
+    }
+
+    private fun openUnknownSourcesSettings() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName"),
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        }
+    }
+
+    private fun installDownloadedApk(call: MethodCall, result: MethodChannel.Result) {
+        val path = call.argument<String>("path")?.trim().orEmpty()
+        if (path.isEmpty()) {
+            result.error("invalid_apk", "APK path is missing.", null)
+            return
+        }
+        try {
+            val updatesDir = File(cacheDir, "apk-updates").canonicalFile
+            val apkFile = File(path).canonicalFile
+            if (!apkFile.path.startsWith(updatesDir.path + File.separator) || !apkFile.exists()) {
+                result.error("invalid_apk", "APK file is outside the update cache or missing.", null)
+                return
+            }
+            val archiveInfo = packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            if (archiveInfo == null || archiveInfo.packageName != packageName) {
+                result.error("invalid_apk", "Downloaded APK does not match Luma Music.", null)
+                return
+            }
+            val contentUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+            result.success(true)
+        } catch (error: Exception) {
+            result.error("install_failed", error.message ?: "Could not launch Android installer.", null)
         }
     }
 
@@ -554,6 +670,7 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun onDestroy() {
+        activeChannel = null
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -561,5 +678,14 @@ class MainActivity : AudioServiceActivity() {
     companion object {
         private const val AUDIO_PERMISSION_REQUEST = 2001
         private const val AUDIO_PICKER_REQUEST = 2002
+        private const val NOTIFICATION_PERMISSION_REQUEST = 2003
+        @Volatile private var activeChannel: MethodChannel? = null
+
+        fun notifyCancelDownload() {
+            val channel = activeChannel ?: return
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                channel.invokeMethod("cancelCollectionDownload", null)
+            }
+        }
     }
 }

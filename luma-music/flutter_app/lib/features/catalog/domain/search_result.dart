@@ -60,6 +60,11 @@ class SearchBundle {
           .toList(growable: false);
 }
 
+/// A delayed typeahead response remains valid when the same query was just
+/// submitted for full results. Different queries must never reuse it.
+bool isSameSearchQuery(String requested, String active) =>
+    requested.trim().toLowerCase() == active.trim().toLowerCase();
+
 /// Keeps the better-ranked typeahead matches at the front of full results,
 /// then appends any additional catalog tracks without repeating video IDs.
 List<Track> mergePreferredSearchTracks({
@@ -69,5 +74,24 @@ List<Track> mergePreferredSearchTracks({
   final seenIds = <String>{};
   return [...preferred, ...catalog]
       .where((track) => track.id.trim().isNotEmpty && seenIds.add(track.id))
+      .toList(growable: false);
+}
+
+/// Keeps the typeahead entity order and removes duplicate artist/album rows
+/// when the complete catalog response arrives.
+List<SearchEntity> mergePreferredSearchEntities({
+  required Iterable<SearchEntity> preferred,
+  required Iterable<SearchEntity> catalog,
+}) {
+  final seenKeys = <String>{};
+  return [...preferred, ...catalog]
+      .where((entity) {
+        final type = entity.type.trim().toLowerCase();
+        final id = entity.id.trim().toLowerCase();
+        final key = id.isNotEmpty
+            ? '$type:$id'
+            : '$type:${entity.title.trim().toLowerCase()}:${entity.artist.trim().toLowerCase()}';
+        return entity.title.trim().isNotEmpty && seenKeys.add(key);
+      })
       .toList(growable: false);
 }

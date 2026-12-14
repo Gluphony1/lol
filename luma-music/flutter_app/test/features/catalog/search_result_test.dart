@@ -14,6 +14,16 @@ Track track(String id) => Track(
 );
 
 void main() {
+  group('isSameSearchQuery', () {
+    test('keeps a delayed suggestion for the submitted query', () {
+      expect(isSameSearchQuery(' Little Death ', 'little death'), isTrue);
+    });
+
+    test('rejects a suggestion after the listener edits to another query', () {
+      expect(isSameSearchQuery('Little Death', 'Little Simz'), isFalse);
+    });
+  });
+
   test(
     'typeahead ranking leads full search and duplicate songs are removed',
     () {
@@ -37,5 +47,26 @@ void main() {
     );
 
     expect(result.map((item) => item.id), ['valid']);
+  });
+
+  test('typeahead artist/album order is kept without catalog duplicates', () {
+    SearchEntity entity(String type, String id, String title) => SearchEntity(
+      type: type,
+      id: id,
+      title: title,
+      artist: 'Artist',
+      cover: '',
+    );
+
+    final result = mergePreferredSearchEntities(
+      preferred: [entity('artist', 'best', 'The Neighbourhood')],
+      catalog: [
+        entity('artist', 'best', 'The Neighbourhood'),
+        entity('artist', 'next', 'The Neighbourhood'),
+        entity('album', 'album', 'I Love You.'),
+      ],
+    );
+
+    expect(result.map((item) => item.id), ['best', 'next', 'album']);
   });
 }

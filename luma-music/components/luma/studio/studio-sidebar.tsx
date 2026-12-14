@@ -88,13 +88,15 @@ export function StudioSidebar({
   const [collapsed, setCollapsed] = useState(false);
 
   useEffect(() => {
+    let active = true;
     try {
       if (window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "true") {
-        setCollapsed(true);
+        queueMicrotask(() => { if (active) setCollapsed(true); });
       }
     } catch {
       /* Ignore storage errors */
     }
+    return () => { active = false; };
   }, []);
 
   const toggleCollapsed = () => {
@@ -134,9 +136,6 @@ export function StudioSidebar({
             <span className="flex items-center gap-2">
               <span className="font-display text-[15px] font-bold tracking-[0.14em] text-[var(--luma-ink)]">
                 LUMA
-              </span>
-              <span className="rounded-[4px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-wider text-[var(--luma-muted)]">
-                {isPlaying ? "ON AIR" : "DECK"}
               </span>
             </span>
           )}
@@ -292,6 +291,7 @@ export function StudioSidebar({
             {LIBRARY_ITEMS.map(({ view, label, icon: Icon }) => {
               const isActive =
                 (activeNav === view && !selectedPlaylistId) ||
+                (view === "Community playlists" && activeNav === "Listener profile") ||
                 (view === "Favorite Songs" && activeNav === "Library" && !selectedPlaylistId);
               const badge =
                 view === "Favorite Songs" && likedCount > 0
@@ -379,6 +379,7 @@ export function StudioSidebar({
                       <button
                         key={playlist.id}
                         type="button"
+                        aria-current={isSelected ? "page" : undefined}
                         onClick={() => onOpenPlaylist(playlist.id)}
                         className={`flex w-full items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs transition-colors ${
                           isSelected

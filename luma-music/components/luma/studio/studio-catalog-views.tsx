@@ -291,8 +291,11 @@ export function StudioTrackTable({
               </span>
 
               {/* Duration (Desktop) */}
-              <span className="hidden md:block text-right font-mono text-xs tabular-nums text-[var(--luma-muted)]">
-                {track.duration}
+              <span
+                className="hidden md:block text-right font-mono text-xs tabular-nums text-[var(--luma-muted)]"
+                aria-label={track.durationSeconds && track.durationSeconds > 0 ? track.duration : "Duration unavailable"}
+              >
+                {track.durationSeconds && track.durationSeconds > 0 ? track.duration : "—"}
               </span>
 
               {/* Row Actions */}
@@ -374,6 +377,7 @@ export interface StudioSearchResultsViewProps {
   query: string;
   searching: boolean;
   searchResultsCurrent: boolean;
+  online: boolean;
   searchCategory: "all" | "songs" | "artists" | "albums";
   searchArtists: SearchEntity[];
   searchAlbums: SearchEntity[];
@@ -386,6 +390,7 @@ export interface StudioSearchResultsViewProps {
   onOpenArtist: (name: string, id?: string) => void;
   onOpenAlbum: (album: SearchEntity) => void;
   onLoadMore: () => void;
+  onRetry: () => void;
   onClearSearch: () => void;
 }
 
@@ -393,6 +398,7 @@ export function StudioSearchResultsView({
   query,
   searching,
   searchResultsCurrent,
+  online,
   searchCategory,
   searchArtists,
   searchAlbums,
@@ -405,6 +411,7 @@ export function StudioSearchResultsView({
   onOpenArtist,
   onOpenAlbum,
   onLoadMore,
+  onRetry,
   onClearSearch,
 }: StudioSearchResultsViewProps) {
   const categories = [
@@ -422,19 +429,19 @@ export function StudioSearchResultsView({
 
   const visibleTracks =
     searchCategory === "all" ? tracks.slice(0, 12) : tracks;
+  const resultCount = categories.find(([id]) => id === searchCategory)?.[2] ?? 0;
+  const showEmpty = searchResultsCurrent && !searching && !searchError && resultCount === 0;
+  const hasMoreEntities = searchCategory === "artists" ? searchHasMore.artists : searchCategory === "albums" && searchHasMore.albums;
 
   return (
     <div className="space-y-6 pb-8">
       <header className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--luma-muted)]">
-            Catalog Search
-          </p>
-          <h1 className="mt-0.5 font-display text-2xl sm:text-3xl font-bold tracking-tight text-[var(--luma-ink)]">
+          <h1 className="break-words font-display text-2xl sm:text-3xl font-bold tracking-tight text-[var(--luma-ink)]">
             Results for “{query}”
           </h1>
         </div>
-        {searching && (
+        {online && searching && (
           <span
             role="status"
             className="font-mono text-xs text-[var(--luma-muted)]"
@@ -464,24 +471,44 @@ export function StudioSearchResultsView({
               }`}
             >
               <span>{label}</span>
-              <span className="font-mono text-[10px] tabular-nums opacity-75">
-                {searching && !searchResultsCurrent ? "…" : count}
-              </span>
+              {searchResultsCurrent && (searchCategory === "all" || searchCategory === "songs" || active) && (
+                <span className="font-mono text-[10px] tabular-nums opacity-75">{count}</span>
+              )}
             </button>
           );
         })}
       </nav>
 
       {/* Loading Skeleton */}
-      {searching && !searchResultsCurrent && (
-        <div className="space-y-2">
+      {online && searching && !searchResultsCurrent && (
+        <div className="space-y-2" aria-hidden="true">
           {Array.from({ length: 6 }, (_, idx) => (
             <div
               key={idx}
-              className="h-14 rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] animate-pulse"
+              className="h-14 rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] motion-safe:animate-pulse"
             />
           ))}
         </div>
+      )}
+
+      {(!online || searchError) && (
+        <div className="community-state" role="status">
+          <p className="font-semibold text-[var(--luma-ink)]">{online ? "Catalog search unavailable" : "You’re offline"}</p>
+          <p>{online ? searchError : searchResultsCurrent ? "Showing results already loaded. Reconnect to search the catalog again." : "Reconnect to search the catalog. Downloads and local files are available offline."}</p>
+          {online && <button type="button" className="community-control" onClick={onRetry}>Try again</button>}
+        </div>
+      )}
+
+      {showEmpty && (
+        <StudioTrackTable
+          tracks={[]}
+          cb={cb}
+          emptyIcon={<Search size={18} />}
+          emptyTitle={searchCategory === "all" ? "No matches found" : `No matching ${searchCategory}`}
+          emptyDescription="Try another title, artist, or album name."
+          emptyActionLabel={searchCategory === "all" ? "Try again" : "View all results"}
+          onEmptyAction={searchCategory === "all" ? onRetry : () => onSetCategory("all")}
+        />
       )}
 
       {/* Artists Section */}
@@ -601,7 +628,7 @@ export function StudioSearchResultsView({
         )}
 
       {/* Songs Section (Clean Single-Column Track Table) */}
-      {searchResultsCurrent &&
+      {searchResultsCurrent && tracks.length > 0 &&
         (searchCategory === "all" || searchCategory === "songs") && (
           <section aria-label="Matching songs" className="space-y-3">
             <div className="flex items-center justify-between">
@@ -614,19 +641,7 @@ export function StudioSearchResultsView({
               </span>
             </div>
 
-            <StudioTrackTable
-              tracks={visibleTracks}
-              cb={cb}
-              emptyIcon={<Search size={18} />}
-              emptyTitle={
-                searchError ? "Audio catalog unavailable" : "No matching songs"
-              }
-              emptyDescription={
-                searchError || "Try another track title, artist, or album name."
-              }
-              emptyActionLabel="Clear search"
-              onEmptyAction={onClearSearch}
-            />
+            <StudioTrackTable tracks={visibleTracks} cb={cb} />
 
             {searchCategory === "all" && tracks.length > 12 && (
               <button
@@ -639,7 +654,7 @@ export function StudioSearchResultsView({
               </button>
             )}
 
-            {searchCategory === "songs" &&
+            {online && !searchError && searchCategory === "songs" &&
               searchHasMore.tracks &&
               searchPage < 3 && (
                 <button
@@ -654,6 +669,11 @@ export function StudioSearchResultsView({
               )}
           </section>
         )}
+      {online && !searchError && searchResultsCurrent && hasMoreEntities && searchPage < 3 && (
+        <button type="button" className="community-control" disabled={searching} onClick={onLoadMore}>
+          {searching ? "Loading more…" : `Load more ${searchCategory}`}
+        </button>
+      )}
     </div>
   );
 }
@@ -970,6 +990,7 @@ export function StudioCollectionView({
 }: StudioCollectionViewProps) {
   // Selected Playlist Detail Mode
   if (selectedPlaylist && activeNav === "Library") {
+    const hasPlaylistFilter = Boolean(playlistTrackQuery.trim()) || playlistTrackFilter !== "all";
     return (
       <div className="space-y-6 pb-8">
         <button
@@ -1000,7 +1021,7 @@ export function StudioCollectionView({
           <div className="min-w-0 flex-1 space-y-2.5">
             <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--luma-muted)]">
               Playlist · {selectedPlaylist.tracks.length}{" "}
-              {selectedPlaylist.tracks.length === 1 ? "track" : "tracks"}
+              {selectedPlaylist.tracks.length === 1 ? "track" : "tracks"} · {selectedPlaylist.published ? "Public on Luma" : "Private"}
             </p>
             <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[var(--luma-ink)]">
               {selectedPlaylist.name}
@@ -1019,7 +1040,7 @@ export function StudioCollectionView({
                 className="inline-flex h-9 items-center gap-1.5 rounded-[6px] bg-[var(--luma-lime)] px-4 text-xs font-semibold text-[var(--luma-lime-ink)] disabled:opacity-40"
               >
                 <Play size={13} fill="currentColor" />
-                <span>Play</span>
+                <span>Play playlist</span>
               </button>
               <button
                 type="button"
@@ -1036,22 +1057,22 @@ export function StudioCollectionView({
               >
                 Edit
               </button>
-              <button
+              {selectedPlaylist.published && <button
                 type="button"
                 disabled={publishingPlaylistId === selectedPlaylist.id}
                 onClick={() => onSharePlaylist(selectedPlaylist)}
                 className="inline-flex h-9 items-center gap-1.5 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-canvas)] px-3 text-xs font-medium text-[var(--luma-ink)] hover:bg-[var(--luma-surface-hover)]"
               >
                 <Share2 size={13} />
-                <span>{selectedPlaylist.published ? "Share" : "Publish & share"}</span>
-              </button>
+                <span>Share link</span>
+              </button>}
               <button
                 type="button"
                 disabled={publishingPlaylistId === selectedPlaylist.id}
                 onClick={() => onTogglePublishPlaylist(selectedPlaylist)}
                 className="inline-flex h-9 items-center rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-canvas)] px-3 text-xs font-medium text-[var(--luma-muted)] hover:text-[var(--luma-ink)]"
               >
-                {selectedPlaylist.published ? "Unpublish" : "Publish"}
+                {selectedPlaylist.published ? "Make private" : "Publish to Community"}
               </button>
               <button
                 type="button"
@@ -1074,10 +1095,11 @@ export function StudioCollectionView({
 
         {/* Filter bar inside playlist */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <label className="flex h-9 flex-1 max-w-sm items-center gap-2 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-3">
-            <Search size={14} className="text-[var(--luma-muted)]" />
+          <label className="flex h-10 flex-1 max-w-sm items-center gap-2 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-3 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[var(--luma-muted)]">
+            <Search size={14} className="text-[var(--luma-muted)]" aria-hidden="true" />
             <input
               type="search"
+              aria-label="Filter songs in this playlist"
               value={playlistTrackQuery}
               onChange={(e) => onPlaylistQueryChange(e.target.value)}
               placeholder="Filter tracks in this playlist…"
@@ -1094,11 +1116,12 @@ export function StudioCollectionView({
             )}
           </label>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Playlist filters">
             {(["all", "liked", "downloaded"] as const).map((f) => (
               <button
                 key={f}
                 type="button"
+                aria-pressed={playlistTrackFilter === f}
                 onClick={() => onPlaylistFilterChange(f)}
                 className={`h-8 rounded-[6px] border px-2.5 text-xs font-medium capitalize ${
                   playlistTrackFilter === f
@@ -1116,10 +1139,10 @@ export function StudioCollectionView({
           tracks={tracks}
           cb={cb}
           emptyIcon={<ListMusic size={18} />}
-          emptyTitle="This playlist is empty"
-          emptyDescription="Search the catalog to add songs without interrupting playback."
-          emptyActionLabel="Add songs"
-          onEmptyAction={onFocusSearchForPlaylist}
+          emptyTitle={hasPlaylistFilter ? "No songs match these filters" : "This playlist is empty"}
+          emptyDescription={hasPlaylistFilter ? "Clear the filters to see all songs in this playlist." : "Search the catalog to add songs without interrupting playback."}
+          emptyActionLabel={hasPlaylistFilter ? "Clear filters" : "Add songs"}
+          onEmptyAction={hasPlaylistFilter ? () => { onPlaylistQueryChange(""); onPlaylistFilterChange("all"); } : onFocusSearchForPlaylist}
         />
       </div>
     );
@@ -1784,15 +1807,26 @@ export function StudioAlbumDetailView({
           >
             {albumRelease?.artist || selectedAlbum.artist}
           </button>
-          <p className="text-xs text-[var(--luma-muted)]">{tracks.length} songs</p>
+          <p
+            className="text-xs text-[var(--luma-muted)]"
+            aria-live="polite"
+            aria-atomic="true"
+          >
+            {albumLoading
+              ? "Loading songs…"
+              : albumError
+                ? "Album unavailable"
+                : `${tracks.length} ${tracks.length === 1 ? "song" : "songs"}`}
+          </p>
           <button
             type="button"
-            disabled={!tracks.length}
+            disabled={albumLoading || Boolean(albumError) || !tracks.length}
             onClick={() => onPlayAlbumTrack(0)}
+            aria-busy={albumLoading}
             className="inline-flex h-9 items-center gap-1.5 rounded-[6px] bg-[var(--luma-lime)] px-4 text-xs font-semibold text-[var(--luma-lime-ink)] disabled:opacity-40"
           >
             <Play size={13} fill="currentColor" />
-            <span>Play album</span>
+            <span>{albumLoading ? "Loading album…" : "Play album"}</span>
           </button>
         </div>
       </div>
@@ -1809,6 +1843,18 @@ export function StudioAlbumDetailView({
       ) : albumError ? (
         <div className="rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] p-4 text-xs text-[var(--luma-muted)]">
           {albumError}
+        </div>
+      ) : tracks.length === 0 ? (
+        <div
+          role="status"
+          className="rounded-[8px] border border-[var(--luma-border)] bg-[var(--luma-surface)] px-6 py-12 text-center"
+        >
+          <h2 className="font-display text-base font-bold text-[var(--luma-ink)]">
+            No playable songs found
+          </h2>
+          <p className="mx-auto mt-1 max-w-md text-xs leading-relaxed text-[var(--luma-muted)]">
+            The catalog returned no playable tracks for this album. Try another release or return to the artist.
+          </p>
         </div>
       ) : (
         <StudioTrackTable

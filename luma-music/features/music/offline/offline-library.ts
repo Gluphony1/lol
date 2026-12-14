@@ -68,7 +68,8 @@ const cacheAudio = async (key: string, blob: Blob) => {
 const cachedBlob = async (videoId: string) => {
   const key = audioKey(videoId);
   try {
-    return await getDatabaseBlob(key);
+    const blob = await getDatabaseBlob(key);
+    if (blob) return blob;
   } catch {
     // Fall through to Cache Storage for recordings saved before this index.
   }

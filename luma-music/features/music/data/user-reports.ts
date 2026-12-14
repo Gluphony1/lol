@@ -45,9 +45,15 @@ export type UserReportUpdate = {
   readAt: string;
 };
 
+export class ReportRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
 async function parseResponse<T>(response: Response): Promise<T> {
   const payload = await response.json().catch(() => ({})) as T & { error?: string };
-  if (!response.ok) throw new Error(payload.error || "The report service is unavailable. Try again later.");
+  if (!response.ok) throw new ReportRequestError(payload.error || "The report service is unavailable. Try again later.", response.status);
   return payload;
 }
 
@@ -166,12 +172,12 @@ export function releaseUserReport(id: string) {
   return reportAssignmentAction(id, "release");
 }
 
-export async function assignUserReport(id: string, assignee: string) {
+export async function assignUserReport(id: string, assignee: string, expectedAssignee: string) {
   const response = await fetch(`${REPORTS_API}/admin`, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "assign", id, assignee }),
+    body: JSON.stringify({ action: "assign", id, assignee, expectedAssignee }),
   });
   return parseResponse<{ ok: true; report: UserReport }>(response);
 }

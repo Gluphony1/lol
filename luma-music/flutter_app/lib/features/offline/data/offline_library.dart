@@ -162,13 +162,20 @@ class OfflineLibrary {
     // Fetch artwork while the audio stream is downloading so the image does
     // not add a second full network wait to a completed song download.
     final cachedAlbumArtwork = await cachedAlbumArtworkPath(track.id);
+    final fallbackCoverUrl = track.cover.trim().isNotEmpty
+        ? track.cover.trim()
+        : RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(track.id)
+        ? 'https://i.ytimg.com/vi/${track.id}/hqdefault.jpg'
+        : '';
     final Future<String?> artworkFuture = cachedAlbumArtwork != null
         ? Future.value(cachedAlbumArtwork)
-        : track.usesVideoThumbnailArtwork
+        : fallbackCoverUrl.isEmpty
         ? Future.value(null)
         : _cacheArtwork(
-            track.cover,
-            '$baseName.album',
+            fallbackCoverUrl,
+            track.usesVideoThumbnailArtwork
+                ? '$baseName.cover'
+                : '$baseName.album',
             directory,
             baseUrl,
             client,
@@ -595,7 +602,9 @@ class OfflineLibrary {
         filesToDelete[artwork.path] = artwork;
       }
       final lyrics = await _lyricsFile(track.id);
+      final currentLyrics = await _lyricsFile(track.id, currentVersion: true);
       filesToDelete[lyrics.path] = lyrics;
+      filesToDelete[currentLyrics.path] = currentLyrics;
     }
     for (final file in filesToDelete.values) {
       if (await file.exists()) await file.delete();
@@ -613,7 +622,9 @@ class OfflineLibrary {
   }
 
   Future<List<LyricLine>> readLyrics(Track track) async {
-    final file = await _lyricsFile(track.id);
+    final currentFile = await _lyricsFile(track.id, currentVersion: true);
+    final legacyFile = await _lyricsFile(track.id);
+    final file = await currentFile.exists() ? currentFile : legacyFile;
     if (await file.exists()) {
       try {
         final parsed = jsonDecode(await file.readAsString());
@@ -646,12 +657,15 @@ class OfflineLibrary {
 
   Future<void> saveLyrics(Track track, List<LyricLine> lines) async {
     if (lines.isEmpty) return;
-    final file = await _lyricsFile(track.id);
+    final file = await _lyricsFile(track.id, currentVersion: true);
     await file.writeAsString(
       jsonEncode(lines.map((line) => line.toJson()).toList(growable: false)),
       flush: true,
     );
   }
+
+  Future<bool> hasCurrentLyrics(Track track) async =>
+      (await _lyricsFile(track.id, currentVersion: true)).exists();
 
   Future<void> _save(List<Track> tracks) async {
     final prefs = await SharedPreferences.getInstance();
@@ -670,10 +684,14 @@ class OfflineLibrary {
     return directory;
   }
 
-  Future<File> _lyricsFile(String trackId) async {
+  Future<File> _lyricsFile(
+    String trackId, {
+    bool currentVersion = false,
+  }) async {
     final directory = await _downloadDirectory();
+    final suffix = currentVersion ? '.lyrics.v2.json' : '.lyrics.json';
     return File(
-      '${directory.path}${Platform.pathSeparator}${_safeName(trackId)}.lyrics.json',
+      '${directory.path}${Platform.pathSeparator}${_safeName(trackId)}$suffix',
     );
   }
 

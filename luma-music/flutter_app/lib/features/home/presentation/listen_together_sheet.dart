@@ -250,20 +250,16 @@ class ListenTogetherSheetState extends State<ListenTogetherSheet> {
                   onSubmitted: (_) => unawaited(_searchRequestTracks()),
                   decoration: InputDecoration(
                     hintText: 'Search songs to request',
-                    prefixIcon: const Icon(Icons.search_rounded),
+                    prefixIcon: const Icon(Icons.search_rounded, size: 20),
                     isDense: true,
                     filled: true,
-                    fillColor: LumaColors.background,
+                    fillColor: LumaColors.surfaceRaised,
                     border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(
-                        LumaRadii.playerPanel,
-                      ),
+                      borderRadius: BorderRadius.circular(10),
                       borderSide: BorderSide.none,
                     ),
                     enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(
-                        LumaRadii.playerPanel,
-                      ),
+                      borderRadius: BorderRadius.circular(10),
                       borderSide: BorderSide.none,
                     ),
                   ),
@@ -517,7 +513,7 @@ class ListenTogetherSheetState extends State<ListenTogetherSheet> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    'Create a temporary room. Guests follow the host’s song, playback state, and position.',
+                    'Share a room link or code to listen in sync with friends. Guests follow the host’s song, playback state, and position.',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                   const SizedBox(height: 18),
@@ -586,27 +582,75 @@ class ListenTogetherSheetState extends State<ListenTogetherSheet> {
                       width: double.infinity,
                       padding: const EdgeInsets.all(14),
                       decoration: BoxDecoration(
-                        color: LumaColors.background,
+                        color: LumaColors.surfaceRaised,
                         borderRadius: BorderRadius.circular(LumaRadii.card),
-                        border: Border.all(
-                          color: LumaTokens.of(context).playbackAccent
-                              .withValues(alpha: .28),
-                        ),
                       ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            state.isHost ? 'Your room code' : 'Joined room',
-                            style: Theme.of(context).textTheme.labelLarge,
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  state.isHost ? 'YOUR ROOM CODE' : 'JOINED ROOM',
+                                  style: const TextStyle(
+                                    color: LumaColors.muted,
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: 1.0,
+                                  ),
+                                ),
+                              ),
+                              InkWell(
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  Clipboard.setData(
+                                    ClipboardData(text: state.roomCode!),
+                                  );
+                                  ScaffoldMessenger.of(context)
+                                    ..hideCurrentSnackBar()
+                                    ..showSnackBar(
+                                      const SnackBar(
+                                        content: Text('Room code copied'),
+                                      ),
+                                    );
+                                },
+                                child: const Padding(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 4,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.copy_rounded,
+                                        size: 14,
+                                        color: LumaColors.ink,
+                                      ),
+                                      SizedBox(width: 4),
+                                      Text(
+                                        'Copy',
+                                        style: TextStyle(
+                                          color: LumaColors.ink,
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(height: 4),
+                          const SizedBox(height: 6),
                           SelectableText(
                             state.roomCode!,
                             style: Theme.of(context).textTheme.titleLarge
                                 ?.copyWith(
-                                  letterSpacing: 1.4,
-                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 1.2,
+                                  fontWeight: FontWeight.w800,
                                 ),
                           ),
                           if (remainingSeconds != null) ...[
@@ -614,7 +658,7 @@ class ListenTogetherSheetState extends State<ListenTogetherSheet> {
                             Text(
                               remainingSeconds == 0
                                   ? 'Invite expires now'
-                                  : 'Invite expires in ${countdownLabel(remainingSeconds)}',
+                                  : 'Expires in ${countdownLabel(remainingSeconds)}',
                               style: Theme.of(context).textTheme.bodySmall,
                             ),
                           ],
@@ -747,15 +791,11 @@ class ListenTogetherSheetState extends State<ListenTogetherSheet> {
                               filled: true,
                               fillColor: LumaColors.surfaceRaised,
                               border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(
-                                  LumaRadii.playerPanel,
-                                ),
+                                borderRadius: BorderRadius.circular(10),
                                 borderSide: BorderSide.none,
                               ),
                               enabledBorder: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(
-                                  LumaRadii.playerPanel,
-                                ),
+                                borderRadius: BorderRadius.circular(10),
                                 borderSide: BorderSide.none,
                               ),
                               errorText: _joinInputError,
@@ -778,26 +818,55 @@ class ListenTogetherSheetState extends State<ListenTogetherSheet> {
                       style: Theme.of(context).textTheme.labelLarge,
                     ),
                     const SizedBox(height: 8),
-                    SegmentedButton<int>(
-                      showSelectedIcon: false,
-                      segments: const [
-                        ButtonSegment(value: 15, label: Text('15 min')),
-                        ButtonSegment(value: 30, label: Text('30 min')),
-                        ButtonSegment(value: 60, label: Text('1 hour')),
+                    Row(
+                      children: [
+                        for (final option in const <(int, String)>[
+                          (15, '15 min'),
+                          (30, '30 min'),
+                          (60, '1 hour'),
+                        ]) ...[
+                          if (option.$1 != 15) const SizedBox(width: 8),
+                          Expanded(
+                            child: Material(
+                              color: _selectedDurationMinutes == option.$1
+                                  ? LumaColors.ink
+                                  : LumaColors.surfaceRaised,
+                              borderRadius: BorderRadius.circular(10),
+                              clipBehavior: Clip.antiAlias,
+                              child: InkWell(
+                                onTap: state.isBusy
+                                    ? null
+                                    : () {
+                                        HapticFeedback.selectionClick();
+                                        setState(
+                                          () => _selectedDurationMinutes =
+                                              option.$1,
+                                        );
+                                      },
+                                child: SizedBox(
+                                  height: 40,
+                                  child: Center(
+                                    child: Text(
+                                      option.$2,
+                                      style: TextStyle(
+                                        color:
+                                            _selectedDurationMinutes ==
+                                                option.$1
+                                            ? LumaColors.background
+                                            : LumaColors.ink,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ],
-                      selected: {_selectedDurationMinutes},
-                      onSelectionChanged: state.isBusy
-                          ? null
-                          : (selection) {
-                              if (selection.isEmpty) return;
-                              HapticFeedback.selectionClick();
-                              setState(
-                                () =>
-                                    _selectedDurationMinutes = selection.first,
-                              );
-                            },
                     ),
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 12),
                   ],
                   if (state.roomCode == null)
                     SizedBox(

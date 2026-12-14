@@ -3,9 +3,7 @@
 import {
   AudioLines,
   Check,
-  Cloud,
-  ExternalLink,
-  Layers,
+  LockKeyhole,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -45,7 +43,7 @@ const STUDIO_SKINS = [
   {
     id: "graphite-rack",
     name: "Graphite Rack 02",
-    tier: "Founder Pass",
+    tier: "Preview",
     surface: "#101114",
     panel: "#181a1f",
     description: "Calibrated warm-slate mastering layout with precision meters.",
@@ -53,7 +51,7 @@ const STUDIO_SKINS = [
   {
     id: "ceramic-daylight",
     name: "Ceramic Daylight",
-    tier: "Founder Pass",
+    tier: "Preview",
     surface: "#f5f5f4",
     panel: "#ffffff",
     description: "High-contrast architectural paper mode for bright rooms.",
@@ -75,33 +73,20 @@ export function StudioFounderView({
   onSelectAccent,
   onConnectGoogle,
 }: StudioFounderViewProps) {
-  const checkoutBaseUrl =
-    process.env.NEXT_PUBLIC_FOUNDER_CHECKOUT_URL?.trim() || "";
-
-  const checkoutHref = checkoutBaseUrl
-    ? `${checkoutBaseUrl}${checkoutBaseUrl.includes("?") ? "&" : "?"}${
-        googleEmail
-          ? `checkout[email]=${encodeURIComponent(
-              googleEmail
-            )}&checkout[custom][google_email]=${encodeURIComponent(googleEmail)}`
-          : ""
-      }`
-    : "";
-
   return (
     <div className="space-y-8 pb-8">
       {/* Header */}
       <header className="space-y-1.5">
         <p className="font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--luma-muted)]">
-          LUMA STUDIO · SOFTWARE &amp; CUSTOMIZATION
+          LUMA STUDIO · PERSONALIZATION
         </p>
         <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[var(--luma-ink)]">
-          Studio Console &amp; Founder Pass
+          Studio Console &amp; Founder Access
         </h1>
         <p className="max-w-2xl text-xs sm:text-sm leading-relaxed text-[var(--luma-muted)]">
-          Configure your live audio interface today, or unlock lifetime Studio
-          console themes, priority multi-device cloud sync, and supporter perks
-          with a single one-time pass.
+          Standard listening stays free. Founder access is a preview of optional
+          visualizer styles and a profile emblem; checkout is disabled while the
+          product and payment provider are being reviewed.
         </p>
       </header>
 
@@ -146,7 +131,7 @@ export function StudioFounderView({
               </li>
               <li className="flex items-start gap-2.5">
                 <Check size={14} className="mt-0.5 shrink-0 text-[var(--luma-muted)]" />
-                <span>Standard 4-mode audio spectrum visualizer</span>
+                <span>Standard and Spectrum visualizers</span>
               </li>
             </ul>
           </div>
@@ -156,60 +141,48 @@ export function StudioFounderView({
           </div>
         </article>
 
-        {/* One-Time Founder Pass */}
+        {/* Founder access preview */}
         <article className="flex flex-col justify-between rounded-[8px] border border-[var(--luma-ink)]/30 bg-[var(--luma-surface)] p-5 sm:p-6">
           <div className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-[4px] border border-[var(--luma-border)] bg-[var(--luma-surface-hover)] px-2 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[var(--luma-ink)]">
                 <Sparkles size={11} />
                 <span>
-                  {isFounder
-                    ? "Founder Pass Active"
-                    : "Locked · One-time unlock"}
+                  {isFounder ? "Founder access active" : "Preview · Not for sale"}
                 </span>
               </span>
               <span className="font-mono text-sm font-bold text-[var(--luma-ink)]">
-                {isFounder ? "Unlocked" : "Founder Pass"}
+                {isFounder ? "Active" : "Preview"}
               </span>
             </div>
 
             <div>
               <h2 className="font-display text-xl font-bold text-[var(--luma-ink)]">
-                LUMA Founder Pass
+                LUMA Founder Access
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-[var(--luma-muted)]">
-                Pay once, keep forever. Linked directly to your Google account so
-                your perks follow you across iPhone, Android, and desktop.
+                Optional visualizer features are being prepared. No payment is
+                accepted from this screen today.
               </p>
             </div>
 
             <ul className="space-y-2.5 border-t border-[var(--luma-border)] pt-4 text-xs text-[var(--luma-ink)]">
               <li className="flex items-start gap-2.5">
-                <Layers size={14} className="mt-0.5 shrink-0 text-[var(--luma-muted)]" />
+                <AudioLines size={14} className="mt-0.5 shrink-0 text-[var(--luma-muted)]" />
                 <span>
-                  <strong>Studio Skins Pack 01 included:</strong> Graphite Rack,
-                  Ceramic Daylight, and custom accent calibration
-                </span>
-              </li>
-              <li className="flex items-start gap-2.5">
-                <Cloud size={14} className="mt-0.5 shrink-0 text-[var(--luma-muted)]" />
-                <span>
-                  <strong>Priority Cloud Household Sync:</strong> sync up to 7
-                  separate listener libraries under your Google account
+                  <strong>Radial and Horizon visualizers</strong> across the player and dashboard
                 </span>
               </li>
               <li className="flex items-start gap-2.5">
                 <AudioLines size={14} className="mt-0.5 shrink-0 text-[var(--luma-muted)]" />
                 <span>
-                  <strong>Pro Audio Deck Tools:</strong> precision BPM Tempo Lab,
-                  5-second DJ crossfade presets, and high-density spectrum gain
+                  <strong>Overdrive sensitivity</strong> for the live frequency response
                 </span>
               </li>
               <li className="flex items-start gap-2.5">
                 <ShieldCheck size={14} className="mt-0.5 shrink-0 text-[var(--luma-muted)]" />
                 <span>
-                  <strong>Verified Founder Badge</strong> on your public profile
-                  and published community playlists
+                  <strong>Founder badge</strong> on your own Luma profile. It identifies membership and is not identity verification.
                 </span>
               </li>
             </ul>
@@ -223,7 +196,7 @@ export function StudioFounderView({
                 <span className="truncate text-[var(--luma-muted)]">
                   {googleEmail
                     ? `Linked to ${googleEmail}`
-                    : "Connect Google first so your pass activates automatically"}
+                    : "Connect Google for library sync; purchases are not enabled"}
                 </span>
               </span>
               {!googleEmail && googleConfigured && (
@@ -243,37 +216,16 @@ export function StudioFounderView({
                   <Check size={14} />
                   <span>Founder Pass active on this account</span>
                 </span>
-              ) : checkoutHref ? (
-                <a
-                  href={checkoutHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-9 items-center justify-center gap-2 rounded-[6px] bg-[var(--luma-ink)] px-4 text-xs font-semibold text-[var(--luma-canvas)] transition-opacity hover:opacity-90"
-                >
-                  <span>Unlock Founder Pass</span>
-                  <ExternalLink size={13} />
-                </a>
               ) : (
-                <button
-                  type="button"
-                  onClick={
-                    !googleEmail && googleConfigured ? onConnectGoogle : undefined
-                  }
-                  disabled={Boolean(googleEmail || !googleConfigured)}
-                  className="inline-flex h-9 items-center justify-center gap-2 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface-hover)] px-4 text-xs font-semibold text-[var(--luma-ink)] disabled:opacity-75"
-                >
-                  <span>
-                    {googleEmail
-                      ? "Founder Pass checkout opening soon"
-                      : "Connect Google to reserve Founder Pass"}
-                  </span>
-                </button>
+                <span className="inline-flex min-h-9 items-center gap-2 rounded-[6px] border border-[var(--luma-border)] bg-[var(--luma-surface-hover)] px-4 py-2 text-xs font-semibold text-[var(--luma-muted)]" aria-disabled="true">
+                  <LockKeyhole size={13} /> Payments are not enabled
+                </span>
               )}
 
               <span className="text-[11px] text-[var(--luma-muted)]">
-                14-day refund guarantee ·{" "}
+                No purchase is available ·{" "}
                 <a href="/terms" className="underline hover:text-[var(--luma-ink)]">
-                  Terms &amp; Refunds
+                  Terms
                 </a>
               </span>
             </div>
@@ -311,6 +263,7 @@ export function StudioFounderView({
               <VisualizerModeSelector
                 mode={visualizerMode}
                 onChange={onSetVisualizerMode}
+                isFounder={isFounder}
               />
             </div>
           </div>
@@ -331,14 +284,17 @@ export function StudioFounderView({
                     key={gain}
                     type="button"
                     aria-pressed={active}
-                    onClick={() => onSetVisualizerGain(gain)}
-                    className={`h-8.5 rounded-[6px] border px-3 text-xs font-medium capitalize transition-colors ${
+                    aria-disabled={gain === "overdrive" && !isFounder}
+                    data-locked={gain === "overdrive" && !isFounder || undefined}
+                    title={gain === "overdrive" && !isFounder ? "Founder access required" : gain}
+                    onClick={() => { if (gain !== "overdrive" || isFounder) onSetVisualizerGain(gain); }}
+                    className={`inline-flex h-8.5 items-center gap-1.5 rounded-[6px] border px-3 text-xs font-medium capitalize transition-colors ${
                       active
                         ? "border-[var(--luma-ink)]/35 bg-[var(--luma-surface-hover)] font-semibold text-[var(--luma-ink)]"
                         : "border-[var(--luma-border)] bg-[var(--luma-canvas)] text-[var(--luma-muted)] hover:text-[var(--luma-ink)]"
                     }`}
                   >
-                    {gain}
+                    {gain}{gain === "overdrive" && !isFounder && <LockKeyhole size={10} aria-hidden="true" />}
                   </button>
                 );
               })}
@@ -397,7 +353,7 @@ export function StudioFounderView({
             Studio Console Designs
           </h2>
           <p className="text-xs text-[var(--luma-muted)]">
-            Architectural console surfaces crafted for distraction-free listening.
+            These cards are visual concepts only; they do not yet change the app or belong to Founder access.
           </p>
         </div>
 
